@@ -44,11 +44,11 @@ async fn live() -> Option<Live> {
         .as_millis();
     let tenant = TenantId::new(format!("t{stamp}-{}", N.fetch_add(1, Ordering::SeqCst))).unwrap();
     let backend = BoltBackend::connect(BoltConfig {
-        url: url.clone(),
         user: None,
         password: Some(pw.clone()),
         max_connections: 4,
         call_timeout: std::time::Duration::from_secs(5),
+        ..BoltConfig::new(url.clone())
     })
     .await
     .unwrap();
@@ -315,11 +315,11 @@ async fn health_and_unreachable_servers() {
     let Some(l) = live().await else { return };
     assert_eq!(l.backend.health().await, Health::Up);
     let dead = BoltBackend::connect(BoltConfig {
-        url: "bolt://127.0.0.1:1".into(),
         user: None,
         password: Some("x".into()),
         max_connections: 1,
         call_timeout: std::time::Duration::from_secs(5),
+        ..BoltConfig::new("bolt://127.0.0.1:1")
     })
     .await
     .unwrap();
@@ -353,11 +353,11 @@ async fn health_and_unreachable_servers() {
 async fn wrong_password_is_rejected_not_retried() {
     let Some((url, _)) = env() else { return };
     let b = BoltBackend::connect(BoltConfig {
-        url,
         user: None,
         password: Some("definitely-wrong".into()),
         max_connections: 1,
         call_timeout: std::time::Duration::from_secs(5),
+        ..BoltConfig::new(url)
     })
     .await
     .unwrap();
@@ -379,4 +379,131 @@ async fn wrong_password_is_rejected_not_retried() {
         "{:?}",
         started.elapsed()
     );
+}
+
+fn fact(text: &str, entities: &[&str]) -> Fact {
+    Fact {
+        text: text.into(),
+        entities: entities.iter().map(|e| ent(e)).collect(),
+        labels: vec![],
+        as_of: None,
+        idempotency_key: None,
+    }
+}
+
+/// G29 D: a deadlock reported while rows stream (neo4rs 0.8 wraps it in
+/// `UnexpectedMessage`) is retried like any transient error, even for a write without an
+/// idempotency key, and the connection it failed on is in step afterwards.
+///
+/// Each round holds both entities' locks in another transaction, starts two writes that
+/// mention them in opposite orders (each blocks on its first entity), then releases them:
+/// each write takes its first lock and waits for the other's, and Neo4j aborts one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn midstream_deadlocks_are_retried_and_leave_connections_clean() {
+    let Some(l) = live().await else { return };
+    let (url, pw) = env().unwrap();
+    // Two connections, so the one a deadlock failed on is reused right away.
+    let b = std::sync::Arc::new(
+        BoltBackend::connect(BoltConfig {
+            password: Some(pw),
+            max_connections: 2,
+            call_timeout: std::time::Duration::from_secs(20),
+            ..BoltConfig::new(url)
+        })
+        .await
+        .unwrap(),
+    );
+    let t = l.tenant.clone();
+    b.write(&t, &fact("warm up", &["dl-a", "dl-b"]))
+        .await
+        .unwrap();
+
+    let mut deadlocked_rounds = 0;
+    for round in 0..5 {
+        let before = b.stats().transient_retries;
+        let mut hold = l.raw.start_txn().await.unwrap();
+        hold.run(
+            neo4rs::query(
+                "MATCH (e:BaidEntity {tenant: $t}) WHERE e.id IN ['dl-a', 'dl-b'] SET e.held = timestamp()",
+            )
+            .param("t", t.as_str()),
+        )
+        .await
+        .unwrap();
+        let spawn_write = |text: String, order: [&'static str; 2]| {
+            let (b, t) = (b.clone(), t.clone());
+            // spawn-ok: test task, joined below
+            tokio::spawn(async move { b.write(&t, &fact(&text, &order)).await })
+        };
+        let w1 = spawn_write(format!("round {round} ab"), ["dl-a", "dl-b"]);
+        let w2 = spawn_write(format!("round {round} ba"), ["dl-b", "dl-a"]);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        hold.rollback().await.unwrap();
+        for w in [w1, w2] {
+            let r = w.await.unwrap();
+            assert!(r.is_ok(), "round {round}: {r:?}");
+        }
+        if b.stats().transient_retries > before {
+            deadlocked_rounds += 1;
+        }
+    }
+    assert!(
+        deadlocked_rounds >= 3,
+        "only {deadlocked_rounds} of 5 rounds deadlocked: {:?}",
+        b.stats()
+    );
+    // Every write is there exactly once.
+    let r = l
+        .backend
+        .query_batch(
+            &t,
+            &[BackendQuery::Neighbourhood {
+                entity: ent("dl-a"),
+                hops: 1,
+                limit: 100,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].items.len(), 11, "{:?}", texts(&r[0]));
+
+    // The connections are in step: every answer belongs to its own request.
+    for i in 0..40 {
+        let e = format!("check-{i}");
+        let ack = b
+            .write(&t, &fact(&format!("check {i}"), &[&e]))
+            .await
+            .unwrap();
+        let r = b
+            .query_batch(&t, &[BackendQuery::Entity { id: ent(&e) }])
+            .await
+            .unwrap();
+        assert_eq!(r[0].items.len(), 1, "{i}");
+        assert_eq!(r[0].items[0].id, ack.node, "{i}");
+        assert_eq!(&*r[0].items[0].text, format!("check {i}"));
+    }
+    let s = b.stats();
+    assert_eq!(
+        (s.desyncs, s.foreign_rows, s.pool_resets),
+        (0, 0, 0),
+        "{s:?}"
+    );
+    eprintln!("deadlocked rounds: {deadlocked_rounds} of 5; {s:?}");
+    l.cleanup().await;
+}
+
+/// G29: the adapter reads Neo4j's `db.transaction.timeout` on first use. The stack must set
+/// it (`deploy/docker-compose.yml`): neo4rs 0.8 cannot bound a transaction itself, and the
+/// server's default is unlimited.
+#[tokio::test]
+async fn the_server_bounds_transactions() {
+    let Some(l) = live().await else { return };
+    assert_eq!(l.backend.server_tx_timeout(), None, "read on first use");
+    l.write("bounded", &["x"]).await;
+    let t = l.backend.server_tx_timeout();
+    assert!(
+        matches!(t, Some(Some(d)) if d > std::time::Duration::ZERO && d <= BoltConfig::new("bolt://x").detached_limit),
+        "db.transaction.timeout must be set, at most the adapter's detached_limit: {t:?}"
+    );
+    l.cleanup().await;
 }

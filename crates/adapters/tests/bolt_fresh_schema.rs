@@ -50,11 +50,11 @@ async fn concurrent_first_use_on_a_fresh_database() {
             async move {
                 // A separate backend each, as separate BAiD replicas would have.
                 let b = BoltBackend::connect(BoltConfig {
-                    url,
                     user: None,
                     password: Some(pw),
                     max_connections: 2,
                     call_timeout: Duration::from_secs(20),
+                    ..BoltConfig::new(url)
                 })
                 .await
                 .unwrap();

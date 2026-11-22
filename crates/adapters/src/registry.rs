@@ -96,11 +96,11 @@ impl Registry {
                 AdapterKind::Bolt => {
                     let creds = credentials(&t.id);
                     let bolt = BoltBackend::connect(BoltConfig {
-                        url: t.adapter_url.clone(),
                         user: creds.user,
                         password: creds.password,
                         max_connections: 16,
                         call_timeout: deadline,
+                        ..BoltConfig::new(t.adapter_url.clone())
                     })
                     .await
                     .map_err(|source| BuildError::Invalid {

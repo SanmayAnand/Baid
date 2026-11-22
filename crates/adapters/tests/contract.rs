@@ -79,11 +79,11 @@ async fn subjects() -> Vec<Subject> {
         let pw = std::env::var("BAID_TEST_NEO4J_PASSWORD")
             .unwrap_or_else(|_| "baid-dev-password".into());
         let backend = BoltBackend::connect(BoltConfig {
-            url: url.clone(),
             user: None,
             password: Some(pw.clone()),
             max_connections: 4,
             call_timeout: Duration::from_secs(10),
+            ..BoltConfig::new(url.clone())
         })
         .await
         .unwrap();
