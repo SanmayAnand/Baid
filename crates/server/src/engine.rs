@@ -19,6 +19,10 @@
 //!   session tracker is caught and the request carries on without it: a cache failure is a
 //!   miss, a packer failure uses [`fallback_pack`]. A failure that would lose a write record
 //!   puts the tenant into cache bypass until its cache is flushed (G24).
+//! - **Stale writes are reported, never refused** (BAiD Guard, shadow mode, ADR-012). Each
+//!   recall records which entities the session saw and as of which write number; a
+//!   `remember` about an entity a different session wrote after that is a stale write. It
+//!   is logged, counted and returned in [`Remembered::stale_writes`]; the write goes ahead.
 //! - **Stale-if-error** (G23). When the backend times out, is unavailable or its breaker is
 //!   open, an entry that expired less than the tenant's `stale_if_error` ago may be served,
 //!   marked `stale`. Only the TTL is relaxed: write invalidation, read-your-writes and the
@@ -40,6 +44,7 @@ use exec::{Role, SingleFlight};
 use futures::FutureExt;
 use invalidate::EntityIndex;
 use session::Sessions;
+use session::StaleWrite;
 use tracing::{debug, error, warn};
 
 use crate::auth::Tenant;
@@ -124,6 +129,9 @@ pub struct Remembered {
     pub version: Option<u64>,
     /// True when this answer was replayed for a repeated idempotency key.
     pub replayed: bool,
+    /// Entities another session wrote after this session last saw them (shadow mode:
+    /// reported, not refused). Empty if none, or if the session tracker failed.
+    pub stale_writes: Vec<StaleWrite>,
 }
 
 /// The engine's "now". Tokio's clock, which is the system clock except under a paused test
@@ -398,11 +406,23 @@ impl Engine {
             Some(floor) if !req.bypasses_cache() && !TenantEpochs::is_bypass(epoch) => Some(floor),
             _ => None,
         };
+        // What a load started from here reflects at least: the write number now. Used to
+        // record what the session saw (stale-write detection), never to serve anything.
+        let start = self
+            .fo
+            .run(Component::Cache, || self.cache.write_seq(&t.id));
 
         if let Some(floor) = reads {
             if let Some(e) = self.servable(&key, now, &req, floor).await {
                 let age = now.saturating_duration_since(e.created_at);
-                return Ok(self.packed(&e.items, &req, CacheOutcome::Hit, Some(age)));
+                return Ok(self.packed(
+                    t,
+                    &e.items,
+                    &req,
+                    CacheOutcome::Hit,
+                    Some(age),
+                    Some(e.loaded_at),
+                ));
             }
         }
 
@@ -410,7 +430,7 @@ impl Engine {
             // Cache bypass (G24): no sharing either, since followers would have to re-read
             // through the cache. Straight to the backend.
             let result = self.load(t, &backend, &key, &query, now, epoch).run().await;
-            return self.answer(t, &key, &req, reads, result).await;
+            return self.answer(t, &key, &req, reads, start, result).await;
         }
 
         let load = self.load(t, &backend, &key, &query, now, epoch);
@@ -423,14 +443,21 @@ impl Engine {
                 // load directly if it refuses.
                 if let Some(floor) = reads {
                     if let Some(e) = self.servable(&key, now, &req, floor).await {
-                        return Ok(self.packed(&e.items, &req, CacheOutcome::Miss, None));
+                        return Ok(self.packed(
+                            t,
+                            &e.items,
+                            &req,
+                            CacheOutcome::Miss,
+                            None,
+                            Some(e.loaded_at),
+                        ));
                     }
                 }
                 self.load(t, &backend, &key, &query, now, epoch).run().await
             }
             (r, _) => r,
         };
-        self.answer(t, &key, &req, reads, result).await
+        self.answer(t, &key, &req, reads, start, result).await
     }
 
     /// Packs a loaded result, or answers a backend failure from a stale entry if allowed.
@@ -440,10 +467,11 @@ impl Engine {
         key: &Key,
         req: &RecallRequest,
         reads: Option<WriteSeq>,
+        start: Option<WriteSeq>,
         result: LoadResult,
     ) -> Result<Recall, ApiError> {
         match result {
-            Ok(items) => Ok(self.packed(&items, req, CacheOutcome::Miss, None)),
+            Ok(items) => Ok(self.packed(t, &items, req, CacheOutcome::Miss, None, start)),
             Err(err) => match self.stale(t, key, req, reads, &err).await {
                 Some(recall) => Ok(recall),
                 None => Err(err.into()),
@@ -485,7 +513,14 @@ impl Engine {
         }
         self.fo.counters().count_stale_served();
         warn!(tenant = %t.id, error = %err, age_ms = age.as_millis(), "backend failing; served a stale entry");
-        Some(self.packed(&e.items, req, CacheOutcome::Stale, Some(age)))
+        Some(self.packed(
+            t,
+            &e.items,
+            req,
+            CacheOutcome::Stale,
+            Some(age),
+            Some(e.loaded_at),
+        ))
     }
 
     /// The cached entry for `key`, if this request may be served from it: present, valid
@@ -512,17 +547,30 @@ impl Engine {
         Some(e)
     }
 
+    /// Packs `items` for the agent. `seen_at` is a write number every write reflected in
+    /// `items` is at or below; with it, records what the session now knows about the
+    /// entities it asked for and the ones it was shown (stale-write detection).
     fn packed(
         &self,
+        t: &Tenant,
         items: &[MemoryItem],
         req: &RecallRequest,
         outcome: CacheOutcome,
         age: Option<Duration>,
+        seen_at: Option<WriteSeq>,
     ) -> Recall {
         let packed = self
             .fo
             .run(Component::Packer, || self.packer.pack(items, req.budget))
             .unwrap_or_else(|| fallback_pack(items, req.budget));
+        if let Some(at) = seen_at {
+            let shown = packed.items.iter().flat_map(|i| i.entities.iter());
+            let asked = req.filters.entity_ids.iter();
+            self.fo.run(Component::Sessions, || {
+                self.sessions
+                    .note_read(&t.id, &req.session, asked.chain(shown), at);
+            });
+        }
         Recall {
             packed,
             outcome,
@@ -580,6 +628,7 @@ impl Engine {
             }
         }
         let backend = self.backend(t)?;
+        let stale_writes = self.stale_writes(t, session, &fact.entities);
         let result = call_backend(&self.fo, backstop(t), backend.write(&t.id, &fact)).await;
 
         let ack = match result {
@@ -607,11 +656,34 @@ impl Engine {
             entities,
             version: ack.version,
             replayed: false,
+            stale_writes,
         };
         if let Some(k) = fact.idempotency_key {
             self.idempotency.insert(t.id.clone(), k, r.clone(), now);
         }
         Ok(r)
+    }
+
+    /// Shadow mode (ADR-012): the entities this write is stale for. Logged and counted;
+    /// never refuses the write. A tracker failure means "none found".
+    fn stale_writes(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+    ) -> Vec<StaleWrite> {
+        let stale = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions.stale_writes(&t.id, session, entities)
+            })
+            .unwrap_or_default();
+        if !stale.is_empty() {
+            self.fo.counters().count_stale_writes(stale.len());
+            warn!(tenant = %t.id, entities = stale.len(), "stale write: another session changed these entities after this session last saw them");
+            debug!(tenant = %t.id, stale = ?stale, "stale write details");
+        }
+        stale
     }
 
     /// Records a write that was acknowledged (or may have been applied): stamps its
@@ -629,16 +701,21 @@ impl Engine {
         entities: &[EntityId],
         now: Instant,
     ) {
-        let recorded = self
-            .fo
-            .always(Component::Cache, || {
-                self.cache.mark_written(&t.id, entities)
+        let seq = self.fo.always(Component::Cache, || {
+            self.cache.mark_written(&t.id, entities)
+        });
+        let recorded = seq.and_then(|seq| {
+            self.fo.always(Component::Sessions, || {
+                self.sessions.note_write(&t.id, session, seq, now);
             })
-            .and_then(|seq| {
-                self.fo.always(Component::Sessions, || {
-                    self.sessions.note_write(&t.id, session, seq, now);
-                })
+        });
+        if let Some(seq) = seq {
+            // Stale-write detection only: best effort, never a reason for cache bypass.
+            self.fo.run(Component::Sessions, || {
+                self.sessions
+                    .note_entities_written(&t.id, session, entities, seq);
             });
+        }
         if recorded.is_none() {
             self.fo.enter_bypass(&t.id);
             // Try to recover at once; housekeeping retries if the flush fails.

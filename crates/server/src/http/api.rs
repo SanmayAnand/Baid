@@ -90,6 +90,23 @@ pub struct RememberResponse {
     pub version: Option<u64>,
     /// True if this is the stored answer to an earlier request with the same key.
     pub replayed: bool,
+    /// Entities another session wrote after this session last saw them. The write was
+    /// applied anyway (shadow mode). Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_writes: Vec<StaleWriteJson>,
+}
+
+/// One entity a `remember` was stale for.
+#[derive(Debug, Serialize)]
+pub struct StaleWriteJson {
+    /// The entity.
+    pub entity: EntityId,
+    /// Write number of the newest version this session had seen.
+    pub seen: u64,
+    /// Write number of the entity's newest write.
+    pub latest: u64,
+    /// The session that made that write.
+    pub by: SessionId,
 }
 
 fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -151,6 +168,16 @@ pub async fn remember(
         entities: r.entities,
         version: r.version,
         replayed: r.replayed,
+        stale_writes: r
+            .stale_writes
+            .into_iter()
+            .map(|w| StaleWriteJson {
+                entity: w.entity,
+                seen: w.seen,
+                latest: w.latest,
+                by: w.by,
+            })
+            .collect(),
     }))
 }
 

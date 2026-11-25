@@ -432,3 +432,28 @@ components:
         replayed:
           type: boolean
           description: True if this answers an earlier request with the same idempotency key.
+        stale_writes:
+          type: array
+          description: |
+            Entities another session wrote after this session last saw them (BAiD Guard,
+            shadow mode). The write was applied anyway. Omitted when empty.
+          items:
+            $ref: "#/components/schemas/StaleWrite"
+
+    StaleWrite:
+      type: object
+      required: [entity, seen, latest, by]
+      properties:
+        entity:
+          $ref: "#/components/schemas/EntityId"
+        seen:
+          type: integer
+          minimum: 0
+          description: Write number of the newest version of the entity this session had seen.
+        latest:
+          type: integer
+          minimum: 0
+          description: Write number of the entity's newest write.
+        by:
+          type: string
+          description: The session that made that newest write.

@@ -1,0 +1,55 @@
+# ADR-012: BAiD Guard: report stale writes between sessions, shadow mode first
+
+## Context
+
+When several agents share one memory, an agent can `remember` something about an entity
+that a teammate changed after this agent last read it. Nothing tells it: the write lands,
+and the newer change is quietly built on or contradicted. Developers report this in public
+(one test of 5 agents on one repo lost about 24% of intended changes; requests for
+optimistic locking on the LangGraph store). BAiD already sits on the recall and remember
+path and already numbers every write (ADR-011), so it can see this happen without any new
+storage.
+
+Refusing such writes would change what agents experience, and teams will not put a new
+vendor's layer in charge of their writes before they have seen what it finds. So the first
+step only reports.
+
+## Decision
+
+The session tracker keeps a **ledger** per tenant:
+
+- for each session, the write number of the newest version of each entity it has seen: the
+  entities it asked about and the ones it was shown on each recall, and those it wrote;
+- for each entity, the write number of its newest write through BAiD and which session made
+  it.
+
+What a recall counts as seen: for a cache hit (or a stale-if-error answer), the entry's
+`loaded_at`, since the write log guarantees none of its entities was written later; for a
+load, the tenant's write number read at the start of the request. That second number can be
+lower than what the session really saw, so detection may over-report a write as stale; it
+never under-reports one it could see.
+
+Before forwarding a `remember`, the engine checks each entity of the fact: if its newest
+write is newer than what this session had seen, and another session made it, the write is
+**stale** for that entity. In shadow mode the write goes ahead unchanged; the stale entities
+are logged (count at `warn`, details at `debug`), counted (`baid_stale_writes_total`) and
+returned in the response as `stale_writes`.
+
+The ledger is best effort and outside the correctness path: a tracker failure means "none
+found", and never puts a tenant into cache bypass.
+
+## Consequences
+
+- Agents (and the people running them) see when a write was made on an outdated view, with
+  which entity and which session changed it, at no cost to the write.
+- Not seen: entities the session never read; writes that bypass BAiD; two writes whose checks
+  both run before either is recorded (within one backend round trip); entities beyond
+  `MAX_SEEN_PER_SESSION` (4,096) for one session.
+- Memory: one map per live session (bounded) and one entry per written entity per tenant
+  (like the write log). Ending or expiring a session frees its map.
+- Next steps, each its own task: a protect mode that refuses a stale write with a short diff
+  the agent can act on; stale reads across several entities; per-tenant on/off.
+
+## Status
+
+Accepted

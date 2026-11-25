@@ -12,6 +12,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
   Live adapter and loader tests: `just test-live` and `.github/workflows/contract.yml`.
 - **Blocking T19:** **G29**, a Bolt connection desync under load (owner decision). Replay in T19 drives the Bolt adapter under load, so G29 should be fixed first.
 - **Next:** **T19**, tracegen and replay mode `off`. Not started.
+- **Guard (2026-11-25):** TG1 done on branch `guard-shadow-lost-writes` (ADR-012). Next: TG2 demo and benchmark.
 - **Open follow-ups** (no action until the trigger happens):
   - neo4rs 0.9 stable: switch, then drop the `deny.toml` ignores it no longer needs (G18;
     see also G29).
@@ -102,6 +103,14 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 ### Phase 6: surfaces
 - [ ] **T32** MCP server (rmcp): Streamable HTTP at `/mcp` and the stdio bridge.
 - [ ] **T33** Python SDK.
+
+### Phase G: Guard (stale writes between agents, ADR-012)
+- [x] **TG1** Shadow mode: the session ledger records what each session saw and who wrote each entity last; `remember` reports `stale_writes` (entity, seen, latest, by), logs and counts them, and never refuses. Tests: `crates/session/src/guard.rs` (unit) and `crates/server/tests/guard.rs` (engine).
+- [ ] **TG2** Demo and benchmark: N agents (5, 50) on one shared memory; count stale writes BAiD reports vs. writes actually lost.
+- [ ] **TG3** Protect mode (per tenant, off by default): refuse a stale write with a short diff the agent can act on; fail open.
+- [ ] **TG4** Stale reads across several entities in one task.
+- [ ] **TG5** Postgres and LangGraph-store adapter, so Guard runs on the store teams already use.
+- [ ] **TG6** Audit report: stale writes per week, by entity and session, with their cost.
 
 ### Phase 7: operations and launch
 - [ ] **T34** Admin API, SIGHUP reload, freshness probe.
