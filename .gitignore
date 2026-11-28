@@ -13,7 +13,7 @@ bench/datasets/*/memories.jsonl.tmp
 # Logs
 *.log
 
-# Claude Code: local files and working notes, never committed.
+# Local tool files and working notes, never committed.
 CLAUDE.md
 CLAUDE.local.md
 .claude/

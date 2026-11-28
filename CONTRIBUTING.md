@@ -69,12 +69,11 @@ merge `main` into a branch. After a rebase, push with `git push --force-with-lea
 - **Every feature ships with its metric** (prefix `baid_`), and is done only when memharness
   shows it does not make accuracy, cost or p95 latency worse.
 
-## Claude Code
+## Working notes and decisions
 
-Claude Code prepares changes locally; a human reviews the diff, commits and pushes. Claude
-never pushes, never opens or merges pull requests, and never forces anything. Its working
-notes live in `.notes/`, which is not committed; decisions that affect the code are recorded
-in `docs/build-plan.md` (the gaps table) or as an ADR.
+Working notes live in `.notes/`, which is not committed. Decisions that affect the code are
+recorded in the build plans (`docs/guard-build-plan.md`, and the gaps table in
+`docs/build-plan.md`) or as an ADR.
 
 ## Adding a backend adapter
 
