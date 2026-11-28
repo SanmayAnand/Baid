@@ -16,14 +16,14 @@ blake3.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 time = { workspace = true, features = ["formatting", "parsing", "serde"] }
-tokio = { workspace = true, features = ["time", "sync"] }
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
 tracing.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 time = { workspace = true, features = ["macros"] }
 baid-core = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "test-util"] }
 toml.workspace = true
 
 [lints]

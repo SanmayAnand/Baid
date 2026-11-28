@@ -191,11 +191,11 @@ async fn load_cmd(a: LoadArgs) -> anyhow::Result<bool> {
                     bail!("--target bolt needs --neo4j-url (or BAID_LOAD_NEO4J_URL)");
                 };
                 let inner = BoltBackend::connect(BoltConfig {
-                    url,
                     user: Some(a.neo4j_user.clone()),
                     password: a.neo4j_password.clone(),
                     max_connections: a.concurrency + 4,
                     call_timeout: DRIVER_TIMEOUT,
+                    ..BoltConfig::new(url)
                 })
                 .await
                 .context("connecting to Neo4j")?;

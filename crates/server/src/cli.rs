@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-/// BAiD: a memory accelerator for AI agents.
+/// BAiD: fast, safe shared memory for teams of AI agents.
 #[derive(Debug, Parser)]
 #[command(name = "baid", version, about)]
 pub struct Cli {

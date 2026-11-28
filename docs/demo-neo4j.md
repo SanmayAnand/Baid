@@ -1,8 +1,8 @@
-# Demo: BAiD Guard on Neo4j
+# Demo: BAiD stale-write detection on Neo4j
 
 A team of agents shares one Neo4j-backed memory and keeps updating the same few tasks. Each
 agent reads a task, thinks, then writes the next version. When two agents read the same
-version and both write, one builds on an outdated view: a lost update. BAiD Guard sees it
+version and both write, one builds on an outdated view: a lost update. BAiD sees it
 (shadow) or stops it (protect), and the run is written back to Neo4j as a graph you can
 explore.
 
@@ -12,7 +12,7 @@ explore.
 # 1. Neo4j 5.26 (Docker Desktop must be running)
 docker compose -f deploy/docker-compose.yml up -d neo4j
 
-# 2. Without Guard, then reporting, then refusing
+# 2. Without the guard, then reporting, then refusing
 cargo run -p server --example guard_demo -- --backend bolt --mode off
 cargo run -p server --example guard_demo -- --backend bolt --mode shadow --audit-to-neo4j
 cargo run -p server --example guard_demo -- --backend bolt --mode protect --audit-to-neo4j
@@ -29,7 +29,7 @@ Flags: `--agents` (5), `--rounds` (20 updates each), `--tasks` (3 shared tasks),
 
 Results from the in-process backend on a laptop (2026-11-28):
 
-| Agents × updates on tasks | Mode | Writes applied | Updates lost | Guard |
+| Agents × updates on tasks | Mode | Writes applied | Updates lost | guard |
 |---|---|---|---|---|
 | 5 × 20 on 3 | off | 100 | 64 | off |
 | 5 × 20 on 3 | shadow | 100 | 62 | reported 62: 61 lost, 1 extra; missed 1 |

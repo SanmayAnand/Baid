@@ -1,4 +1,4 @@
-//! Stale-write detection: BAiD Guard in shadow mode (ADR-012).
+//! Stale-write detection in shadow mode (ADR-012).
 //!
 //! A *stale write* is a `remember` about an entity that another session wrote after this
 //! session last saw it. In a team of agents that share memory, that is how one agent
