@@ -18,8 +18,9 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
   language's convention (`baid-core`, the `baid` binary, `baid_stale_writes_total`,
   `BAID_*`). Crates, binaries, env vars, config keys and repositories are renamed only with
   the owner's approval.
-- **Git is the owner's.** Claude prepares patches and verifies them and never commits, pushes
-  or merges. Patches live in `.notes/patches/` (git-ignored).
+- **Git.** All commits, pushes, issues and pull requests are made under the SanmayAnand
+  account only. A finished task is committed and pushed to the fork; changes reach
+  `froth-labs/BAiD` through an issue and a pull request that closes it.
 - **Every task ends ready to merge or not started.** One branch per task. Nothing lands with
   code that points at missing code. Unfinished work goes to `wip/<task>` with a
   `docs/handoff-<task>.md`.
