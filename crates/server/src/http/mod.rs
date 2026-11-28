@@ -61,16 +61,28 @@ impl ResponseForPanic for PanicTo500 {
     }
 }
 
-/// Admin API: health probes now; metrics, flush and reload come later. Bind it to loopback
-/// or a private network.
+/// Admin API: health probes and Prometheus metrics; flush and reload come later. Bind it to
+/// loopback or a private network.
 pub fn admin_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(admin_readyz))
+        .route("/metrics", get(metrics))
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Prometheus scrape endpoint (admin listener only): every counter in text format 0.0.4.
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.engine.fail_open().counters().prometheus_text(),
+    )
 }
 
 /// Liveness: the process is up and serving HTTP.

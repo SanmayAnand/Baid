@@ -221,8 +221,8 @@ impl ComponentBreaker {
     }
 }
 
-/// Counters for fail-open events. Plain atomics for now; plan T21 exports them as
-/// Prometheus metrics under the names given on each accessor.
+/// Counters for fail-open and stale-write events, exported on the admin listener's
+/// `/metrics` under the names given on each accessor ([`Counters::prometheus_text`]).
 #[derive(Debug, Default)]
 pub struct Counters {
     internal_errors: [AtomicU64; Component::ALL.len()],
@@ -302,6 +302,90 @@ impl Counters {
     /// session and never seen by the writing one.
     pub fn unchecked_entities(&self) -> u64 {
         self.unchecked_entities.load(Ordering::Relaxed)
+    }
+
+    /// Every counter in the Prometheus text exposition format (version 0.0.4), for the
+    /// admin listener's `/metrics`. Counters only; names and help text match the accessors.
+    pub fn prometheus_text(&self) -> String {
+        let mut out = String::new();
+        header(
+            &mut out,
+            "baid_internal_errors_total",
+            "Panics caught inside BAiD, by component.",
+        );
+        for c in Component::ALL {
+            sample(
+                &mut out,
+                "baid_internal_errors_total",
+                Some(c),
+                self.internal_errors(c),
+            );
+        }
+        header(
+            &mut out,
+            "baid_component_trips_total",
+            "Times a component was bypassed after repeated failures.",
+        );
+        for c in Component::ALL {
+            sample(
+                &mut out,
+                "baid_component_trips_total",
+                Some(c),
+                self.trips(c),
+            );
+        }
+        let plain: [(&str, &str, u64); 9] = [
+            (
+                "baid_stale_served_total",
+                "Recalls answered from an expired entry while the backend failed.",
+                self.stale_served(),
+            ),
+            (
+                "baid_cache_bypass_entered_total",
+                "Times a tenant went into cache bypass.",
+                self.bypass_entered(),
+            ),
+            (
+                "baid_cache_bypass_flush_failures_total",
+                "Cache flushes that failed, keeping a tenant in bypass.",
+                self.bypass_flush_failures(),
+            ),
+            (
+                "baid_task_restarts_total",
+                "Background tasks restarted after a panic.",
+                self.task_restarts(),
+            ),
+            (
+                "baid_stale_writes_total",
+                "Entities a remember was stale for: another session wrote them after this one last saw them.",
+                self.stale_writes(),
+            ),
+            (
+                "baid_stale_writes_refused_total",
+                "Writes refused in protect mode.",
+                self.stale_refused(),
+            ),
+            (
+                "baid_stale_reads_total",
+                "based_on entities another session changed after the writing session last saw them.",
+                self.stale_reads(),
+            ),
+            (
+                "baid_unchecked_writes_total",
+                "Applied writes the stale check could not fully cover.",
+                self.unchecked_writes(),
+            ),
+            (
+                "baid_unchecked_entities_total",
+                "Entities of such writes, written by another session and never seen by the writer.",
+                self.unchecked_entities(),
+            ),
+        ];
+        for (name, help, value) in plain {
+            header(&mut out, name, help);
+            sample(&mut out, name, None, value);
+        }
+        out
     }
 
     pub(crate) fn count_unchecked(&self, entities: usize) {
@@ -394,6 +478,22 @@ impl TenantEpochs {
         v.sort();
         v
     }
+}
+
+/// `# HELP` and `# TYPE` lines of one counter family.
+fn header(out: &mut String, name: &str, help: &str) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} counter");
+}
+
+/// One sample line, with a `component` label when given.
+fn sample(out: &mut String, name: &str, component: Option<Component>, value: u64) {
+    use std::fmt::Write as _;
+    let _ = match component {
+        Some(c) => writeln!(out, "{name}{{component=\"{}\"}} {value}", c.as_str()),
+        None => writeln!(out, "{name} {value}"),
+    };
 }
 
 /// The fail-open guard: component breakers, counters and tenant epochs.
