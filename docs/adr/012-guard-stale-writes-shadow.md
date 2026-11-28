@@ -1,4 +1,4 @@
-# ADR-012: BAiD Guard: report stale writes between sessions, shadow mode first
+# ADR-012: Report stale writes between sessions, shadow mode first
 
 ## Context
 

@@ -2,9 +2,10 @@ openapi: 3.1.0
 info:
   title: BAiD HTTP API
   version: 1.0.0
-  summary: Memory accelerator for AI agents.
+  summary: Fast, safe shared memory for teams of AI agents.
   description: |
-    BAiD sits between an agent and its memory backend. Agents call two operations:
+    BAiD sits between an agent and its memory backend. It caches recalls and catches stale
+    writes between sessions. Agents call two operations:
     `recall` (what do I already know about this?) and `remember` (store a durable fact).
 
     **Authentication.** Every `/v1` call needs `Authorization: Bearer <api key>`. The key
@@ -172,8 +173,10 @@ paths:
         "409":
           description: |
             `stale_write` (guard = protect only): another session changed one or more of the
-            fact's entities after this session last read them. Nothing was written. Recall
-            them and retry.
+            fact's entities after this session last read them. Nothing was written. Not
+            retryable as is (`retryable: false`): recall the entities in
+            `error.stale_writes` and `error.stale_reads`, rebuild the fact from what they
+            say now, then write again.
           content:
             application/json:
               schema:
@@ -438,7 +441,7 @@ components:
           type: array
           maxItems: 64
           description: |
-            Entities the fact relied on without being about it (BAiD Guard). If another
+            Entities the fact relied on without being about it (stale reads). If another
             session changed one after this session last read it, it is reported in
             `stale_reads` (shadow) or the write is refused with `stale_write` (protect).
           items:
@@ -464,8 +467,8 @@ components:
         stale_writes:
           type: array
           description: |
-            Entities another session wrote after this session last saw them (BAiD Guard,
-            shadow mode). The write was applied anyway. Omitted when empty.
+            Entities another session wrote after this session last saw them (shadow
+            mode). The write was applied anyway. Omitted when empty.
           items:
             $ref: "#/components/schemas/StaleWrite"
         stale_reads:

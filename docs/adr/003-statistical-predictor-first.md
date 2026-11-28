@@ -14,6 +14,6 @@ Trade-off accepted: Misses intent that only language understanding would catch.
 
 ## Status
 
-Accepted
+Accepted. Prefetch is scheduled after the memory-safety work ([ADR-013](013-direction-safety-and-speed.md)).
 
 Source: architecture.md section 13. Change this decision only with a new ADR.

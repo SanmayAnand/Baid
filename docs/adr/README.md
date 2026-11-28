@@ -14,7 +14,9 @@ next number; a changed decision gets a new ADR that supersedes the old one.
 | [006](006-mcp-main-surface.md) | MCP server as the main adoption surface | Accepted |
 | [007](007-one-adapter-trait.md) | One adapter trait with capability flags | Accepted |
 | [008](008-tenant-from-api-key.md) | Tenant comes from the API key, never the request body | Accepted |
-| [009](009-fail-open.md) | Fail open on any internal error | Accepted |
+| [009](009-fail-open.md) | Fail open on any internal error | Accepted; scope stated by [013](013-direction-safety-and-speed.md) |
 | [010](010-apache-2-core.md) | Apache-2.0 core; paid managed service later | Proposed |
 | [011](011-write-sequence-staleness.md) | Write sequence numbers instead of per-entity version snapshots (amends 004) | Accepted |
-| [012](012-guard-stale-writes-shadow.md) | BAiD Guard: report stale writes between sessions, shadow mode first | Accepted |
+| [012](012-guard-stale-writes-shadow.md) | Report stale writes between sessions, shadow mode first | Accepted |
+| [013](013-direction-safety-and-speed.md) | Memory safety first, acceleration kept; BAiD Engine only after teams pay (amends 009) | Accepted |
+| [014](014-ledger-api-for-wrappers.md) | How BAiD reaches a team's store: proxy for HTTP and MCP, a ledger-only API for wrappers | Accepted |

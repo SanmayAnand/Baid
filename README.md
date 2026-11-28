@@ -1,120 +1,169 @@
 # BAiD
 
-**A memory accelerator layer for AI agents.** BAiD sits between agents and the memory backend they
-already use (a Neo4j graph, an S3 bucket, Zep, Mem0). It serves repeated recalls from a cache,
-prefetches the next recall while the LLM is still thinking, and trims what comes back to the
-agent's token budget. Agent tasks get faster and cheaper with no change to the database.
+**Fast, safe shared memory for teams of AI agents.** BAiD sits between your agents and the
+memory store they already use (a Neo4j graph, an S3 bucket, later Postgres and framework
+stores) and does two jobs on that path:
 
-BAiD is a layer, not a database. It never holds source-of-truth data: everything it caches can
-be dropped and rebuilt from the backend.
+- **Memory safety.** When several agents share one memory, one of them can save a change built
+  on an old read and silently wipe out a teammate's newer work: a *lost update*. BAiD records
+  what each agent read, catches writes made on an outdated view, and can refuse them.
+- **Memory acceleration.** Repeated and shared recalls are answered from RAM, results are
+  trimmed to the agent's token budget, and next recalls will be prefetched while the model
+  is still thinking.
 
-> **Status: pre-alpha.** `recall` and `remember` work end to end over HTTP against Neo4j
-> (the `bolt` adapter) or the in-process `memory` adapter, with the RAM cache, API-key auth,
-> retries and a circuit breaker, and the staleness guarantees below. S3 (and S3-compatible
-> stores) work through the `s3` adapter. **Guard, shadow mode** (ADR-012): when an agent
-> writes about an entity a teammate changed after it last read it, `remember` reports it in
-> `stale_writes` and still applies the write. Prefetch and MCP are next. See the
-> [build plan](docs/build-plan.md).
+BAiD is a layer, not a database (ADR-001): nothing migrates, and everything it caches can be
+dropped and rebuilt from the store. A later stage, BAiD Engine, is a database of our own,
+built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 
-## Why
+> **Status: pre-alpha.** `recall` and `remember` work end to end over HTTP against Neo4j (the
+> `bolt` adapter), S3 and S3-compatible stores (`s3`), or the in-process `memory` adapter,
+> with the RAM cache, API-key auth, retries and a circuit breaker. Stale writes and stale
+> reads are reported (shadow mode) or refused (protect mode). Next: a Python SDK with a
+> LangGraph store wrapper (ADR-014), exported metrics and an audit report; then prefetch and
+> ranked packing. See the [build plan](docs/guard-build-plan.md).
 
-An agent loop looks like *think → recall → think → recall*. Every recall waits on a backend
-round trip, often tens to hundreds of milliseconds, and often for a question this or another
-session asked a moment ago. Meanwhile the LLM spends seconds thinking, and the backend sits
-idle. BAiD uses that idle time:
+## Memory safety
 
-- **Hits are memory lookups.** Repeated and shared questions are answered from RAM.
-- **Prefetch hides latency.** While the agent thinks, BAiD predicts its next recalls and loads
-  them, so the next recall is a hit.
-- **Packing saves tokens.** Results are deduplicated, ranked and trimmed to a budget in a
-  stable order, so the agent pays for less context.
+### The problem
 
-## How it works
+Two agents read task 42 at version 3. Agent A writes version 4. Agent B, still working from
+version 3, writes its own version 4 and A's change is gone. Nothing fails, nobody is told, and
+the team's memory now says something no agent intended. The more agents share a store, the
+more often this happens: in BAiD's own demo (in-process store), 50 agents making 500 updates
+to 5 tasks lost 482 of them (`docs/demo-neo4j.md`).
+
+### How BAiD catches it
 
 ```text
-              recall / remember (HTTP, MCP, Python SDK)
- Agent  ───────────────────────────────────────────────▶  BAiD
-                                                           │
-   read path      tenant from API key → cache key → RAM tier ──hit──▶ packer ──▶ agent
-                                                    │ miss
-                                                    ▼
-                                    single-flight load ──▶ backend (one call per key)
-
-   prefetch path  after the response: session tracker → predictor → budget governor
-                  → batched backend call → cached as low-priority "speculative" entries
-
-   write path     remember → backend write → ack → stamp entities with a write number
+ Agent (session "planner")          BAiD                               Your store
+   recall("task 42") ─────────▶  ledger: planner saw task-42 @ #17  ──▶  read
+   remember(..., entities=[task-42])
+                       ─────────▶  task-42 newest write #19 by "coder"
+                                   #19 > #17 and by someone else: STALE
+                                   shadow:  apply, return stale_writes ──▶ write
+                                   protect: refuse, 409 stale_write
 ```
 
-- **One contract per side.** Agents see two calls, `recall` and `remember`. Backends implement
-  one adapter trait with capability flags.
-- **Tenant isolation by construction.** The tenant comes only from the API key, and a cache
-  key cannot be built without one, so a cross-tenant hit is a type error, not a bug to catch.
-- **Writes are never undone by the cache.** Writes go through BAiD to the backend. After the
-  backend acknowledges, BAiD stamps every entity the write touched with the tenant's next
-  write number. Every cached result remembers the write number from when its load began, and
-  is refused (on put and on every read) if any entity it names or returns was stamped later.
-  So a slow read that started before a write can never serve pre-write data.
-- **A session always sees its own writes.** After a session writes, cached results loaded
-  before that write are misses for that session.
-- **What the TTL bounds.** A write can also *add* a result to someone else's cached search
-  (a new fact that now matches). Other sessions see such additions within the tenant's TTL,
-  the same bound as writes made outside BAiD.
-- **Stale-if-error.** While the backend times out, is unavailable or its circuit breaker is
-  open, BAiD may answer from an entry that expired up to `stale_if_error` ago (default 30 s,
-  at most 120 s and at most the TTL). The response says `"cache": "stale"` and gives the
-  entry's age in `age_ms`. Only the TTL is relaxed: an entry a write invalidated is never
-  served, a session never gets one older than its own last write, and `max_staleness` still
-  applies (`0` never gets one). While the backend is failing, the two TTL bounds above become
-  TTL + `stale_if_error`.
-- **Speculation is bounded.** Prefetch spends a fixed per-tenant budget, gets a deadline equal
-  to the session's think time, is cancelled the moment it stops being useful, and is the first
-  thing cut under load. Wrong guesses are evicted first.
-- **Fail open.** Any internal error falls back to calling the backend directly. BAiD can make
-  an agent faster, never less available. A cache, index or packer that keeps failing is
-  bypassed for a cooldown. If BAiD cannot record a write (so it could no longer tell which
-  cached results that write made stale), that tenant's cache is bypassed until it has been
-  flushed: slower, never wrong. `/readyz` says `degraded` (still 200) while a backend's breaker
-  is open or a tenant's cache is bypassed; the admin listener's `/readyz` says which tenants
-  and why. Panic messages are not logged unless `BAID_LOG_PANIC_MESSAGES=1`, because they can
-  contain request data.
+- **Two calls.** Agents `recall` (read) and `remember` (write). Each agent run uses its own
+  `session_id`. `DELETE /v1/sessions/{id}` ends a session.
+- **Write numbers.** BAiD gives every write a number per tenant, in the order the store
+  acknowledges writes (ADR-011).
+- **The ledger.** For each session, BAiD keeps the newest write number of each entity it has
+  seen, on recall and on its own writes. For each entity, it keeps the newest write and which
+  session made it.
+- **The check.** On `remember`, each entity in `entities` is checked. If another session wrote
+  it after this session last saw it, the write is stale. Entities in `based_on` (what the fact
+  relied on without being about it) are checked the same way and reported as `stale_reads`.
+- **The `guard` setting**, per tenant:
+  - `off`: no check.
+  - `shadow` (default): the write goes through. Stale entities come back in `stale_writes` /
+    `stale_reads`, are logged, and are counted (`baid_stale_writes_total`,
+    `baid_stale_reads_total`).
+  - `protect`: the write is refused with HTTP 409 `stale_write`, listing what changed and which
+    session changed it. It is not retryable as is: the agent recalls those entities, rebuilds
+    the fact, then writes again. Refusals are counted (`baid_stale_writes_refused_total`).
 
-The principles, in priority order: never wrong, then fast; fail open; bounded speculation; the
-backend stays the source of truth; one contract per side; measure before claiming.
+The counters exist in the server; exporting them on `/metrics` is planned.
+
+### What it does not catch
+
+Details in [ADR-012](docs/adr/012-guard-stale-writes-shadow.md):
+
+- entities the session never read through BAiD, and writes that name no entities;
+- writes that bypass BAiD and go straight to the store;
+- in protect mode, two writes whose checks both run within one store round trip (the check
+  runs before the write, not inside the store's transaction);
+- dependencies the agent relied on but did not name in `based_on`.
+
+The ledger lives in the BAiD process's memory: it starts empty after a restart, and each
+tenant must be served by one BAiD process.
+
+### Two ways to reach your store
+
+- **Proxy (today).** Agents call BAiD over HTTP (and later MCP); BAiD reads and writes the
+  store through an adapter (Neo4j, S3, in-memory) and checks every write inline.
+- **Wrapper (next, ADR-014).** The SDK wraps the store client your agents already use, such
+  as a LangGraph store. The wrapper reads and writes your store itself and tells BAiD what it
+  read and what it is about to write. BAiD is never inline on production writes in this mode.
+
+## Memory acceleration
+
+An agent loop looks like *think → recall → think → recall*. Every recall waits on a store
+round trip, often for a question this or another session asked a moment ago, while the store
+sits idle during the model's thinking time. BAiD uses that:
+
+- **Hits are memory lookups (today).** Repeated and shared questions are answered from a RAM
+  cache, with one backend call shared by concurrent misses on the same question.
+- **Packing (today, basic).** Results are trimmed to the request's `token_budget`. Ranking,
+  near-duplicate removal and exact token counts are planned.
+- **Prefetch (planned).** While the agent thinks, BAiD predicts its next recalls and loads
+  them, within a fixed per-tenant budget, so the next recall is a hit (ADR-003).
+
+### The cache never undoes a write
+
+- After the store acknowledges a write, BAiD stamps the entities it touched with the write
+  number. A cached result is refused if any entity it names or returns was stamped after its
+  load began, so a slow read that started before a write never serves pre-write data.
+- A session always sees its own writes.
+- A write can *add* a result to another session's cached search (a new fact that now matches);
+  other sessions see such additions within the tenant's TTL, the same bound as writes made
+  outside BAiD.
+- While the store times out or its circuit breaker is open, BAiD may answer from an entry that
+  expired up to `stale_if_error` ago (default 30 s), marked `"cache": "stale"` with `age_ms`.
+  The rules above still hold.
+
+The same write numbers drive both jobs: they keep the cache from serving stale data and tell
+BAiD when a write was made on a stale read.
+
+## Fail open, and where it stops
+
+A failure **inside** BAiD does not block your agents (ADR-009, ADR-013):
+
+- a panic in the cache, index, packer or session tracker falls back to the store (a miss, no
+  caching, an unpacked result), and a component that keeps failing is bypassed for a cooldown;
+- if the stale-write check itself fails, the write goes ahead unchecked;
+- if BAiD cannot record a write, that tenant's cache is bypassed until it has been flushed:
+  slower, never wrong.
+
+It stops there. A panic no inner guard catches returns HTTP 500. And when the BAiD process
+itself is down or unreachable, an agent that calls BAiD over HTTP cannot read or write through
+it. The SDK's plain client raises a clear error in that case; the store wrappers fall back to
+the wrapped store and count those writes as unguarded (ADR-015, planned).
+
+`/readyz` says `degraded` (still 200) while a store's breaker is open or a tenant's cache is
+bypassed; the admin listener's `/readyz` says which tenants and why.
 
 ## Repository layout
 
 ```text
 crates/
-  core/         baid-core: ids, cache keys, domain types, the five traits, config, errors
-  cache/        RAM and NVMe tiers, TTL, priorities, the version-guarded put
-  session/      per-session window, think-time estimate, expiry
-  predict/      next-query predictors: neighbour, transition, popularity, ensemble
-  pack/         dedupe, rank and trim to a token budget
-  invalidate/   entity → key index; bump-then-evict on writes
-  adapters/     Bolt (Neo4j), S3, later Zep and Mem0; retries, timeouts, circuit breaker
-  telemetry/    metrics, traces, structured logs
-  exec/         single-flight loads, prefetch executor, budget governor
-  mcp/          MCP server: recall and remember tools, stdio bridge
-  server/       the `baid` binary: HTTP API, admin API, wiring
-  memharness/   benchmark harness: datagen, trace replay, reports
+  core/         baid-core: ids, cache keys, domain types, the traits, config, errors
+  cache/        RAM tier, TTL, priorities, the write-number check on put and get
+  session/      sessions, read-your-writes floor, the stale-write ledger
+  invalidate/   entity → key index; evicts on writes
+  adapters/     Bolt (Neo4j), S3, in-memory; retries, timeouts, circuit breaker
+  exec/         single-flight loads (the prefetch executor comes here)
+  pack/         trim to a token budget (ranking and dedupe planned)
+  predict/      next-recall predictors (planned)
+  server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs
+  memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
+  mcp/, telemetry/   planned: MCP server, metrics export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
-api/            OpenAPI contract for the HTTP API (planned)
+api/            OpenAPI contract for the HTTP API (the boundary with the SDK)
 python/         Python SDK (planned)
-deploy/         docker-compose, Helm charts, Grafana dashboards (planned)
-bench/          benchmark datasets (manifests), traces and published reports
+deploy/         docker-compose for Neo4j, SeaweedFS (S3), Prometheus, Grafana
+bench/          benchmark dataset manifests
 docs/adr/       architecture decision records
-docs/build-plan.md  task list, status and design decisions
+docs/           build plans, demo, hand-off notes
 ```
 
-Crates depend only on lower layers: `baid-core` → building blocks → `exec` / `mcp` →
-binaries. `cargo xtask layers` enforces this in CI.
+Crates depend only on lower layers; `cargo xtask layers` enforces this in CI.
 
 ## Getting started (contributors)
 
 Requirements: Rust stable 1.91 or newer (picked up from `rust-toolchain.toml`) and
 [just](https://github.com/casey/just). Docker and
-[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) are needed for later steps.
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) are needed for the live tests.
 
 ```bash
 just check        # fmt, clippy -D warnings, layer and spawn rules, all tests
@@ -124,15 +173,18 @@ just up           # local Neo4j, SeaweedFS (S3), Prometheus, Grafana
 just test-live    # adapter and loader tests against the local stack
 just load         # generate the small benchmark dataset and load it into Neo4j and S3
 
+# the stale-write demo: agents sharing one memory, without the check, reporting, refusing
+cargo run -p server --example guard_demo -- --mode off
+cargo run -p server --example guard_demo -- --mode shadow
+cargo run -p server --example guard_demo -- --mode protect
+
 # run the server against a config (each tenant's API key comes from its api_key_env)
 cargo run -p server -- -c baid.toml check-config
 cargo run -p server -- -c baid.toml
 ```
 
-`just up` starts the local stack (Neo4j, SeaweedFS for S3, Prometheus, Grafana; see
-[deploy/](deploy/README.md)). `just load` writes a synthetic dataset straight into its
-backends, so run it with BAiD stopped (see [bench/](bench/README.md)). `just bench-small`
-comes with trace replay.
+See [deploy/](deploy/README.md) for the local stack, [bench/](bench/README.md) for the
+datasets and [docs/demo-neo4j.md](docs/demo-neo4j.md) for the demo on Neo4j.
 
 ## Configuration
 
@@ -147,8 +199,6 @@ admin_listen = "127.0.0.1:7071"
 
 [cache]
 ram_bytes = "2GiB"
-# nvme_dir = "/var/lib/baid"   # set to turn on the disk tier
-# nvme_bytes = "20GiB"
 
 [[tenants]]
 id = "acme"
@@ -157,32 +207,23 @@ adapter = "bolt"
 adapter_url = "bolt://neo4j:7687"
 adapter_user_env = "NEO4J_USER"
 adapter_password_env = "NEO4J_PASSWORD"
-ttl = "5m"              # hard upper bound on staleness
-stale_if_error = "30s"  # serve expired entries this long while the backend fails (max 120s)
+guard = "shadow"        # stale writes: off | shadow | protect
+ttl = "5m"              # hard upper bound on cache staleness
+stale_if_error = "30s"  # serve expired entries this long while the store fails (max 120s)
 
-[tenants.prefetch]
+[tenants.prefetch]      # parsed and validated today; used once prefetch is built
 enabled = true
 k = 4                   # candidates per recall
-min_confidence = 0.35
 calls_per_second = 20   # speculative call budget
-max_concurrent = 4
-safety_margin = "150ms" # subtracted from the think-time estimate
 ```
-
-## Deployment shapes
-
-One binary, three topologies; only the config changes.
-
-| Topology | When | Notes |
-| --- | --- | --- |
-| Sidecar | One agent app, strict latency | RAM tier only, one tenant |
-| Shared service | Many apps or users on one memory | NVMe tier on, many tenants, router hashes tenant then session |
-| Local dev | Demos, benchmarks, contributors | docker-compose runs Neo4j and SeaweedFS (S3) |
 
 ## Documentation
 
-- [Build plan](docs/build-plan.md): tasks, status, and departures from the spec
-- [Architecture decisions](docs/adr): why Rust, why fail open, why tenant-from-key, and more
+- [Build plan](docs/guard-build-plan.md): current tracks (memory safety, SDK, acceleration),
+  tasks and decisions
+- [Earlier build plan](docs/build-plan.md): tasks T01-T18 and the design gaps table
+- [Architecture decisions](docs/adr): start with ADR-013 (direction), ADR-012 (stale writes),
+  ADR-014 (how BAiD reaches your store) and ADR-003 (prefetch)
 - [Contributing](CONTRIBUTING.md): branches, pull requests, code rules
 - [Security](SECURITY.md): report issues privately; tenant isolation bugs are security bugs
 
