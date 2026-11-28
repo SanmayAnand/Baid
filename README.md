@@ -63,13 +63,16 @@ to 5 tasks lost 482 of them (`docs/demo-neo4j.md`).
     session changed it. It is not retryable as is: the agent recalls those entities, rebuilds
     the fact, then writes again. Refusals are counted (`baid_stale_writes_refused_total`).
 
-The counters exist in the server; exporting them on `/metrics` is planned.
+Writes the check cannot cover are reported in `unchecked` and counted
+(`baid_unchecked_writes_total`). The counters exist in the server; exporting them on
+`/metrics` is planned.
 
 ### What it does not catch
 
 Details in [ADR-012](docs/adr/012-guard-stale-writes-shadow.md):
 
-- entities the session never read through BAiD, and writes that name no entities;
+- entities the session never read through BAiD, and writes that name no entities (these are
+  reported in `unchecked` and counted, so you can see how much of your traffic was checked);
 - writes that bypass BAiD and go straight to the store;
 - in protect mode, two writes whose checks both run within one store round trip (the check
   runs before the write, not inside the store's transaction);

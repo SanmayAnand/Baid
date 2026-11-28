@@ -101,6 +101,10 @@ pub struct RememberResponse {
     /// Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_reads: Vec<StaleWriteJson>,
+    /// Entities of this write the stale check could not cover: another session wrote them
+    /// and this session never read them. Reported, never refused. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<EntityId>,
 }
 
 /// One entity a `remember` was stale for.
@@ -190,6 +194,7 @@ pub async fn remember(
         replayed: r.replayed,
         stale_writes: json(r.stale_writes),
         stale_reads: json(r.stale_reads),
+        unchecked: r.unchecked,
     }))
 }
 

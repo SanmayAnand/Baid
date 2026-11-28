@@ -375,3 +375,130 @@ async fn too_many_based_on_entities_is_invalid() {
         server::http::error::ApiError::InvalidArgument(_)
     ));
 }
+
+// C2: writes the stale check cannot cover.
+
+#[tokio::test]
+async fn a_blind_write_over_a_teammates_change_is_reported_as_unchecked() {
+    let (e, t) = setup();
+    e.remember(
+        &t,
+        &sid("planner"),
+        note("ticket 42: cookie flag", "ticket-42"),
+    )
+    .await
+    .unwrap();
+    // The coder never read ticket-42, so its write cannot be checked, only flagged.
+    let w = e
+        .remember(&t, &sid("coder"), note("ticket 42: CSS bug", "ticket-42"))
+        .await
+        .unwrap();
+    assert!(w.stale_writes.is_empty());
+    assert_eq!(w.unchecked, vec![ent("ticket-42")]);
+    let c = e.fail_open().counters();
+    assert_eq!((c.unchecked_writes(), c.unchecked_entities()), (1, 1));
+
+    // After reading it, the next write is checked.
+    e.recall(&t, about("coder", "ticket-42")).await.unwrap();
+    let again = e
+        .remember(&t, &sid("coder"), note("ticket 42: both", "ticket-42"))
+        .await
+        .unwrap();
+    assert!(again.unchecked.is_empty());
+    assert_eq!(c.unchecked_writes(), 1);
+}
+
+#[tokio::test]
+async fn new_entities_and_own_entities_are_not_unchecked() {
+    let (e, t) = setup();
+    let first = e
+        .remember(&t, &sid("planner"), note("new ticket", "ticket-99"))
+        .await
+        .unwrap();
+    assert!(first.unchecked.is_empty(), "nobody else wrote it");
+    let own = e
+        .remember(&t, &sid("planner"), note("new ticket, edited", "ticket-99"))
+        .await
+        .unwrap();
+    assert!(own.unchecked.is_empty(), "its own write");
+    assert_eq!(e.fail_open().counters().unchecked_writes(), 0);
+}
+
+#[tokio::test]
+async fn a_write_naming_no_entities_is_counted_as_unchecked() {
+    let (e, t) = setup();
+    let mut fact = note("a note about nothing in particular", "ticket-42");
+    fact.entities.clear();
+    let w = e.remember(&t, &sid("planner"), fact).await.unwrap();
+    assert!(w.unchecked.is_empty());
+    let c = e.fail_open().counters();
+    assert_eq!((c.unchecked_writes(), c.unchecked_entities()), (1, 0));
+}
+
+#[tokio::test]
+async fn an_unread_based_on_entity_is_unchecked() {
+    let (e, t) = setup();
+    e.remember(&t, &sid("planner"), note("policy: Lax", "policy-7"))
+        .await
+        .unwrap();
+    let w = e
+        .remember_based_on(
+            &t,
+            &sid("coder"),
+            note("fix follows the policy", "ticket-42"),
+            &[ent("policy-7")],
+        )
+        .await
+        .unwrap();
+    assert!(w.stale_reads.is_empty());
+    assert_eq!(w.unchecked, vec![ent("policy-7")]);
+}
+
+#[tokio::test]
+async fn protect_mode_applies_an_unchecked_write_and_counts_no_refused_one() {
+    let (e, _) = setup();
+    let t = protect();
+    e.remember(&t, &sid("planner"), note("x", "ticket-42"))
+        .await
+        .unwrap();
+    // Unchecked is reported, never refused.
+    let w = e
+        .remember(&t, &sid("coder"), note("y", "ticket-42"))
+        .await
+        .unwrap();
+    assert_eq!(w.unchecked, vec![ent("ticket-42")]);
+    assert_eq!(e.fail_open().counters().unchecked_writes(), 1);
+
+    // A refused (stale) write is not counted: it never happened.
+    e.recall(&t, about("reviewer", "ticket-42")).await.unwrap();
+    e.remember(&t, &sid("coder"), note("z", "ticket-42"))
+        .await
+        .unwrap();
+    assert!(e
+        .remember(&t, &sid("reviewer"), note("w", "ticket-42"))
+        .await
+        .is_err());
+    assert_eq!(e.fail_open().counters().unchecked_writes(), 1);
+}
+
+#[tokio::test]
+async fn off_mode_reports_nothing_unchecked() {
+    let (e, _) = setup();
+    let config: Config = toml::from_str(
+        "[[tenants]]\nid = \"acme\"\napi_key_env = \"K\"\nadapter = \"memory\"\nadapter_url = \"memory://\"\nguard = \"off\"\n",
+    )
+    .unwrap();
+    let t = Tenant {
+        id: config.tenants[0].id.clone(),
+        config: Arc::new(config.tenants[0].clone()),
+    };
+    e.remember(&t, &sid("planner"), note("x", "ticket-42"))
+        .await
+        .unwrap();
+    let w = e
+        .remember(&t, &sid("coder"), note("y", "ticket-42"))
+        .await
+        .unwrap();
+    assert!(w.unchecked.is_empty());
+    assert_eq!(e.fail_open().counters().unchecked_writes(), 0);
+}

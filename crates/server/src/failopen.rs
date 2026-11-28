@@ -234,6 +234,8 @@ pub struct Counters {
     stale_writes: AtomicU64,
     stale_refused: AtomicU64,
     stale_reads: AtomicU64,
+    unchecked_writes: AtomicU64,
+    unchecked_entities: AtomicU64,
 }
 
 impl Counters {
@@ -287,6 +289,25 @@ impl Counters {
     pub(crate) fn count_stale_reads(&self, entities: usize) {
         let n = u64::try_from(entities).unwrap_or(u64::MAX);
         self.stale_reads.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// `baid_unchecked_writes_total`: `remember` calls the stale check could not fully cover:
+    /// they named no entities, or one of their entities was written by another session and
+    /// never seen by this one.
+    pub fn unchecked_writes(&self) -> u64 {
+        self.unchecked_writes.load(Ordering::Relaxed)
+    }
+
+    /// `baid_unchecked_entities_total`: entities of such writes that were written by another
+    /// session and never seen by the writing one.
+    pub fn unchecked_entities(&self) -> u64 {
+        self.unchecked_entities.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_unchecked(&self, entities: usize) {
+        self.unchecked_writes.fetch_add(1, Ordering::Relaxed);
+        let n = u64::try_from(entities).unwrap_or(u64::MAX);
+        self.unchecked_entities.fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn count_stale_refused(&self) {

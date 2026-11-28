@@ -59,6 +59,13 @@ found", and never puts a tenant into cache bypass.
   `baid_stale_reads_total`) or refuse the write with `stale_write` and `error.stale_reads`
   (protect). An entity in both lists is checked once, as a write. Not seen: what an agent
   relied on but did not name, and entities it never read through BAiD.
+- Unchecked writes (C2): an entity another session wrote through BAiD that this session
+  never saw (never read, or past `MAX_SEEN_PER_SESSION`) cannot be checked, so a write about
+  it may overwrite a teammate's change unreported. In `shadow` and `protect` modes such
+  entities come back in `unchecked` (never refused) and are counted
+  (`baid_unchecked_writes_total`, `baid_unchecked_entities_total`); a write that names no
+  entities is counted as unchecked too. An entity nobody else wrote is not unchecked. Counted
+  only once the backend acknowledges the write, so refused and failed writes do not count.
 - Next: Postgres and LangGraph-store adapter (TG5), audit report (TG6).
 
 ## Status

@@ -302,3 +302,36 @@ async fn based_on_reports_a_stale_read_over_http() {
     assert_eq!(v["stale_reads"][0]["entity"], "policy-7", "{v}");
     assert_eq!(v["stale_reads"][0]["by"], "planner", "{v}");
 }
+
+#[tokio::test]
+async fn a_blind_write_reports_unchecked_over_http() {
+    let app = app().await;
+    remember(
+        &app,
+        ACME,
+        "planner",
+        "ticket 42: cookie flag",
+        &["ticket-42"],
+    )
+    .await;
+    let body = json!({
+        "session_id": "coder",
+        "text": "ticket 42: CSS bug",
+        "entities": ["ticket-42"],
+    })
+    .to_string();
+    let (s, v) = send(&app, "POST", "/v1/remember", Some(ACME), &body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["unchecked"], json!(["ticket-42"]), "{v}");
+
+    // Covered writes leave the field out.
+    let body = json!({
+        "session_id": "planner",
+        "text": "ticket 42: cookie flag, again",
+        "entities": ["ticket-42"],
+    })
+    .to_string();
+    let (s, v) = send(&app, "POST", "/v1/remember", Some(ACME), &body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.get("unchecked").is_none(), "{v}");
+}
