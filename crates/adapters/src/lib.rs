@@ -8,18 +8,12 @@
 //! Zep and Mem0 come after launch.
 
 mod bolt;
-#[cfg(feature = "harness")]
-mod purge;
 mod registry;
 mod resilient;
 mod s3;
 
 pub use baid_core::MemoryBackend;
 pub use bolt::{lucene_query, BoltBackend, BoltConfig};
-#[cfg(feature = "harness")]
-pub use purge::{
-    is_dataset_tenant, is_trace_prefix, PurgeError, PurgeGuard, PurgeReport, StoredCounts,
-};
-pub use registry::{BreakerProbe, BuildError, Credentials, Registry, S3_SCAN_LIMIT};
+pub use registry::{BreakerProbe, BuildError, Credentials, Registry};
 pub use resilient::{BreakerPolicy, BreakerState, Resilient, RetryPolicy};
 pub use s3::{S3Backend, S3Config};

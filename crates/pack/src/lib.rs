@@ -7,9 +7,12 @@ use std::collections::HashSet;
 
 use baid_core::{MemoryItem, PackedContext, Packer, TokenBudget};
 
-/// Rough token count when the item has none. It lives in `baid-core` so the benchmark
-/// harness counts exactly as the packer does (G33).
-pub use baid_core::estimate_tokens;
+/// Rough token count when the item has none: about four bytes of English per token.
+pub fn estimate_tokens(text: &str) -> u32 {
+    u32::try_from(text.len().div_ceil(4))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
 
 /// Keeps items in the order given, drops repeated ids, and skips any item that would push
 /// the total past the budget (smaller later items may still fit).

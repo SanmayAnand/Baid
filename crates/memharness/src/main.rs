@@ -13,9 +13,6 @@ use memharness::datagen::{self, Scale};
 use memharness::dataset::Dataset;
 use memharness::load::{load, LoadOptions};
 use memharness::probe::{first_listening, DEFAULT_BAID_ADDRS};
-use memharness::stats::{fmt_bp, fmt_x100};
-use memharness::trace::Profile;
-use memharness::tracegen;
 use memharness::verify::{verify, VerifyOptions};
 
 /// Deadline of one backend call, including `Resilient`'s retries.
@@ -46,66 +43,6 @@ enum Cmd {
     },
     /// Load a dataset into backends, straight through the adapters (BAiD must be stopped).
     Load(Box<LoadArgs>),
-    /// Replay a trace against a backend: warm-up, then measured runs, purging between runs.
-    Replay(Box<ReplayArgs>),
-    /// Check a replay report against its raw output and re-render its Markdown.
-    Report {
-        /// The report's JSON file.
-        #[arg(long)]
-        check: PathBuf,
-        /// Directory the report's raw paths are relative to.
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-    },
-    /// Generate agent traces for a dataset into <out>/<dataset>.<profile>-s<seed>-v<tracegen>/.
-    Tracegen {
-        #[command(flatten)]
-        sel: DatasetSel,
-        #[command(flatten)]
-        args: TracegenArgs,
-    },
-}
-
-/// Which dataset: a directory, or a scale and seed under a root.
-#[derive(clap::Args, Clone)]
-struct DatasetSel {
-    /// The dataset directory (holding manifest.json and memories.jsonl).
-    #[arg(long, required_unless_present = "scale", conflicts_with = "scale")]
-    dataset: Option<PathBuf>,
-    /// Or: the dataset's scale, to find it under --datasets by scale and seed.
-    #[arg(long, value_enum)]
-    scale: Option<Scale>,
-    /// The dataset's seed (with --scale).
-    #[arg(long, default_value_t = 42)]
-    dataset_seed: u64,
-    /// Directory that holds the dataset directories (with --scale).
-    #[arg(long, default_value = "bench/datasets")]
-    datasets: PathBuf,
-}
-
-impl DatasetSel {
-    fn dir(&self) -> anyhow::Result<PathBuf> {
-        match (&self.dataset, self.scale) {
-            (Some(d), _) => Ok(d.clone()),
-            (None, Some(scale)) => Ok(self
-                .datasets
-                .join(datagen::dataset_name(scale, self.dataset_seed))),
-            (None, None) => bail!("give --dataset or --scale"),
-        }
-    }
-}
-
-#[derive(clap::Args)]
-struct TracegenArgs {
-    /// Locality profiles to generate (repeatable); all four when not given.
-    #[arg(long = "profile")]
-    profiles: Vec<String>,
-    /// The trace seed; the same dataset, profile and seed always give the same bytes.
-    #[arg(long, default_value_t = 1)]
-    seed: u64,
-    /// Directory that holds the trace directories.
-    #[arg(long, default_value = "bench/traces")]
-    out: PathBuf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -149,13 +86,6 @@ struct LoadArgs {
     /// the dataset's tenants: the load bypasses BAiD's write log.
     #[arg(long)]
     allow_running_baid: bool,
-    #[command(flatten)]
-    conn: Conn,
-}
-
-/// How to reach BAiD's ports and the backends (env `BAID_LOAD_*`; `just` sets local ones).
-#[derive(clap::Args, Clone)]
-struct Conn {
     /// Where BAiD would listen (repeatable); defaults to 127.0.0.1:7070 and :7071.
     #[arg(long = "baid-addr")]
     baid_addrs: Vec<SocketAddr>,
@@ -210,54 +140,7 @@ async fn run(cli: Cli) -> anyhow::Result<bool> {
             Ok(true)
         }
         Cmd::Load(args) => load_cmd(*args).await,
-        Cmd::Replay(args) => replay_cmd(*args).await,
-        Cmd::Report { check, root } => report_cmd(&check, &root),
-        Cmd::Tracegen { sel, args } => tracegen_cmd(&sel, &args),
     }
-}
-
-fn tracegen_cmd(sel: &DatasetSel, a: &TracegenArgs) -> anyhow::Result<bool> {
-    let ds = Dataset::open(sel.dir()?)?;
-    let profiles: Vec<&Profile> = if a.profiles.is_empty() {
-        tracegen::PROFILES.iter().collect()
-    } else {
-        a.profiles
-            .iter()
-            .map(|n| {
-                tracegen::profile(n).with_context(|| {
-                    let names: Vec<&str> =
-                        tracegen::PROFILES.iter().map(|p| p.name.as_ref()).collect();
-                    format!("unknown profile {n:?}; profiles are {}", names.join(", "))
-                })
-            })
-            .collect::<anyhow::Result<_>>()?
-    };
-    for p in profiles {
-        let (dir, m) = tracegen::write_trace(&a.out, &ds, p, a.seed)?;
-        let r = &m.realised;
-        println!(
-            "{}: {} sessions, {} recalls, {} remembers, {} bytes, blake3 {}\n  realised: \
-             repeats within a session {}, across sessions {}, neighbour moves {}, distinct \
-             entities per session {} (p95 {}), recalls per session {}, remembers {}, think \
-             p50 {} ms p95 {} ms",
-            dir.display(),
-            m.counts.sessions,
-            m.counts.recalls,
-            m.counts.remembers,
-            m.bytes,
-            m.blake3,
-            fmt_bp(r.repeat_within_session_bp),
-            fmt_bp(r.repeat_across_sessions_bp),
-            fmt_bp(r.neighbour_moves_bp),
-            fmt_x100(r.distinct_entities_mean_x100),
-            r.distinct_entities_p95,
-            fmt_x100(r.recalls_per_session_x100),
-            fmt_x100(r.remembers_per_session_x100),
-            r.think_ms_p50,
-            r.think_ms_p95,
-        );
-    }
-    Ok(true)
 }
 
 async fn load_cmd(a: LoadArgs) -> anyhow::Result<bool> {
@@ -276,13 +159,13 @@ async fn load_cmd(a: LoadArgs) -> anyhow::Result<bool> {
     );
 
     if !a.verify_only {
-        let addrs: Vec<SocketAddr> = if a.conn.baid_addrs.is_empty() {
+        let addrs: Vec<SocketAddr> = if a.baid_addrs.is_empty() {
             DEFAULT_BAID_ADDRS
                 .iter()
                 .filter_map(|s| s.parse().ok())
                 .collect()
         } else {
-            a.conn.baid_addrs.clone()
+            a.baid_addrs.clone()
         };
         if let Some(addr) = first_listening(&addrs).await {
             if !a.allow_running_baid {
@@ -304,12 +187,12 @@ async fn load_cmd(a: LoadArgs) -> anyhow::Result<bool> {
     for target in &a.targets {
         let ok = match target {
             Target::Bolt => {
-                let Some(url) = a.conn.neo4j_url.clone() else {
+                let Some(url) = a.neo4j_url.clone() else {
                     bail!("--target bolt needs --neo4j-url (or BAID_LOAD_NEO4J_URL)");
                 };
                 let inner = BoltBackend::connect(BoltConfig {
-                    user: Some(a.conn.neo4j_user.clone()),
-                    password: a.conn.neo4j_password.clone(),
+                    user: Some(a.neo4j_user.clone()),
+                    password: a.neo4j_password.clone(),
                     max_connections: a.concurrency + 4,
                     call_timeout: DRIVER_TIMEOUT,
                     ..BoltConfig::new(url)
@@ -320,13 +203,13 @@ async fn load_cmd(a: LoadArgs) -> anyhow::Result<bool> {
                 one_target(&backend, "bolt", &ds, &a, true).await?
             }
             Target::S3 => {
-                let Some(url) = a.conn.s3_url.clone() else {
+                let Some(url) = a.s3_url.clone() else {
                     bail!("--target s3 needs --s3-url (or BAID_LOAD_S3_URL)");
                 };
                 let inner = S3Backend::connect(S3Config {
                     url,
-                    access_key: a.conn.s3_key.clone(),
-                    secret_key: a.conn.s3_secret.clone(),
+                    access_key: a.s3_key.clone(),
+                    secret_key: a.s3_secret.clone(),
                     call_timeout: DRIVER_TIMEOUT,
                     scan_limit: 1_000,
                 })
