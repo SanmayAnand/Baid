@@ -99,8 +99,9 @@ impl ApiError {
     pub fn retryable(&self) -> bool {
         match self {
             ApiError::Backend(e) => e.is_retryable(),
-            // After the agent recalls the entities again, the same write succeeds.
-            ApiError::RateLimited | ApiError::Internal | ApiError::StaleWrite { .. } => true,
+            ApiError::RateLimited | ApiError::Internal => true,
+            // Not `StaleWrite`: the same write fails the same way until the agent recalls the
+            // changed entities and rebuilds the fact, so a generic retry would loop.
             _ => false,
         }
     }
@@ -210,7 +211,7 @@ mod tests {
                 },
                 409,
                 "stale_write",
-                true,
+                false,
             ),
         ];
         let mut seen = std::collections::BTreeSet::new();

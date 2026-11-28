@@ -172,8 +172,10 @@ paths:
         "409":
           description: |
             `stale_write` (guard = protect only): another session changed one or more of the
-            fact's entities after this session last read them. Nothing was written. Recall
-            them and retry.
+            fact's entities after this session last read them. Nothing was written. Not
+            retryable as is (`retryable: false`): recall the entities in
+            `error.stale_writes` and `error.stale_reads`, rebuild the fact from what they
+            say now, then write again.
           content:
             application/json:
               schema:
