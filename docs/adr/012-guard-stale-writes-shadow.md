@@ -47,8 +47,13 @@ found", and never puts a tenant into cache bypass.
   `MAX_SEEN_PER_SESSION` (4,096) for one session.
 - Memory: one map per live session (bounded) and one entry per written entity per tenant
   (like the write log). Ending or expiring a session frees its map.
-- Next steps, each its own task: a protect mode that refuses a stale write with a short diff
-  the agent can act on; stale reads across several entities; per-tenant on/off.
+- Per-tenant `guard` setting: `off`, `shadow` (default) or `protect`. Protect (TG3) refuses a
+  stale write with `409 stale_write` and the entities that changed, before the backend is
+  called; the agent recalls them and retries. If the check fails, the write goes ahead.
+- Measured with `guard_demo` (TG2, `docs/demo-neo4j.md`): 50 agents on 5 tasks, shadow
+  reported all 482 lost updates with none missed; protect cut lost updates from 484 to 23,
+  the rest falling inside the round-trip window above.
+- Next: stale reads across several entities (TG4).
 
 ## Status
 

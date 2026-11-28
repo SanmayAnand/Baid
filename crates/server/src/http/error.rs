@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use baid_core::{BackendError, RequestError, TokenBudgetError};
 use serde_json::json;
+use session::StaleWrite;
 
 /// An error returned to an API caller.
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +39,10 @@ pub enum ApiError {
     /// Something inside BAiD failed. Details go to the log, never to the caller.
     #[error("internal")]
     Internal,
+    /// Protect mode refused a write: another session changed these entities after this
+    /// session last saw them (ADR-012).
+    #[error("stale write: {} entities changed by another session since this session last read them; recall them and retry", .0.len())]
+    StaleWrite(Vec<StaleWrite>),
 }
 
 impl ApiError {
@@ -52,6 +57,7 @@ impl ApiError {
         "rate_limited",
         "not_found",
         "internal",
+        "stale_write",
     ];
 
     /// HTTP status.
@@ -64,6 +70,7 @@ impl ApiError {
             ApiError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::StaleWrite(_) => StatusCode::CONFLICT,
         }
     }
 
@@ -78,6 +85,7 @@ impl ApiError {
             ApiError::RateLimited => "rate_limited",
             ApiError::NotFound => "not_found",
             ApiError::Internal => "internal",
+            ApiError::StaleWrite(_) => "stale_write",
         }
     }
 
@@ -85,7 +93,8 @@ impl ApiError {
     pub fn retryable(&self) -> bool {
         match self {
             ApiError::Backend(e) => e.is_retryable(),
-            ApiError::RateLimited | ApiError::Internal => true,
+            // After the agent recalls the entities again, the same write succeeds.
+            ApiError::RateLimited | ApiError::Internal | ApiError::StaleWrite(_) => true,
             _ => false,
         }
     }
@@ -116,13 +125,26 @@ impl From<TokenBudgetError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = json!({
+        let mut body = json!({
             "error": {
                 "code": self.code(),
                 "message": self.public_message(),
                 "retryable": self.retryable(),
             }
         });
+        if let ApiError::StaleWrite(stale) = &self {
+            body["error"]["stale_writes"] = stale
+                .iter()
+                .map(|w| {
+                    json!({
+                        "entity": w.entity,
+                        "seen": w.seen,
+                        "latest": w.latest,
+                        "by": w.by,
+                    })
+                })
+                .collect();
+        }
         (self.status(), Json(body)).into_response()
     }
 }
@@ -170,6 +192,7 @@ mod tests {
             (ApiError::RateLimited, 429, "rate_limited", true),
             (ApiError::Internal, 500, "internal", true),
             (ApiError::NotFound, 404, "not_found", false),
+            (ApiError::StaleWrite(Vec::new()), 409, "stale_write", true),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (err, status, code, retry) in cases {

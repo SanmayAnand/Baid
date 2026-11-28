@@ -182,3 +182,89 @@ async fn ending_a_session_forgets_its_view() {
         .unwrap();
     assert!(w.stale_writes.is_empty());
 }
+
+fn protect() -> Tenant {
+    let config: Config = toml::from_str(
+        "[[tenants]]\nid = \"acme\"\napi_key_env = \"K\"\nadapter = \"memory\"\nadapter_url = \"memory://\"\nguard = \"protect\"\n",
+    )
+    .unwrap();
+    Tenant {
+        id: config.tenants[0].id.clone(),
+        config: Arc::new(config.tenants[0].clone()),
+    }
+}
+
+#[tokio::test]
+async fn protect_mode_refuses_a_stale_write_until_the_agent_reads_again() {
+    let (e, _) = setup();
+    let t = protect();
+    e.recall(&t, about("planner", "ticket-42")).await.unwrap();
+    e.recall(&t, about("coder", "ticket-42")).await.unwrap();
+    e.remember(
+        &t,
+        &sid("planner"),
+        note("ticket 42 owner: planner", "ticket-42"),
+    )
+    .await
+    .unwrap();
+
+    let refused = e
+        .remember(
+            &t,
+            &sid("coder"),
+            note("ticket 42 owner: coder", "ticket-42"),
+        )
+        .await
+        .unwrap_err();
+    match refused {
+        server::http::error::ApiError::StaleWrite(stale) => {
+            assert_eq!(stale.len(), 1);
+            assert_eq!(stale[0].by, sid("planner"));
+        }
+        other => panic!("expected StaleWrite, got {other:?}"),
+    }
+    assert_eq!(e.fail_open().counters().stale_refused(), 1);
+    let r = e.recall(&t, about("reviewer", "ticket-42")).await.unwrap();
+    assert!(
+        !r.packed
+            .items
+            .iter()
+            .any(|i| i.text.contains("owner: coder")),
+        "the refused write never reached the backend"
+    );
+
+    // The coder reads the planner's change, then the same write goes through.
+    e.recall(&t, about("coder", "ticket-42")).await.unwrap();
+    let ok = e
+        .remember(
+            &t,
+            &sid("coder"),
+            note("ticket 42 owner: coder", "ticket-42"),
+        )
+        .await
+        .unwrap();
+    assert!(ok.stale_writes.is_empty());
+}
+
+#[tokio::test]
+async fn off_mode_does_not_check() {
+    let (e, _) = setup();
+    let config: Config = toml::from_str(
+        "[[tenants]]\nid = \"acme\"\napi_key_env = \"K\"\nadapter = \"memory\"\nadapter_url = \"memory://\"\nguard = \"off\"\n",
+    )
+    .unwrap();
+    let t = Tenant {
+        id: config.tenants[0].id.clone(),
+        config: Arc::new(config.tenants[0].clone()),
+    };
+    e.recall(&t, about("coder", "ticket-42")).await.unwrap();
+    e.remember(&t, &sid("planner"), note("x", "ticket-42"))
+        .await
+        .unwrap();
+    let w = e
+        .remember(&t, &sid("coder"), note("y", "ticket-42"))
+        .await
+        .unwrap();
+    assert!(w.stale_writes.is_empty());
+    assert_eq!(e.fail_open().counters().stale_writes(), 0);
+}

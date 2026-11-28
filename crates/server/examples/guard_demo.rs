@@ -1,0 +1,396 @@
+//! BAiD Guard demo (TG2): a team of agents shares one memory and keeps updating the same
+//! few tasks. Each agent reads a task, thinks, then writes the next version of it. When two
+//! agents read the same version and both write, one of them silently builds on an outdated
+//! view: a lost update.
+//!
+//! The demo keeps its own ground truth of every write, so it can tell how many updates
+//! were really lost, and compares that with what BAiD reported (shadow) or refused
+//! (protect). With `--audit-to-neo4j` it also writes the result to Neo4j as a graph.
+//!
+//! ```text
+//! # in-process memory backend, no setup
+//! cargo run -p server --example guard_demo -- --agents 5 --mode shadow
+//! cargo run -p server --example guard_demo -- --agents 5 --mode protect
+//! # Neo4j (see docs/demo-neo4j.md)
+//! cargo run -p server --example guard_demo -- --backend bolt --audit-to-neo4j
+//! ```
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)] // demo binary
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use adapters::{Credentials, Registry};
+use baid_core::{Config, EntityId, Fact, Filters, RecallRequest, SessionId, TokenBudget};
+use cache::{RamStore, SystemClock, TierConfig};
+use clap::{Parser, ValueEnum};
+use pack::TruncatingPacker;
+use server::auth::Tenant;
+use server::engine::Engine;
+use server::http::error::ApiError;
+use session::Sessions;
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq)]
+enum Mode {
+    Off,
+    Shadow,
+    Protect,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq)]
+enum BackendKind {
+    Memory,
+    Bolt,
+}
+
+#[derive(Parser, Debug)]
+#[command(about = "Agents sharing one memory: how many updates are lost, and what BAiD Guard sees")]
+struct Args {
+    /// Agents working at the same time.
+    #[arg(long, default_value_t = 5)]
+    agents: usize,
+    /// Updates each agent makes.
+    #[arg(long, default_value_t = 20)]
+    rounds: usize,
+    /// Shared tasks the agents update.
+    #[arg(long, default_value_t = 3)]
+    tasks: usize,
+    /// Longest think time between reading and writing, in ms.
+    #[arg(long, default_value_t = 40)]
+    think_ms: u64,
+    /// Guard mode.
+    #[arg(long, value_enum, default_value_t = Mode::Shadow)]
+    mode: Mode,
+    /// Memory backend.
+    #[arg(long, value_enum, default_value_t = BackendKind::Memory)]
+    backend: BackendKind,
+    /// Bolt URL for `--backend bolt` and `--audit-to-neo4j`.
+    #[arg(long, default_value = "bolt://127.0.0.1:7687")]
+    neo4j_url: String,
+    /// Neo4j user.
+    #[arg(long, default_value = "neo4j")]
+    neo4j_user: String,
+    /// Neo4j password (or set NEO4J_PASSWORD).
+    #[arg(long, env = "NEO4J_PASSWORD", default_value = "baid-dev-password")]
+    neo4j_password: String,
+    /// Write the run to Neo4j as a graph of agents, tasks and stale writes.
+    #[arg(long)]
+    audit_to_neo4j: bool,
+    /// Seed for the agents' choices.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+}
+
+/// SplitMix64: small, deterministic, no dependency.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+/// One stale write BAiD reported or refused, for the summary and the Neo4j graph.
+#[derive(Clone, Debug)]
+struct Event {
+    agent: String,
+    task: String,
+    seen: u64,
+    latest: u64,
+    by: String,
+    refused: bool,
+}
+
+#[derive(Default)]
+struct Tally {
+    applied: usize,
+    lost: usize,
+    reported: usize,
+    caught: usize,
+    missed: usize,
+    extra: usize,
+    refused: usize,
+    gave_up: usize,
+    latencies: Vec<Duration>,
+    events: Vec<Event>,
+}
+
+fn tenant_config(args: &Args) -> Config {
+    let (adapter, url) = match args.backend {
+        BackendKind::Memory => ("memory", "memory://".to_owned()),
+        BackendKind::Bolt => ("bolt", args.neo4j_url.clone()),
+    };
+    let guard = match args.mode {
+        Mode::Off => "off",
+        Mode::Shadow => "shadow",
+        Mode::Protect => "protect",
+    };
+    toml::from_str(&format!(
+        "[[tenants]]\nid = \"demo\"\napi_key_env = \"BAID_DEMO_KEY\"\nadapter = \"{adapter}\"\nadapter_url = \"{url}\"\nbackend_timeout = \"5s\"\nguard = \"{guard}\"\n"
+    ))
+    .expect("valid demo config")
+}
+
+fn ent(s: &str) -> EntityId {
+    EntityId::new(s).unwrap()
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    let config = tenant_config(&args);
+    let t = Tenant {
+        id: config.tenants[0].id.clone(),
+        config: Arc::new(config.tenants[0].clone()),
+    };
+    let user = args.neo4j_user.clone();
+    let password = args.neo4j_password.clone();
+    let registry = Registry::from_config(&config, |_| Credentials {
+        user: Some(user.clone()),
+        password: Some(password.clone()),
+    })
+    .await
+    .expect("backend");
+    let store = RamStore::new(Arc::new(SystemClock));
+    store.add_tenant(t.id.clone(), TierConfig::with_capacity(64 << 20));
+    let engine = Arc::new(Engine::new(
+        Arc::new(store),
+        registry,
+        Arc::new(TruncatingPacker),
+        Arc::new(Sessions::new()),
+    ));
+
+    // A fresh namespace per run, so reruns against Neo4j don't see old versions.
+    let run = format!(
+        "r{}",
+        args.seed ^ (Instant::now().elapsed().as_nanos() as u64) ^ std::process::id() as u64
+    );
+    let tasks: Vec<String> = (1..=args.tasks)
+        .map(|i| format!("{run}-task-{i}"))
+        .collect();
+    let seed_session = SessionId::new("seed").unwrap();
+    for task in &tasks {
+        engine
+            .remember(&t, &seed_session, fact(task, 0, "seed"))
+            .await
+            .expect("seed write");
+    }
+
+    // Ground truth: the newest applied version of each task, in the order writes were
+    // acknowledged.
+    let truth: Arc<Mutex<HashMap<String, u64>>> =
+        Arc::new(Mutex::new(tasks.iter().map(|t| (t.clone(), 0)).collect()));
+    let tally = Arc::new(Mutex::new(Tally::default()));
+
+    println!(
+        "BAiD Guard demo: {} agents x {} updates on {} shared tasks, mode {:?}, backend {:?}",
+        args.agents, args.rounds, args.tasks, args.mode, args.backend
+    );
+    let started = Instant::now();
+    let mut handles = Vec::new();
+    for a in 0..args.agents {
+        let engine = Arc::clone(&engine);
+        let t = t.clone();
+        let tasks = tasks.clone();
+        let truth = Arc::clone(&truth);
+        let tally = Arc::clone(&tally);
+        let (rounds, think_ms, mode) = (args.rounds, args.think_ms, args.mode);
+        let mut rng = Rng(args.seed.wrapping_add(a as u64 * 7919));
+        // spawn-ok: demo binary; every task is awaited below before exit
+        handles.push(tokio::spawn(async move {
+            let name = format!("agent-{}", a + 1);
+            let session = SessionId::new(&name).unwrap();
+            for _ in 0..rounds {
+                let task = tasks[rng.below(tasks.len() as u64) as usize].clone();
+                let mut attempts = 0;
+                loop {
+                    attempts += 1;
+                    engine
+                        .recall(&t, about(&session, &task))
+                        .await
+                        .expect("recall");
+                    // Every write acknowledged before the recall returned is in what the
+                    // agent was shown (BAiD never serves pre-write data). So this is the
+                    // newest version the agent can possibly have built on.
+                    let seen = *truth.lock().unwrap().get(&task).unwrap();
+                    tokio::time::sleep(Duration::from_millis(1 + rng.below(think_ms.max(1)))).await;
+                    let began = Instant::now();
+                    let res = engine
+                        .remember(&t, &session, fact(&task, seen + 1, &name))
+                        .await;
+                    let took = began.elapsed();
+                    match res {
+                        Ok(w) => {
+                            let lost = {
+                                let mut tr = truth.lock().unwrap();
+                                let v = tr.get_mut(&task).unwrap();
+                                let lost = *v > seen;
+                                *v += 1;
+                                lost
+                            };
+                            let reported = !w.stale_writes.is_empty();
+                            let mut tl = tally.lock().unwrap();
+                            tl.applied += 1;
+                            tl.latencies.push(took);
+                            tl.lost += usize::from(lost);
+                            tl.reported += usize::from(reported);
+                            tl.caught += usize::from(lost && reported);
+                            tl.missed += usize::from(lost && !reported);
+                            tl.extra += usize::from(reported && !lost);
+                            for s in w.stale_writes {
+                                tl.events.push(Event {
+                                    agent: name.clone(),
+                                    task: s.entity.to_string(),
+                                    seen: s.seen,
+                                    latest: s.latest,
+                                    by: s.by.to_string(),
+                                    refused: false,
+                                });
+                            }
+                            break;
+                        }
+                        Err(ApiError::StaleWrite(stale)) if mode == Mode::Protect => {
+                            let mut tl = tally.lock().unwrap();
+                            tl.refused += 1;
+                            for s in stale {
+                                tl.events.push(Event {
+                                    agent: name.clone(),
+                                    task: s.entity.to_string(),
+                                    seen: s.seen,
+                                    latest: s.latest,
+                                    by: s.by.to_string(),
+                                    refused: true,
+                                });
+                            }
+                            if attempts >= 10 {
+                                tl.gave_up += 1;
+                                break;
+                            }
+                            // Read again and retry.
+                        }
+                        Err(e) => panic!("remember failed: {e}"),
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let elapsed = started.elapsed();
+
+    let mut tl = std::mem::take(&mut *tally.lock().unwrap());
+    tl.latencies.sort_unstable();
+    let pct = |p: f64| {
+        tl.latencies
+            .get(((tl.latencies.len() as f64 - 1.0) * p).round() as usize)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    };
+    println!();
+    println!("  writes applied ............ {}", tl.applied);
+    println!("  updates lost .............. {} (written on a view older than a teammate's acknowledged change)", tl.lost);
+    match args.mode {
+        Mode::Off => println!("  BAiD Guard ................ off"),
+        Mode::Shadow => {
+            println!("  reported by BAiD .......... {}", tl.reported);
+            println!("    lost and reported ....... {}", tl.caught);
+            println!("    lost, not reported ...... {}", tl.missed);
+            println!("    reported, not lost ...... {}", tl.extra);
+        }
+        Mode::Protect => {
+            println!(
+                "  refused by BAiD ........... {} (agent read again and retried)",
+                tl.refused
+            );
+            println!("  gave up after 10 tries .... {}", tl.gave_up);
+        }
+    }
+    println!(
+        "  remember latency .......... p50 {:.2} ms, p99 {:.2} ms",
+        pct(0.50),
+        pct(0.99)
+    );
+    println!(
+        "  wall time ................. {:.2} s",
+        elapsed.as_secs_f64()
+    );
+
+    if args.audit_to_neo4j {
+        match audit_to_neo4j(&args, &run, &tasks, &tl.events).await {
+            Ok(n) => println!(
+                "\n  wrote {n} stale-write edges to Neo4j (run {run}). In Neo4j Browser:\n  MATCH p=(:BaidAgent)-[:STALE_WRITE {{run:'{run}'}}]->(:BaidTask)<-[:CHANGED_FIRST {{run:'{run}'}}]-(:BaidAgent) RETURN p"
+            ),
+            Err(e) => println!("\n  Neo4j audit failed: {e}"),
+        }
+    }
+}
+
+fn about(session: &SessionId, task: &str) -> RecallRequest {
+    RecallRequest {
+        session: session.clone(),
+        query: task.into(),
+        budget: TokenBudget::default(),
+        filters: Filters {
+            entity_ids: vec![ent(task)],
+            ..Filters::default()
+        },
+        max_staleness: None,
+    }
+}
+
+fn fact(task: &str, version: u64, by: &str) -> Fact {
+    Fact {
+        text: format!("{task} v{version} by {by}"),
+        entities: vec![ent(task)],
+        labels: vec!["guard-demo".into()],
+        as_of: None,
+        idempotency_key: None,
+    }
+}
+
+/// Writes the run as a graph: agents, tasks, and one `STALE_WRITE` edge per stale write,
+/// from the agent that wrote on an outdated view to the task, plus `CHANGED_FIRST` from the
+/// agent whose change it had not seen.
+async fn audit_to_neo4j(
+    args: &Args,
+    run: &str,
+    tasks: &[String],
+    events: &[Event],
+) -> Result<usize, neo4rs::Error> {
+    let g = neo4rs::Graph::new(&args.neo4j_url, &args.neo4j_user, &args.neo4j_password).await?;
+    for task in tasks {
+        g.run(
+            neo4rs::query("MERGE (:BaidTask {id: $id, run: $run})")
+                .param("id", task.as_str())
+                .param("run", run),
+        )
+        .await?;
+    }
+    for e in events {
+        g.run(
+            neo4rs::query(
+                "MERGE (a:BaidAgent {name: $agent}) \
+                 MERGE (b:BaidAgent {name: $by}) \
+                 MERGE (t:BaidTask {id: $task, run: $run}) \
+                 CREATE (a)-[:STALE_WRITE {run: $run, seen: $seen, latest: $latest, refused: $refused}]->(t) \
+                 MERGE (b)-[:CHANGED_FIRST {run: $run}]->(t)",
+            )
+            .param("agent", e.agent.as_str())
+            .param("by", e.by.as_str())
+            .param("task", e.task.as_str())
+            .param("run", run)
+            .param("seen", i64::try_from(e.seen).unwrap_or(i64::MAX))
+            .param("latest", i64::try_from(e.latest).unwrap_or(i64::MAX))
+            .param("refused", e.refused),
+        )
+        .await?;
+    }
+    Ok(events.len())
+}

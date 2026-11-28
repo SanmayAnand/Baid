@@ -19,10 +19,12 @@
 //!   session tracker is caught and the request carries on without it: a cache failure is a
 //!   miss, a packer failure uses [`fallback_pack`]. A failure that would lose a write record
 //!   puts the tenant into cache bypass until its cache is flushed (G24).
-//! - **Stale writes are reported, never refused** (BAiD Guard, shadow mode, ADR-012). Each
-//!   recall records which entities the session saw and as of which write number; a
-//!   `remember` about an entity a different session wrote after that is a stale write. It
-//!   is logged, counted and returned in [`Remembered::stale_writes`]; the write goes ahead.
+//! - **Stale writes** (BAiD Guard, ADR-012). Each recall records which entities the session
+//!   saw and as of which write number; a `remember` about an entity a different session
+//!   wrote after that is a stale write. In `shadow` mode (the default) it is logged, counted
+//!   and returned in [`Remembered::stale_writes`], and the write goes ahead. In `protect`
+//!   mode it is refused with [`ApiError::StaleWrite`] before the backend is called. If the
+//!   check fails, the write goes ahead (fail open).
 //! - **Stale-if-error** (G23). When the backend times out, is unavailable or its breaker is
 //!   open, an entry that expired less than the tenant's `stale_if_error` ago may be served,
 //!   marked `stale`. Only the TTL is relaxed: write invalidation, read-your-writes and the
@@ -36,8 +38,8 @@ use std::time::{Duration, Instant};
 use adapters::{BreakerState, Registry};
 use baid_core::{
     Backend, BackendError, BackendQuery, CacheEntry, CacheOutcome, CacheStore, EntityId, Fact,
-    FlushScope, Invalidator, Key, LoadInfo, MemoryItem, NodeId, PackedContext, Packer, PutOutcome,
-    RecallRequest, SessionId, TenantId, WriteSeq,
+    FlushScope, GuardMode, Invalidator, Key, LoadInfo, MemoryItem, NodeId, PackedContext, Packer,
+    PutOutcome, RecallRequest, SessionId, TenantId, WriteSeq,
 };
 use dashmap::DashMap;
 use exec::{Role, SingleFlight};
@@ -628,7 +630,15 @@ impl Engine {
             }
         }
         let backend = self.backend(t)?;
-        let stale_writes = self.stale_writes(t, session, &fact.entities);
+        let stale_writes = match t.config.guard {
+            GuardMode::Off => Vec::new(),
+            GuardMode::Shadow | GuardMode::Protect => self.stale_writes(t, session, &fact.entities),
+        };
+        if t.config.guard == GuardMode::Protect && !stale_writes.is_empty() {
+            // Refused before the backend sees it: nothing to record or invalidate.
+            self.fo.counters().count_stale_refused();
+            return Err(ApiError::StaleWrite(stale_writes));
+        }
         let result = call_backend(&self.fo, backstop(t), backend.write(&t.id, &fact)).await;
 
         let ack = match result {

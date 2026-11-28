@@ -169,6 +169,15 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: |
+            `stale_write` (guard = protect only): another session changed one or more of the
+            fact's entities after this session last read them. Nothing was written. Recall
+            them and retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/RateLimited"
         "500":
@@ -287,11 +296,17 @@ components:
                 - rate_limited
                 - not_found
                 - internal
+                - stale_write
             message:
               type: string
               description: Human-readable. Never contains internal details.
             retryable:
               type: boolean
+            stale_writes:
+              type: array
+              description: Present with `stale_write`. The entities that changed since this session last read them.
+              items:
+                $ref: "#/components/schemas/StaleWrite"
 
     RecallRequest:
       type: object

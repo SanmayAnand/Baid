@@ -232,6 +232,7 @@ pub struct Counters {
     bypass_flush_failures: AtomicU64,
     task_restarts: AtomicU64,
     stale_writes: AtomicU64,
+    stale_refused: AtomicU64,
 }
 
 impl Counters {
@@ -269,6 +270,15 @@ impl Counters {
     /// `baid_stale_writes_total`: entities a `remember` was stale for (ADR-012).
     pub fn stale_writes(&self) -> u64 {
         self.stale_writes.load(Ordering::Relaxed)
+    }
+
+    /// `baid_stale_writes_refused_total`: writes refused in protect mode (ADR-012).
+    pub fn stale_refused(&self) -> u64 {
+        self.stale_refused.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_stale_refused(&self) {
+        self.stale_refused.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn count_stale_writes(&self, entities: usize) {
