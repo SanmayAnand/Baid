@@ -11,7 +11,10 @@ be dropped and rebuilt from the backend.
 > **Status: pre-alpha.** `recall` and `remember` work end to end over HTTP against Neo4j
 > (the `bolt` adapter) or the in-process `memory` adapter, with the RAM cache, API-key auth,
 > retries and a circuit breaker, and the staleness guarantees below. S3 (and S3-compatible
-> stores) work through the `s3` adapter. Prefetch and MCP are next. See the [build plan](docs/build-plan.md).
+> stores) work through the `s3` adapter. **Guard, shadow mode** (ADR-012): when an agent
+> writes about an entity a teammate changed after it last read it, `remember` reports it in
+> `stale_writes` and still applies the write. Prefetch and MCP are next. See the
+> [build plan](docs/build-plan.md).
 
 ## Why
 

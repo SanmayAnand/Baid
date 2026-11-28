@@ -49,6 +49,7 @@ tokio = { workspace = true, features = ["io-util", "test-util", "sync", "rt"] }
 toml.workspace = true
 figment = { workspace = true, features = ["toml", "env", "test"] }
 tower = { workspace = true, features = ["util"] }
+neo4rs.workspace = true
 
 [lints]
 workspace = true

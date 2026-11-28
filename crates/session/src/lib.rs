@@ -1,12 +1,17 @@
 //! Session tracking.
 //!
-//! So far: the last write each session made (for read-your-writes) and when it was last
-//! seen (for idle expiry). The recall window and think-time estimate come with plan T22.
+//! So far: the last write each session made (for read-your-writes), when it was last seen
+//! (for idle expiry), and what it has seen of each entity (for stale-write detection,
+//! [`guard`]). The recall window and think-time estimate come with plan T22.
 
 use std::time::{Duration, Instant};
 
-use baid_core::{SessionId, TenantId, WriteSeq};
+use baid_core::{EntityId, SessionId, TenantId, WriteSeq};
 use dashmap::DashMap;
+
+pub mod guard;
+
+pub use guard::{Ledger, StaleWrite, MAX_SEEN_PER_SESSION};
 
 #[derive(Clone, Copy, Debug)]
 struct State {
@@ -18,6 +23,7 @@ struct State {
 #[derive(Debug, Default)]
 pub struct Sessions {
     map: DashMap<(TenantId, SessionId), State>,
+    guard: Ledger,
 }
 
 impl Sessions {
@@ -59,19 +65,66 @@ impl Sessions {
             });
     }
 
+    /// Records that the session saw `entities` as of write number `at` (see
+    /// [`Ledger::note_read`]).
+    pub fn note_read<'a>(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: impl IntoIterator<Item = &'a EntityId>,
+        at: WriteSeq,
+    ) {
+        self.guard.note_read(tenant, session, entities, at);
+    }
+
+    /// Records which entities a write by the session touched (see [`Ledger::note_write`]).
+    pub fn note_entities_written(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+        seq: WriteSeq,
+    ) {
+        self.guard.note_write(tenant, session, entities, seq);
+    }
+
+    /// The entities a write by the session about `entities` would be stale for (see
+    /// [`Ledger::stale_writes`]). Call before the write is recorded.
+    pub fn stale_writes(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+    ) -> Vec<StaleWrite> {
+        self.guard.stale_writes(tenant, session, entities)
+    }
+
     /// Ends a session. Returns true if it existed.
     pub fn end(&self, tenant: &TenantId, session: &SessionId) -> bool {
+        self.guard.forget(tenant, session);
         self.map
             .remove(&(tenant.clone(), session.clone()))
             .is_some()
     }
 
-    /// Drops sessions idle for longer than `idle`. Returns how many went.
+    /// Drops sessions idle for longer than `idle`, and what they had seen. Returns how
+    /// many went.
     pub fn expire_idle(&self, now: Instant, idle: Duration) -> usize {
-        let before = self.map.len();
-        self.map
-            .retain(|_, s| now.saturating_duration_since(s.last_seen) <= idle);
-        before.saturating_sub(self.map.len())
+        let idle_too_long = |s: &State| now.saturating_duration_since(s.last_seen) > idle;
+        let candidates: Vec<(TenantId, SessionId)> = self
+            .map
+            .iter()
+            .filter(|r| idle_too_long(r.value()))
+            .map(|r| r.key().clone())
+            .collect();
+        let mut gone = 0;
+        for key in candidates {
+            if self.map.remove_if(&key, |_, s| idle_too_long(s)).is_some() {
+                self.guard.forget(&key.0, &key.1);
+                gone += 1;
+            }
+        }
+        gone
     }
 
     /// Number of live sessions.
@@ -124,5 +177,30 @@ mod tests {
         assert_eq!(ss.len(), 1);
         assert!(ss.end(&t("a"), &s("new")));
         assert!(!ss.end(&t("a"), &s("new")));
+    }
+
+    #[test]
+    fn ending_or_expiring_a_session_forgets_what_it_saw() {
+        let ss = Sessions::new();
+        let t0 = Instant::now();
+        let x = EntityId::new("x").unwrap();
+        for who in ["ended", "idle"] {
+            ss.touch(&t("a"), &s(who), t0);
+            ss.note_read(&t("a"), &s(who), [&x], 0);
+        }
+        ss.note_entities_written(&t("a"), &s("other"), std::slice::from_ref(&x), 1);
+        assert_eq!(
+            ss.stale_writes(&t("a"), &s("ended"), std::slice::from_ref(&x))
+                .len(),
+            1
+        );
+        ss.end(&t("a"), &s("ended"));
+        assert!(ss
+            .stale_writes(&t("a"), &s("ended"), std::slice::from_ref(&x))
+            .is_empty());
+        ss.expire_idle(t0 + Duration::from_secs(70), Duration::from_secs(60));
+        assert!(ss
+            .stale_writes(&t("a"), &s("idle"), std::slice::from_ref(&x))
+            .is_empty());
     }
 }

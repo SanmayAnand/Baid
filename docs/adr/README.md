@@ -17,3 +17,4 @@ next number; a changed decision gets a new ADR that supersedes the old one.
 | [009](009-fail-open.md) | Fail open on any internal error | Accepted |
 | [010](010-apache-2-core.md) | Apache-2.0 core; paid managed service later | Proposed |
 | [011](011-write-sequence-staleness.md) | Write sequence numbers instead of per-entity version snapshots (amends 004) | Accepted |
+| [012](012-guard-stale-writes-shadow.md) | BAiD Guard: report stale writes between sessions, shadow mode first | Accepted |

@@ -77,6 +77,9 @@ pub struct RememberBody {
     /// Retrying with the same key applies the write once.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Entities the fact relied on without being about them (BAiD Guard, TG4).
+    #[serde(default)]
+    pub based_on: Vec<EntityId>,
 }
 
 /// Response to `POST /v1/remember`.
@@ -90,6 +93,27 @@ pub struct RememberResponse {
     pub version: Option<u64>,
     /// True if this is the stored answer to an earlier request with the same key.
     pub replayed: bool,
+    /// Entities another session wrote after this session last saw them. The write was
+    /// applied anyway (shadow mode). Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_writes: Vec<StaleWriteJson>,
+    /// `based_on` entities another session changed after this session last saw them.
+    /// Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_reads: Vec<StaleWriteJson>,
+}
+
+/// One entity a `remember` was stale for.
+#[derive(Debug, Serialize)]
+pub struct StaleWriteJson {
+    /// The entity.
+    pub entity: EntityId,
+    /// Write number of the newest version this session had seen.
+    pub seen: u64,
+    /// Write number of the entity's newest write.
+    pub latest: u64,
+    /// The session that made that write.
+    pub by: SessionId,
 }
 
 fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -145,12 +169,27 @@ pub async fn remember(
         as_of: b.as_of,
         idempotency_key: b.idempotency_key,
     };
-    let r = state.engine.remember(&tenant, &b.session_id, fact).await?;
+    let r = state
+        .engine
+        .remember_based_on(&tenant, &b.session_id, fact, &b.based_on)
+        .await?;
+    let json = |ws: Vec<session::StaleWrite>| -> Vec<StaleWriteJson> {
+        ws.into_iter()
+            .map(|w| StaleWriteJson {
+                entity: w.entity,
+                seen: w.seen,
+                latest: w.latest,
+                by: w.by,
+            })
+            .collect()
+    };
     Ok(Json(RememberResponse {
         id: r.node,
         entities: r.entities,
         version: r.version,
         replayed: r.replayed,
+        stale_writes: json(r.stale_writes),
+        stale_reads: json(r.stale_reads),
     }))
 }
 

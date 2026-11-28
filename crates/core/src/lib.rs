@@ -19,8 +19,8 @@ pub mod mock;
 
 pub use backend::{BackendResult, Capabilities, Fact, Health, WriteAck};
 pub use config::{
-    AdapterKind, CacheConfig, Config, ConfigError, ConfigIssue, PrefetchConfig, ServerConfig,
-    TelemetryConfig, TenantConfig, MAX_STALE_IF_ERROR,
+    AdapterKind, CacheConfig, Config, ConfigError, ConfigIssue, GuardMode, PrefetchConfig,
+    ServerConfig, TelemetryConfig, TenantConfig, MAX_STALE_IF_ERROR,
 };
 pub use error::{BackendError, IdError, RequestError, TokenBudgetError};
 pub use item::{
