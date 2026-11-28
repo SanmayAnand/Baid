@@ -1,4 +1,4 @@
-//! BAiD Guard demo (TG2): a team of agents shares one memory and keeps updating the same
+//! BAiD stale-write demo (TG2): a team of agents shares one memory and keeps updating the same
 //! few tasks. Each agent reads a task, thinks, then writes the next version of it. When two
 //! agents read the same version and both write, one of them silently builds on an outdated
 //! view: a lost update.
@@ -45,7 +45,7 @@ enum BackendKind {
 }
 
 #[derive(Parser, Debug)]
-#[command(about = "Agents sharing one memory: how many updates are lost, and what BAiD Guard sees")]
+#[command(about = "Agents sharing one memory: how many updates are lost, and what BAiD sees")]
 struct Args {
     /// Agents working at the same time.
     #[arg(long, default_value_t = 5)]
@@ -59,7 +59,7 @@ struct Args {
     /// Longest think time between reading and writing, in ms.
     #[arg(long, default_value_t = 40)]
     think_ms: u64,
-    /// Guard mode.
+    /// The `guard` setting to run with.
     #[arg(long, value_enum, default_value_t = Mode::Shadow)]
     mode: Mode,
     /// Memory backend.
@@ -190,7 +190,7 @@ async fn main() {
     let tally = Arc::new(Mutex::new(Tally::default()));
 
     println!(
-        "BAiD Guard demo: {} agents x {} updates on {} shared tasks, mode {:?}, backend {:?}",
+        "BAiD stale-write demo: {} agents x {} updates on {} shared tasks, mode {:?}, backend {:?}",
         args.agents, args.rounds, args.tasks, args.mode, args.backend
     );
     let started = Instant::now();
@@ -299,7 +299,7 @@ async fn main() {
     println!("  writes applied ............ {}", tl.applied);
     println!("  updates lost .............. {} (written on a view older than a teammate's acknowledged change)", tl.lost);
     match args.mode {
-        Mode::Off => println!("  BAiD Guard ................ off"),
+        Mode::Off => println!("  BAiD guard ................ off"),
         Mode::Shadow => {
             println!("  reported by BAiD .......... {}", tl.reported);
             println!("    lost and reported ....... {}", tl.caught);

@@ -5,7 +5,7 @@ resolver = "2"
 #   orchestration:   exec, mcp
 #   building blocks: cache, session, predict, pack, invalidate,
 #                    adapters, telemetry
-#   foundation:      baid-core (depends on no other gc crate)
+#   foundation:      baid-core (depends on no other BAiD crate)
 members = [
     "crates/core",
     "crates/cache",

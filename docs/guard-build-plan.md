@@ -1,0 +1,235 @@
+# BAiD build plan
+
+Written 2026-11-28 after the change of direction (ADR-013): BAiD is fast, safe shared memory
+for teams of agents. Memory safety comes first, memory acceleration stays and follows, and
+BAiD Engine is built only after teams pay. Build work only; outreach, launch and admin are the owner's
+and are not here. `docs/build-plan.md` keeps the history (T01-T18, gaps G1-G33).
+
+Status key: `[ ]` todo, `[~]` in progress (prepared, waiting on the owner), `[x]` done.
+Size: **S** fits in part of a session, **M** about one session, **L** several.
+
+## Rules
+
+- **Names.** The product is **BAiD**, written exactly so. There is no separately named
+  safety product: stale-write detection is a capability of BAiD, set by the `guard` setting.
+  The later stage is **BAiD Engine**. The company is **Froth Labs**. Anything a person reads (docs, ADRs, README,
+  OpenAPI text, CLI help, log messages, metric help, comments, SDK docs, error messages,
+  examples) uses those names, never GraphCache, BAID, Baid or "BAiD Guard". Code identifiers keep their
+  language's convention (`baid-core`, the `baid` binary, `baid_stale_writes_total`,
+  `BAID_*`). Crates, binaries, env vars, config keys and repositories are renamed only with
+  the owner's approval.
+- **Git.** All commits, pushes, issues and pull requests are made under the SanmayAnand
+  account only. A finished task is committed and pushed to the fork; changes reach
+  `froth-labs/BAiD` through an issue and a pull request that closes it.
+- **Every task ends ready to merge or not started.** One branch per task. Nothing lands with
+  code that points at missing code. Unfinished work goes to `wip/<task>` with a
+  `docs/handoff-<task>.md`.
+
+## Decisions (owner, 2026-11-28)
+
+| # | Decision |
+| --- | --- |
+| 1 | **ADR-014: a ledger-only API for store wrappers.** The wrapper reads and writes the team's store itself and tells BAiD what it read and what it is about to write. The proxy path stays for HTTP and MCP users. TG5 (Postgres adapter) is deferred until a team needs the proxy. In wrapper mode BAiD is never inline on production writes, and the check-to-write window is wider. Future work: a Postgres wrapper that checks inside the database transaction. |
+| 2 | **C1 amends PR #16**, so `retryable: true` never ships. No follow-up PR. PR #17 picks it up when rebased. |
+| 3 | **C2:** a counter plus an `unchecked` entity list on the remember response, left out when empty. Additive only. |
+| 4 | **G29:** one PR, size explained in its description. Split exactly as the appendix. |
+| 5 | **R3:** `cargo update -p url` first; a scoped ignore only if no fixed version exists. (A fixed version exists: `url` 2.5.9.) |
+| 6 | **SDK tooling:** Python 3.10+, hatchling, httpx, pydantic v2, ruff, mypy, async first with a sync wrapper, hand-written models, contract test against `openapi.yaml`. Distribution and import name **`baid`** (free on PyPI when checked on 2026-11-28; fall back to `baid-sdk` if registration is refused). Never `baid-guard`: the SDK outlives Stage 1. |
+| 7 | **Fork `main`** = upstream `main` + the G29 fix. T19 (trace generator, replay, purge) lives only on its own branch until track A resumes. |
+| 8 | **ADR-016 (audit):** events go in an append-only per-tenant log on the BAiD host, with an admin export. Never written into the customer's store. |
+| 9 | **SDK location:** this repo, `python/`, built as its own package (own `pyproject.toml`, own CI job, contract test pinned to a copy of `openapi.yaml`). |
+| 10 | **BAiD down:** the plain SDK client raises `BaidUnavailable`; store wrappers fall back to the wrapped store and count unguarded writes (ADR-015). |
+| 11 | **Name:** just BAiD. Not "BAiD Guard" (owner, 2026-11-28). |
+| 12 | **Acceleration is kept** (owner, 2026-11-28): the cache stays, and prefetch, packing and their benchmark (T19-T31) remain planned as track A, after the memory-safety work. ADR-003 stands. |
+
+## Where things stand (2026-11-28, after the merges)
+
+- Upstream `main` (`c2011c0`): recall/remember over HTTP, the adapters, the RAM cache, fail
+  open and write numbers, plus stale-write detection: TG1 shadow (#15), TG2 demo and
+  TG3 protect (#16), TG4 stale reads through `based_on` (#17). #16 was merged **without** C1,
+  so `retryable: true` on a 409 is on upstream `main`; C1 lands as a small follow-up.
+- Upstream `main` still lacks the G29 Bolt fix and the `url` 2.5.9 update (`deny` fails there).
+- Fork `main` (`2cc11b9`) = upstream + G29 + `url` 2.5.9; CI green. T19 waits on its own
+  branch (`.notes/patches/b-t19-parked.patch`) for track A.
+- Local folder, uncommitted: C1 and the session 1 docs (this plan, ADR-013, ADR-014, README).
+
+## ADR numbers
+
+| ADR | Subject | State |
+| --- | --- | --- |
+| 012 | Stale writes: shadow and protect mode, stale reads (in #15-#17) | limits added in D5 |
+| 013 | Memory safety first, acceleration kept; scope of fail open (amends 009) | written |
+| 014 | Proxy for HTTP/MCP, ledger-only API for wrappers | written |
+| 015 | SDK behaviour: sessions, errors, no silent retry of 409, BAiD unreachable | S0 |
+| 016 | Audit events: append-only per-tenant log on the BAiD host, admin export | P1 (decided) |
+| 017 | In-transaction check for a Postgres wrapper | future |
+
+TG4 was built in #17 under ADR-012, so it needs no ADR of its own.
+
+## The SDK/core boundary
+
+The SDK and the server share **one artefact**: `api/openapi.yaml`.
+
+- Rust side: `crates/server/tests/contract.rs` checks the live router against it (exists).
+- Python side: `python/tests/test_contract.py` checks every hand-written model against a
+  **pinned copy** (`python/contract/openapi.yaml` and its hash in `python/contract/PIN`): field
+  names, required fields, enums, error codes. A CI step fails if the copy differs from
+  `api/openapi.yaml`. Moving the SDK to its own repo means copying `python/`.
+- Any `openapi.yaml` change is a C-track task and lands before the SDK task that uses it.
+
+## Tracks and tasks
+
+### R: repo health
+
+| ID | Goal | Touches | Depends on | Done when | Size | State |
+| --- | --- | --- | --- | --- | --- | --- |
+| R1 | Split `fa5469f` into (a) G29 and (b) parked T19 | patches in `.notes/patches/` | none | fork `main` = upstream + G29; T19 on its own branch | S | [x] fork CI green |
+| R2 | Verify each piece | none | R1 | (a): fmt, clippy, xtask, 241 tests green; (b) on top of (a) reproduces `fa5469f` plus the two fixes | S | [x] |
+| R3 | Clear RUSTSEC-2026-0592 | `Cargo.lock` (`url` 2.5.9, `form_urlencoded` 1.2.3) | none | `cargo deny check` green | S | [~] on the fork; PR upstream pending |
+| R3b | Open the G29 PR upstream (a), size explained | owner's git | R1 | merged upstream | S | [ ] owner |
+| R4 | Land #15/#16/#17 | — | — | merged | S | [x] merged 2026-11-28 |
+| R5 | Run the Neo4j stale-write demo live on the fixed adapter; record results | `docs/demo-neo4j.md` | R4 | bolt rows come from a real run | S | [ ] |
+| R6 | Remove unused workspace dependencies (CI warnings) | `Cargo.toml` | R4 | no `unused workspace dependency` warnings | S | [ ] |
+
+### D: direction and docs
+
+| ID | Goal | Touches | Depends on | Done when | Size | State |
+| --- | --- | --- | --- | --- | --- | --- |
+| D0 | Naming sweep | prose, CLI help, comments | none | no wrong spelling in anything a person reads; identifier renames listed for the owner | S | [~] docs patch |
+| D1 | ADR-013 (direction, scope of fail open) | `docs/adr/013-*`, index, 003, 009 status | none | written | S | [~] docs patch |
+| D1b | ADR-014 (proxy vs ledger) | `docs/adr/014-*`, index | none | written | S | [~] docs patch |
+| D2 | README for both parts (safety and acceleration); correct the fail-open claims | `README.md`, `docs/adr/009-fail-open.md` | #15-#17 (README describes them) | safety and acceleration both described; fail open stated with its limit | M | [~] docs patch |
+| D3 | OpenAPI summary, CLI help, `python/README.md`, root `Cargo.toml` comment | those files | D1 | no "accelerator" outside history | S | [~] docs patch |
+| D4 | `docs/build-plan.md`: refresh status, mark phases 3-5 as track A here, link here; reword G8 so it no longer names the old project | `docs/build-plan.md` | R4 (avoids the conflict) | status matches reality | S | [ ] |
+| D5 | ADR-012 limits: ledger in process memory, lost on restart, one BAiD per tenant, protect not atomic | `docs/adr/012-*` | #17 merged | limits in Consequences | S | [ ] |
+
+### C: core contract (server and `openapi.yaml`)
+
+| ID | Goal | Touches | Depends on | Done when | Size | State |
+| --- | --- | --- | --- | --- | --- | --- |
+| C1 | 409 `stale_write` gets `retryable: false` | `server/src/http/error.rs`, `api/openapi.yaml` | none | error-table test says `false`; openapi says "recall, rebuild, write again" | S | [~] in the folder, verified; follow-up PR (#16 merged without it) |
+| C2 | Count unchecked writes: entities with no entities named, or entities (in `entities` or `based_on`) this session never read | `session/src/guard.rs`, `server/src/engine.rs`, `failopen.rs`, `http/api.rs`, `api/openapi.yaml`, `server/tests/guard.rs` | #17 merged | counter `baid_guard_unchecked_total`; `unchecked` list on the remember response, omitted when empty; tests for both cases | M | [ ] |
+| C3 | Export counters on the admin listener's `/metrics` (slice of T21) | `server` admin router, `failopen.rs`, `deploy/prometheus` | none | `curl :7071/metrics` shows the stale-write counters; a test scrapes it | M | [ ] |
+| C4 | Stale writes over real HTTP: 409 body, `stale_writes`, `stale_reads` through the router | `server/tests/api.rs` | C1 | test drives two sessions through axum | S | [ ] |
+| C5 | Ledger-only endpoints (ADR-014): record reads, check a write, record an applied write | `api/openapi.yaml`, `server/src/http/api.rs`, `engine.rs`, `session`, tests | C1, C2 | contract test plus engine tests; ADR-012 limits restated for wrapper mode | M | [ ] |
+
+C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
+
+### S: SDK (`python/`, its own package)
+
+| ID | Goal | Touches | Depends on | Done when | Size | State |
+| --- | --- | --- | --- | --- | --- | --- |
+| S0 | ADR-015: SDK behaviour | `docs/adr/015-*` | D1 | owner accepts | S | [ ] |
+| S1 | Package skeleton: `python/pyproject.toml` (hatchling, name `baid`, Python 3.10+), `src/baid/`, ruff, mypy, pytest; `.github/workflows/python.yml` with a path filter | `python/`, workflow | none | CI job green on an empty test; skips on Rust-only changes | S | [ ] |
+| S2 | Hand-written pydantic v2 models and the pinned contract test | `python/src/baid/models.py`, `python/contract/`, `python/tests/test_contract.py` | S1, C1 | renaming a field in `openapi.yaml` fails the test (mutation-checked) | M | [ ] |
+| S3 | Async client: `recall`, `remember`, `end_session`; auth; timeouts; typed errors (`BaidUnavailable`, `StaleWriteError`, `RateLimited`, ...); jittered retry only when `retryable` | `client.py`, `errors.py` | S2 | every error code maps to one exception; 409 never auto-retried | M | [ ] |
+| S4 | Sessions: `client.session("planner")`, generated id if none, `async with` ends it | `session.py` | S3 | tests for generated id, close on exit and on error | S | [ ] |
+| S5 | Sync wrapper | `sync.py` | S4 | same suite passes on both | S | [ ] |
+| S6 | Protect helper: `remember_or_rebuild(fact, rebuild)`, bounded attempts | `guard.py` | S3 | succeeds after one rebuild; gives up after N with the last error | S | [ ] |
+| S7 | Integration tests against a real `baid` (memory adapter) in CI | `python/tests/integration/`, workflow | S4, C4 | 409 in protect and `stale_writes` in shadow, end to end | M | [ ] |
+| S8 | Package readiness: version, README quick start, sdist and wheel (publishing is the owner's) | `python/` | S5 | `python -m build` works; quick start runs | S | [ ] |
+
+### I: integrations
+
+| ID | Goal | Touches | Depends on | Done when | Size | State |
+| --- | --- | --- | --- | --- | --- | --- |
+| I0 | Decide how BAiD reaches the store | ADR-014 | — | decided: ledger for wrappers, proxy for HTTP/MCP | S | [x] |
+| I1 | LangGraph `BaseStore` wrapper (`baid[langgraph]` extra): wraps the team's store, entity ids from namespace and key, reports reads and writes through C5, falls back and counts unguarded writes when BAiD is unreachable | `python/src/baid/langgraph.py`, tests | C5, S4, S0 | LangGraph's store tests pass on the wrapper; a stale write shows in shadow | L | [ ] |
+| I2 | TG5 Postgres adapter for the proxy path | `adapters/src/postgres.rs`, compose, `contract.yml` | a team asks | deferred | L | deferred |
+| I3 | Example: five LangGraph agents on one store, stale writes shown | `python/examples/` | I1 | runs in under a minute | M | [ ] |
+| I4 | Fallback test: BAiD stopped, the wrapper keeps writing, unguarded count rises | `python/tests/integration/` | I1, S7 | test stops the server mid-run | S | [ ] |
+
+### P: product
+
+| ID | Goal | Touches | Depends on | Done when | Size | State |
+| --- | --- | --- | --- | --- | --- | --- |
+| P1 | TG6 audit report v0 (ADR-016): append-only per-tenant event log on the BAiD host, admin export, report of stale and unchecked writes per day by entity and session | `server`, `session`, admin API | C2, C3 | report from a demo run matches the demo's ground truth | L | [ ] |
+| P2 | TG4 stale reads across several entities | — | — | built in PR #17 | — | [x] in #17 |
+| P3 | MCP server (T32): recall and remember tools, a short note when a write was stale | `crates/mcp`, `server` | C1, D1 | stdio bridge works from an MCP client | L | [ ] |
+| P4 | Stale-write overhead benchmark: added p50/p99 per call, memory per session, 5 and 50 agents; proxy and wrapper mode separately | `examples/guard_demo.rs` | R5, C5 | numbers in `docs/demo-neo4j.md` | M | [ ] |
+| P5 | "why" and "undo": design only (needs write history the ledger doesn't keep) | ADR draft | P1 | draft for the owner | M | [ ] |
+
+### A: memory acceleration (kept; after the safety sessions)
+
+The old phases 3-5 of `docs/build-plan.md`, kept as one track. Detailed decisions G30-G33 for
+T19 are in `docs/build-plan.md` on the T19 branch.
+
+| ID | Goal | Touches | Depends on | Done when | Size | State |
+| --- | --- | --- | --- | --- | --- | --- |
+| A1 | T19: finish trace replay mode `off` from the T19 branch (`ReplayArgs`, `replay_cmd`, `report_cmd`) and publish a baseline | `crates/memharness`, `bench/traces/` | patch (b) | `just check` green; one `small` replay report per locality profile | M | [ ] |
+| A2 | T20: replay mode `cache-only` (BAiD's cache against `off`) | `crates/memharness` | A1 | report shows memory wait and accuracy against `off` | M | [ ] |
+| A3 | T21: telemetry (metrics, `/metrics`, tracing, OTLP) | `crates/telemetry`, `server` | C3 (its first slice) | every counter exported; dashboards read them | M | [ ] |
+| A4 | T22-T26: session window and think time, neighbour predictor, executor with deadlines, budget governor, speculative entries | `session`, `predict`, `exec`, `cache` | A2, A3 | prefetch precision and waste measured | L | [ ] |
+| A5 | T27-T28: batched reads (Bolt `UNWIND`, S3 coalescing); replay mode `prefetch`, target: memory wait cut by at least 50% | `adapters`, `memharness` | A4 | report across all four locality profiles | L | [ ] |
+| A6 | T29-T31: ranked packing with dedupe and tiktoken counts; transition and popularity predictors; partial hits | `pack`, `predict` | A5 | tokens per task measured against `off` | L | [ ] |
+| A7 | T36: NVMe tier | `cache` | A2 | hit rate and latency with the disk tier | M | [ ] |
+
+## What runs in parallel, what blocks
+
+```text
+R1 (a) + R3          -> fork main green; upstream PRs for each
+C1 into #16          -> #17 rebased -> docs patch -> R4 -> D4, D5, R5, R6
+C1                   -> S2 -> S3 -> S4 -> S5 -> S8
+S3                   -> S6
+S1                   -> S2
+#17 merged           -> C2 -> C5 -> I1 -> I3, I4
+C2 + C3              -> P1
+sessions 2-3 done    -> A1 -> A2 -> A4 -> A5 -> A6
+C3                   -> A3
+```
+
+- Can start now, independent: S1, C3, S0.
+- Hard blockers: **C1 for the SDK's errors**, **C5 for every wrapper**, **R4 for anything
+  that edits `docs/build-plan.md`**.
+
+## Patch stack (session 1 output)
+
+Apply in this order. Paths are under `.notes/patches/`.
+
+| Patch | Base | Content |
+| --- | --- | --- |
+| `a-g29-bolt.patch` | upstream `main` (`b220aa3`) | G29 fix only |
+| `b-t19-parked.patch` | `b220aa3` + (a) | trace generator, replay, purge, two CI fixes, `docs/handoff-t19-replay.md` |
+| `r3-url-2.5.9.patch` | any of the branches | `Cargo.lock` only |
+| `c1-pr16-retryable.patch` | #16 head (`bcb27b4`) | amend #16 |
+| `c1-pr17-after-rebase.patch` | #17 head (`96dcd6f`) | what #17's error.rs and openapi.yaml look like after rebasing on the amended #16 |
+| `docs-session1.patch` | #17 head | naming sweep, ADR-013, ADR-014, README, fail-open fixes, this plan |
+
+## Recommended order for the next three sessions
+
+**Session 1 (2026-11-28): done.** Naming sweep, R1-R3, C1, ADR-013, ADR-014, the README and
+fail-open fixes, this plan. The fork is green; C1 and the docs sit in the folder for the
+owner to commit.
+
+**Session 2: contract.** C1 lands (follow-up PR), then C2 (unchecked writes), C4 (stale writes over
+HTTP), C3 (`/metrics`), D4 and D5. Stop point: the contract the SDK builds on is fixed.
+
+**Session 3: SDK client.** S0, S1, S2, S3, S4, S5, S6 if time allows. Stop point: an
+installable `baid` package with sessions, typed errors and the protect helper, tested against
+a mock.
+
+After that: C5, then I1, I3, I4, then P1.
+
+## Appendix: splitting `fa5469f`
+
+**(a) G29 Bolt fix**, about 1,400 lines; one PR with the size explained.
+
+- `crates/adapters/src/bolt.rs`: everything except the `#[cfg(feature = "harness")]` block
+  (`PURGE_BATCH` … `one_count`, about 110 lines after `query_batch`).
+- `crates/adapters/Cargo.toml`: tokio `rt`, dev `net` (not `[features] harness`).
+- `crates/adapters/src/registry.rs`, `tests/contract.rs`, `tests/bolt_fresh_schema.rs`,
+  `crates/memharness/src/main.rs` (the Bolt call in `load_cmd` only):
+  `..BoltConfig::new(url)`.
+- `crates/adapters/tests/bolt_live.rs`: all.
+- `crates/memharness/tests/live.rs`: all; `crates/memharness/Cargo.toml`: dev `neo4rs`;
+  `Cargo.lock`: the matching line.
+- `deploy/docker-compose.yml`, `deploy/README.md`: `db.transaction.timeout`.
+- `docs/build-plan.md`: status line, the neo4rs follow-up, G18 and G29 rows.
+
+**(b) T19, on its own branch until track A.** Purge (`adapters/src/purge.rs`, the harness blocks in `bolt.rs` and
+`s3.rs`, the S3 `idempotency_key` field, `[features] harness`, `lib.rs` exports, xtask
+restriction checks, `tests/purge.rs`), the trace generator (`trace.rs`, `tracegen.rs`,
+`rng.rs`, `datagen.rs`, `tests/tracegen.rs`), replay and report (`replay.rs`, `report.rs`,
+`stats.rs`, `lib.rs`, the rest of `main.rs`, `core/src/tokens.rs`, `pack/src/lib.rs`),
+G30-G33 in `docs/build-plan.md`, the two 2026-11-28 CI fixes, and the hand-off note. Still
+missing: `ReplayArgs`, `replay_cmd`, `report_cmd` (`docs/handoff-t19-replay.md`).

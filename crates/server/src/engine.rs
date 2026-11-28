@@ -19,7 +19,7 @@
 //!   session tracker is caught and the request carries on without it: a cache failure is a
 //!   miss, a packer failure uses [`fallback_pack`]. A failure that would lose a write record
 //!   puts the tenant into cache bypass until its cache is flushed (G24).
-//! - **Stale writes** (BAiD Guard, ADR-012). Each recall records which entities the session
+//! - **Stale writes** (ADR-012). Each recall records which entities the session
 //!   saw and as of which write number; a `remember` about an entity a different session
 //!   wrote after that is a stale write. In `shadow` mode (the default) it is logged, counted
 //!   and returned in [`Remembered::stale_writes`], and the write goes ahead. In `protect`
@@ -623,7 +623,7 @@ impl Engine {
     }
 
     /// [`Engine::remember`], also checking `based_on`: entities the fact relied on without
-    /// being about them (TG4). Guard reports, or in protect mode refuses, a write when one of
+    /// being about them (TG4). BAiD reports, or in protect mode refuses, a write when one of
     /// them changed after this session last read it.
     pub async fn remember_based_on(
         &self,

@@ -77,7 +77,7 @@ pub struct RememberBody {
     /// Retrying with the same key applies the write once.
     #[serde(default)]
     pub idempotency_key: Option<String>,
-    /// Entities the fact relied on without being about them (BAiD Guard, TG4).
+    /// Entities the fact relied on without being about them (stale reads, TG4).
     #[serde(default)]
     pub based_on: Vec<EntityId>,
 }

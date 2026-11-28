@@ -1,4 +1,4 @@
-//! BAiD Guard, shadow mode (ADR-012): stale writes between sessions are reported on
+//! Stale-write detection, shadow mode (ADR-012): stale writes between sessions are reported on
 //! `remember`, counted, and never refused.
 
 #![allow(clippy::unwrap_used)] // test file
