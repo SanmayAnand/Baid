@@ -256,7 +256,9 @@ async fn main() {
                             }
                             break;
                         }
-                        Err(ApiError::StaleWrite(stale)) if mode == Mode::Protect => {
+                        Err(ApiError::StaleWrite { writes: stale, .. })
+                            if mode == Mode::Protect =>
+                        {
                             let mut tl = tally.lock().unwrap();
                             tl.refused += 1;
                             for s in stale {

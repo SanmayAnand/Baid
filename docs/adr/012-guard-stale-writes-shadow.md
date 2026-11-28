@@ -53,7 +53,13 @@ found", and never puts a tenant into cache bypass.
 - Measured with `guard_demo` (TG2, `docs/demo-neo4j.md`): 50 agents on 5 tasks, shadow
   reported all 482 lost updates with none missed; protect cut lost updates from 484 to 23,
   the rest falling inside the round-trip window above.
-- Next: stale reads across several entities (TG4).
+- Stale reads (TG4): `remember` takes an optional `based_on`, the entities a fact relied on
+  without being about them (the policy a fix follows, the ticket a plan cites). Each is
+  checked with the same ledger rule; hits come back in `stale_reads` (shadow, counted in
+  `baid_stale_reads_total`) or refuse the write with `stale_write` and `error.stale_reads`
+  (protect). An entity in both lists is checked once, as a write. Not seen: what an agent
+  relied on but did not name, and entities it never read through BAiD.
+- Next: Postgres and LangGraph-store adapter (TG5), audit report (TG6).
 
 ## Status
 

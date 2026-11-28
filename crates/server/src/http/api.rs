@@ -77,6 +77,9 @@ pub struct RememberBody {
     /// Retrying with the same key applies the write once.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Entities the fact relied on without being about them (BAiD Guard, TG4).
+    #[serde(default)]
+    pub based_on: Vec<EntityId>,
 }
 
 /// Response to `POST /v1/remember`.
@@ -94,6 +97,10 @@ pub struct RememberResponse {
     /// applied anyway (shadow mode). Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_writes: Vec<StaleWriteJson>,
+    /// `based_on` entities another session changed after this session last saw them.
+    /// Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_reads: Vec<StaleWriteJson>,
 }
 
 /// One entity a `remember` was stale for.
@@ -162,22 +169,27 @@ pub async fn remember(
         as_of: b.as_of,
         idempotency_key: b.idempotency_key,
     };
-    let r = state.engine.remember(&tenant, &b.session_id, fact).await?;
-    Ok(Json(RememberResponse {
-        id: r.node,
-        entities: r.entities,
-        version: r.version,
-        replayed: r.replayed,
-        stale_writes: r
-            .stale_writes
-            .into_iter()
+    let r = state
+        .engine
+        .remember_based_on(&tenant, &b.session_id, fact, &b.based_on)
+        .await?;
+    let json = |ws: Vec<session::StaleWrite>| -> Vec<StaleWriteJson> {
+        ws.into_iter()
             .map(|w| StaleWriteJson {
                 entity: w.entity,
                 seen: w.seen,
                 latest: w.latest,
                 by: w.by,
             })
-            .collect(),
+            .collect()
+    };
+    Ok(Json(RememberResponse {
+        id: r.node,
+        entities: r.entities,
+        version: r.version,
+        replayed: r.replayed,
+        stale_writes: json(r.stale_writes),
+        stale_reads: json(r.stale_reads),
     }))
 }
 

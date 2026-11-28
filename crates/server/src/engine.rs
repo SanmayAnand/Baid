@@ -134,6 +134,9 @@ pub struct Remembered {
     /// Entities another session wrote after this session last saw them (shadow mode:
     /// reported, not refused). Empty if none, or if the session tracker failed.
     pub stale_writes: Vec<StaleWrite>,
+    /// Entities the write was `based_on` (read, not written) that another session wrote
+    /// after this session last saw them (TG4). Same rules as `stale_writes`.
+    pub stale_reads: Vec<StaleWrite>,
 }
 
 /// The engine's "now". Tokio's clock, which is the system clock except under a paused test
@@ -616,7 +619,26 @@ impl Engine {
         session: &SessionId,
         fact: Fact,
     ) -> Result<Remembered, ApiError> {
+        self.remember_based_on(t, session, fact, &[]).await
+    }
+
+    /// [`Engine::remember`], also checking `based_on`: entities the fact relied on without
+    /// being about them (TG4). Guard reports, or in protect mode refuses, a write when one of
+    /// them changed after this session last read it.
+    pub async fn remember_based_on(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        fact: Fact,
+        based_on: &[EntityId],
+    ) -> Result<Remembered, ApiError> {
         fact.validate()?;
+        if based_on.len() > Fact::MAX_ENTITIES {
+            return Err(ApiError::InvalidArgument(format!(
+                "based_on names at most {} entities",
+                Fact::MAX_ENTITIES
+            )));
+        }
         let now = clock_now();
         if let Some(k) = &fact.idempotency_key {
             if k.is_empty() || k.len() > MAX_IDEMPOTENCY_KEY {
@@ -630,14 +652,30 @@ impl Engine {
             }
         }
         let backend = self.backend(t)?;
-        let stale_writes = match t.config.guard {
-            GuardMode::Off => Vec::new(),
-            GuardMode::Shadow | GuardMode::Protect => self.stale_writes(t, session, &fact.entities),
+        // Entities relied on but not written; the written ones are checked as writes.
+        let mut basis: Vec<EntityId> = based_on
+            .iter()
+            .filter(|e| !fact.entities.contains(e))
+            .cloned()
+            .collect();
+        basis.sort_unstable();
+        basis.dedup();
+        let (stale_writes, stale_reads) = match t.config.guard {
+            GuardMode::Off => (Vec::new(), Vec::new()),
+            GuardMode::Shadow | GuardMode::Protect => (
+                self.stale_writes(t, session, &fact.entities),
+                self.stale_reads(t, session, &basis),
+            ),
         };
-        if t.config.guard == GuardMode::Protect && !stale_writes.is_empty() {
+        if t.config.guard == GuardMode::Protect
+            && !(stale_writes.is_empty() && stale_reads.is_empty())
+        {
             // Refused before the backend sees it: nothing to record or invalidate.
             self.fo.counters().count_stale_refused();
-            return Err(ApiError::StaleWrite(stale_writes));
+            return Err(ApiError::StaleWrite {
+                writes: stale_writes,
+                reads: stale_reads,
+            });
         }
         let result = call_backend(&self.fo, backstop(t), backend.write(&t.id, &fact)).await;
 
@@ -667,6 +705,7 @@ impl Engine {
             version: ack.version,
             replayed: false,
             stale_writes,
+            stale_reads,
         };
         if let Some(k) = fact.idempotency_key {
             self.idempotency.insert(t.id.clone(), k, r.clone(), now);
@@ -692,6 +731,26 @@ impl Engine {
             self.fo.counters().count_stale_writes(stale.len());
             warn!(tenant = %t.id, entities = stale.len(), "stale write: another session changed these entities after this session last saw them");
             debug!(tenant = %t.id, stale = ?stale, "stale write details");
+        }
+        stale
+    }
+
+    /// TG4: the `based_on` entities another session wrote after this session last saw
+    /// them. Logged and counted like stale writes; a tracker failure means "none found".
+    fn stale_reads(&self, t: &Tenant, session: &SessionId, basis: &[EntityId]) -> Vec<StaleWrite> {
+        if basis.is_empty() {
+            return Vec::new();
+        }
+        let stale = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions.stale_writes(&t.id, session, basis)
+            })
+            .unwrap_or_default();
+        if !stale.is_empty() {
+            self.fo.counters().count_stale_reads(stale.len());
+            warn!(tenant = %t.id, entities = stale.len(), "stale read: a write relied on entities another session changed after this session last saw them");
+            debug!(tenant = %t.id, stale = ?stale, "stale read details");
         }
         stale
     }

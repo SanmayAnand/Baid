@@ -268,3 +268,37 @@ async fn ending_a_session_is_idempotent() {
         assert_eq!(s, StatusCode::NO_CONTENT);
     }
 }
+
+#[tokio::test]
+async fn based_on_reports_a_stale_read_over_http() {
+    let app = app().await;
+    remember(
+        &app,
+        ACME,
+        "seed",
+        "policy: cookies use SameSite=Lax",
+        &["policy-7"],
+    )
+    .await;
+    recall(&app, ACME, "coder", "policy cookies").await;
+    remember(
+        &app,
+        ACME,
+        "planner",
+        "policy: cookies use SameSite=None",
+        &["policy-7"],
+    )
+    .await;
+    let body = json!({
+        "session_id": "coder",
+        "text": "ticket 42 fix: set SameSite=Lax",
+        "entities": ["ticket-42"],
+        "based_on": ["policy-7"],
+    })
+    .to_string();
+    let (s, v) = send(&app, "POST", "/v1/remember", Some(ACME), &body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.get("stale_writes").is_none(), "{v}");
+    assert_eq!(v["stale_reads"][0]["entity"], "policy-7", "{v}");
+    assert_eq!(v["stale_reads"][0]["by"], "planner", "{v}");
+}

@@ -31,6 +31,11 @@ fn setup() -> (Engine, Tenant) {
     let t = TenantId::new("acme").unwrap();
     let mock = MockBackend::new().shared();
     mock.seed(&t, "ticket 42: login fails on Safari", &["ticket-42"]);
+    mock.seed(
+        &t,
+        "ticket policy: cookies must use SameSite=Lax",
+        &["policy-7"],
+    );
     let store = RamStore::new(Arc::new(SystemClock));
     store.add_tenant(t.clone(), TierConfig::with_capacity(16 << 20));
     let mut reg = Registry::new();
@@ -217,7 +222,7 @@ async fn protect_mode_refuses_a_stale_write_until_the_agent_reads_again() {
         .await
         .unwrap_err();
     match refused {
-        server::http::error::ApiError::StaleWrite(stale) => {
+        server::http::error::ApiError::StaleWrite { writes: stale, .. } => {
             assert_eq!(stale.len(), 1);
             assert_eq!(stale[0].by, sid("planner"));
         }
@@ -267,4 +272,106 @@ async fn off_mode_does_not_check() {
         .unwrap();
     assert!(w.stale_writes.is_empty());
     assert_eq!(e.fail_open().counters().stale_writes(), 0);
+}
+
+// TG4: stale reads across several entities.
+
+#[tokio::test]
+async fn a_write_based_on_a_changed_entity_reports_a_stale_read() {
+    let (e, t) = setup();
+    e.recall(&t, about("coder", "ticket-42")).await.unwrap();
+    e.recall(&t, about("coder", "policy-7")).await.unwrap();
+    // A teammate changes the policy the coder is about to rely on.
+    e.remember(
+        &t,
+        &sid("planner"),
+        note("ticket policy: cookies must use SameSite=None", "policy-7"),
+    )
+    .await
+    .unwrap();
+
+    let w = e
+        .remember_based_on(
+            &t,
+            &sid("coder"),
+            note("ticket 42 fix: set SameSite=Lax", "ticket-42"),
+            &[ent("policy-7"), ent("ticket-42")],
+        )
+        .await
+        .unwrap();
+    assert!(w.stale_writes.is_empty(), "ticket-42 itself did not change");
+    assert_eq!(w.stale_reads.len(), 1, "only policy-7, and only once");
+    assert_eq!(w.stale_reads[0].entity, ent("policy-7"));
+    assert_eq!(w.stale_reads[0].by, sid("planner"));
+    assert_eq!(e.fail_open().counters().stale_reads(), 1);
+}
+
+#[tokio::test]
+async fn reading_the_basis_again_clears_the_stale_read() {
+    let (e, t) = setup();
+    e.recall(&t, about("coder", "policy-7")).await.unwrap();
+    e.remember(
+        &t,
+        &sid("planner"),
+        note("ticket policy: changed", "policy-7"),
+    )
+    .await
+    .unwrap();
+    e.recall(&t, about("coder", "policy-7")).await.unwrap();
+    let w = e
+        .remember_based_on(
+            &t,
+            &sid("coder"),
+            note("ticket 42 fix", "ticket-42"),
+            &[ent("policy-7")],
+        )
+        .await
+        .unwrap();
+    assert!(w.stale_reads.is_empty());
+}
+
+#[tokio::test]
+async fn protect_mode_refuses_a_write_based_on_a_changed_entity() {
+    let (e, _) = setup();
+    let t = protect();
+    e.recall(&t, about("coder", "policy-7")).await.unwrap();
+    e.remember(
+        &t,
+        &sid("planner"),
+        note("ticket policy: changed", "policy-7"),
+    )
+    .await
+    .unwrap();
+    let err = e
+        .remember_based_on(
+            &t,
+            &sid("coder"),
+            note("ticket 42 fix", "ticket-42"),
+            &[ent("policy-7")],
+        )
+        .await
+        .unwrap_err();
+    match err {
+        server::http::error::ApiError::StaleWrite { writes, reads } => {
+            assert!(writes.is_empty());
+            assert_eq!(reads.len(), 1);
+        }
+        other => panic!("expected stale_write, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn too_many_based_on_entities_is_invalid() {
+    let (e, t) = setup();
+    let many: Vec<EntityId> = (0..=Fact::MAX_ENTITIES)
+        .map(|i| ent(&format!("e{i}")))
+        .collect();
+    let err = e
+        .remember_based_on(&t, &sid("coder"), note("x", "ticket-42"), &many)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        server::http::error::ApiError::InvalidArgument(_)
+    ));
 }

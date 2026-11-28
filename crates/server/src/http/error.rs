@@ -40,9 +40,15 @@ pub enum ApiError {
     #[error("internal")]
     Internal,
     /// Protect mode refused a write: another session changed these entities after this
-    /// session last saw them (ADR-012).
-    #[error("stale write: {} entities changed by another session since this session last read them; recall them and retry", .0.len())]
-    StaleWrite(Vec<StaleWrite>),
+    /// session last saw them (ADR-012). `writes`: entities the fact is about; `reads`:
+    /// entities it was `based_on` (TG4).
+    #[error("stale write: {} entities changed by another session since this session last read them; recall them and retry", .writes.len() + .reads.len())]
+    StaleWrite {
+        /// Entities the fact is about.
+        writes: Vec<StaleWrite>,
+        /// Entities the fact relied on.
+        reads: Vec<StaleWrite>,
+    },
 }
 
 impl ApiError {
@@ -70,7 +76,7 @@ impl ApiError {
             ApiError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            ApiError::StaleWrite(_) => StatusCode::CONFLICT,
+            ApiError::StaleWrite { .. } => StatusCode::CONFLICT,
         }
     }
 
@@ -85,7 +91,7 @@ impl ApiError {
             ApiError::RateLimited => "rate_limited",
             ApiError::NotFound => "not_found",
             ApiError::Internal => "internal",
-            ApiError::StaleWrite(_) => "stale_write",
+            ApiError::StaleWrite { .. } => "stale_write",
         }
     }
 
@@ -94,7 +100,7 @@ impl ApiError {
         match self {
             ApiError::Backend(e) => e.is_retryable(),
             // After the agent recalls the entities again, the same write succeeds.
-            ApiError::RateLimited | ApiError::Internal | ApiError::StaleWrite(_) => true,
+            ApiError::RateLimited | ApiError::Internal | ApiError::StaleWrite { .. } => true,
             _ => false,
         }
     }
@@ -132,18 +138,23 @@ impl IntoResponse for ApiError {
                 "retryable": self.retryable(),
             }
         });
-        if let ApiError::StaleWrite(stale) = &self {
-            body["error"]["stale_writes"] = stale
-                .iter()
-                .map(|w| {
-                    json!({
-                        "entity": w.entity,
-                        "seen": w.seen,
-                        "latest": w.latest,
-                        "by": w.by,
+        if let ApiError::StaleWrite { writes, reads } = &self {
+            let list = |ws: &[StaleWrite]| -> serde_json::Value {
+                ws.iter()
+                    .map(|w| {
+                        json!({
+                            "entity": w.entity,
+                            "seen": w.seen,
+                            "latest": w.latest,
+                            "by": w.by,
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
+            body["error"]["stale_writes"] = list(writes);
+            if !reads.is_empty() {
+                body["error"]["stale_reads"] = list(reads);
+            }
         }
         (self.status(), Json(body)).into_response()
     }
@@ -192,7 +203,15 @@ mod tests {
             (ApiError::RateLimited, 429, "rate_limited", true),
             (ApiError::Internal, 500, "internal", true),
             (ApiError::NotFound, 404, "not_found", false),
-            (ApiError::StaleWrite(Vec::new()), 409, "stale_write", true),
+            (
+                ApiError::StaleWrite {
+                    writes: Vec::new(),
+                    reads: Vec::new(),
+                },
+                409,
+                "stale_write",
+                true,
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (err, status, code, retry) in cases {
