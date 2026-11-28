@@ -18,6 +18,10 @@ services:
       NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:-baid-dev-password}"
       NEO4J_server_memory_heap_max__size: "1G"
       NEO4J_server_memory_pagecache_size: "512M"
+      # Required by the Bolt adapter (plan G29): neo4rs 0.8 cannot give a transaction its
+      # own timeout, so the server must end transactions a timed-out caller left running.
+      # Neo4j's default (0s) is unlimited. Keep it below the adapter's detached_limit (60 s).
+      NEO4J_db_transaction_timeout: "30s"
     ports:
       - "127.0.0.1:7474:7474" # browser UI
       - "127.0.0.1:7687:7687" # Bolt

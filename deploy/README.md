@@ -34,6 +34,22 @@ Development defaults. Neo4j and Grafana can be overridden in `deploy/.env` (copy
 
 Every port is bound to `127.0.0.1`, so none of this is reachable from the network.
 
+### Required Neo4j setting: `db.transaction.timeout`
+
+The Bolt adapter never abandons a Bolt exchange halfway: when a caller times out, its
+transaction keeps running on its own until it finishes (plan G29). The adapter's driver,
+neo4rs 0.8, cannot give a transaction its own timeout, so the server must bound them. Set
+`db.transaction.timeout` on **any** Neo4j that BAiD uses, to at most the adapter's
+`detached_limit` (60 s). Neo4j's default, `0s`, means unlimited.
+
+The compose file sets it to 30 s (`NEO4J_db_transaction_timeout`). Elsewhere, set it in
+`neo4j.conf`, or at runtime with `CALL dbms.setConfigValue('db.transaction.timeout', '30s')`,
+which is not persisted across restarts. BAiD reads the setting on first use and logs a warning
+when it is unlimited, unreadable or above `detached_limit`. In that case, a transaction that
+outlives `detached_limit` is abandoned by the client: the connection pool is replaced, and the
+old connection closes. The server only rolls the transaction back once that connection is
+closed.
+
 ### BAiD itself
 
 BAiD runs on the host (`cargo run -p server -- -c baid.toml`). Prometheus reaches its admin

@@ -1575,6 +1575,7 @@ dependencies = [
  "blake3",
  "clap",
  "futures",
+ "neo4rs",
  "object_store",
  "serde",
  "serde_json",
