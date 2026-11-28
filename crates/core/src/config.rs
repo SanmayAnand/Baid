@@ -160,6 +160,25 @@ pub struct TenantConfig {
     /// Speculative prefetch settings.
     #[serde(default)]
     pub prefetch: PrefetchConfig,
+    /// What BAiD does about stale writes between sessions (ADR-012). Default: report them.
+    #[serde(default)]
+    pub guard: GuardMode,
+}
+
+/// What BAiD does when a session writes about an entity another session changed after
+/// this session last saw it (ADR-012).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuardMode {
+    /// Do not check.
+    Off,
+    /// Report stale writes in the response, the log and a counter; apply the write.
+    #[default]
+    Shadow,
+    /// Refuse a stale write (`stale_write`, HTTP 409) without calling the backend. The agent
+    /// recalls the entities again and retries. If the check itself fails, the write goes
+    /// ahead (fail open).
+    Protect,
 }
 
 /// Speculative prefetch settings for one tenant.

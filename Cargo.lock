@@ -2573,6 +2573,7 @@ dependencies = [
  "figment",
  "futures",
  "invalidate",
+ "neo4rs",
  "pack",
  "proptest",
  "serde",

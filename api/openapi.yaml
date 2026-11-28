@@ -169,6 +169,15 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: |
+            `stale_write` (guard = protect only): another session changed one or more of the
+            fact's entities after this session last read them. Nothing was written. Recall
+            them and retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "429":
           $ref: "#/components/responses/RateLimited"
         "500":
@@ -287,11 +296,22 @@ components:
                 - rate_limited
                 - not_found
                 - internal
+                - stale_write
             message:
               type: string
               description: Human-readable. Never contains internal details.
             retryable:
               type: boolean
+            stale_writes:
+              type: array
+              description: Present with `stale_write`. The entities that changed since this session last read them.
+              items:
+                $ref: "#/components/schemas/StaleWrite"
+            stale_reads:
+              type: array
+              description: With `stale_write`, when any `based_on` entity changed since this session last read it.
+              items:
+                $ref: "#/components/schemas/StaleWrite"
 
     RecallRequest:
       type: object
@@ -414,6 +434,15 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        based_on:
+          type: array
+          maxItems: 64
+          description: |
+            Entities the fact relied on without being about it (BAiD Guard). If another
+            session changed one after this session last read it, it is reported in
+            `stale_reads` (shadow) or the write is refused with `stale_write` (protect).
+          items:
+            $ref: "#/components/schemas/EntityId"
 
     RememberResponse:
       type: object
@@ -432,3 +461,35 @@ components:
         replayed:
           type: boolean
           description: True if this answers an earlier request with the same idempotency key.
+        stale_writes:
+          type: array
+          description: |
+            Entities another session wrote after this session last saw them (BAiD Guard,
+            shadow mode). The write was applied anyway. Omitted when empty.
+          items:
+            $ref: "#/components/schemas/StaleWrite"
+        stale_reads:
+          type: array
+          description: |
+            Entities in `based_on` that another session wrote after this session last saw
+            them (shadow mode). The write was applied anyway. Omitted when empty.
+          items:
+            $ref: "#/components/schemas/StaleWrite"
+
+    StaleWrite:
+      type: object
+      required: [entity, seen, latest, by]
+      properties:
+        entity:
+          $ref: "#/components/schemas/EntityId"
+        seen:
+          type: integer
+          minimum: 0
+          description: Write number of the newest version of the entity this session had seen.
+        latest:
+          type: integer
+          minimum: 0
+          description: Write number of the entity's newest write.
+        by:
+          type: string
+          description: The session that made that newest write.

@@ -231,6 +231,9 @@ pub struct Counters {
     bypass_entered: AtomicU64,
     bypass_flush_failures: AtomicU64,
     task_restarts: AtomicU64,
+    stale_writes: AtomicU64,
+    stale_refused: AtomicU64,
+    stale_reads: AtomicU64,
 }
 
 impl Counters {
@@ -263,6 +266,36 @@ impl Counters {
     /// `baid_task_restarts_total`: background tasks restarted after a panic.
     pub fn task_restarts(&self) -> u64 {
         self.task_restarts.load(Ordering::Relaxed)
+    }
+
+    /// `baid_stale_writes_total`: entities a `remember` was stale for (ADR-012).
+    pub fn stale_writes(&self) -> u64 {
+        self.stale_writes.load(Ordering::Relaxed)
+    }
+
+    /// `baid_stale_writes_refused_total`: writes refused in protect mode (ADR-012).
+    pub fn stale_refused(&self) -> u64 {
+        self.stale_refused.load(Ordering::Relaxed)
+    }
+
+    /// `baid_stale_reads_total`: `based_on` entities a `remember` relied on after another
+    /// session changed them (TG4).
+    pub fn stale_reads(&self) -> u64 {
+        self.stale_reads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_stale_reads(&self, entities: usize) {
+        let n = u64::try_from(entities).unwrap_or(u64::MAX);
+        self.stale_reads.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_stale_refused(&self) {
+        self.stale_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_stale_writes(&self, entities: usize) {
+        let n = u64::try_from(entities).unwrap_or(u64::MAX);
+        self.stale_writes.fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn count_stale_served(&self) {

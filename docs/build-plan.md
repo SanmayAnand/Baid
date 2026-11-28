@@ -12,6 +12,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
   Live adapter and loader tests: `just test-live` and `.github/workflows/contract.yml`.
 - **Done:** G29, the Bolt connection desync under load (A + D, see the gaps table).
 - **Next:** **T19**, tracegen and replay mode `off`. Not started.
+- **Guard (2026-11-28):** TG1 in PR #15; TG2 (demo) and TG3 (protect mode) in PR #16; TG4 (stale reads, `based_on`) on `soumacloud/guard-stale-reads`. Next: TG5 Postgres and LangGraph-store adapter.
 - **Open follow-ups** (no action until the trigger happens):
   - neo4rs 0.9 stable: switch (G29 option B: 0.9 drains pending replies before reusing a
     connection), then drop the `deny.toml` ignores it no longer needs (G18). With 0.9, set
@@ -103,6 +104,14 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 ### Phase 6: surfaces
 - [ ] **T32** MCP server (rmcp): Streamable HTTP at `/mcp` and the stdio bridge.
 - [ ] **T33** Python SDK.
+
+### Phase G: Guard (stale writes between agents, ADR-012)
+- [x] **TG1** Shadow mode: the session ledger records what each session saw and who wrote each entity last; `remember` reports `stale_writes` (entity, seen, latest, by), logs and counts them, and never refuses. Tests: `crates/session/src/guard.rs` (unit) and `crates/server/tests/guard.rs` (engine).
+- [x] **TG2** Demo and benchmark: `cargo run -p server --example guard_demo` runs N agents on one shared memory (memory or Neo4j backend), counts updates really lost against its own ground truth and compares with what Guard reported or refused; `--audit-to-neo4j` writes the run as a graph. Results and steps: `docs/demo-neo4j.md`.
+- [x] **TG3** Protect mode: per-tenant `guard = "off" | "shadow" | "protect"` (default `shadow`); protect refuses a stale write with `409 stale_write` listing the entities, before the backend is called; fail open. Counter `baid_stale_writes_refused_total`. Tests in `crates/server/tests/guard.rs`.
+- [x] **TG4** Stale reads across several entities: `remember` takes optional `based_on` (entities relied on, not written); changed ones come back in `stale_reads`, or refuse the write in protect mode. Counter `baid_stale_reads_total`. Tests: `crates/server/tests/guard.rs` (TG4 section), `based_on_reports_a_stale_read_over_http` in `crates/server/tests/api.rs`.
+- [ ] **TG5** Postgres and LangGraph-store adapter, so Guard runs on the store teams already use.
+- [ ] **TG6** Audit report: stale writes per week, by entity and session, with their cost.
 
 ### Phase 7: operations and launch
 - [ ] **T34** Admin API, SIGHUP reload, freshness probe.
