@@ -30,7 +30,7 @@ info:
     **Versioning.** This is API v1. It changes only additively; a breaking change means
     `/v2`. Clients must ignore unknown response fields and handle unknown `cache` values.
 
-    The admin API (health probes, later metrics and flush) listens on a separate port,
+    The admin API (health probes and Prometheus `/metrics`; flush later) listens on a separate port,
     default `127.0.0.1:7071`, and is not described here.
   license:
     name: Apache-2.0

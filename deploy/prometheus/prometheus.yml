@@ -1,5 +1,5 @@
-# Scrapes BAiD's admin port on the host. BAiD's /metrics endpoint arrives with plan T21;
-# until then the `baid` target shows as down, which is expected.
+# Scrapes BAiD's admin port on the host (`/metrics`, Prometheus text format). The `baid`
+# target shows as down while BAiD is not running.
 global:
   scrape_interval: 5s
   evaluation_interval: 15s

@@ -8,7 +8,7 @@ The backends BAiD sits in front of, plus metrics, for development and benchmarks
 | --- | --- | --- | --- |
 | Neo4j | `neo4j:5.26-community` (LTS) | 7474 browser, 7687 Bolt | Graph memory backend (Bolt adapter, T11) |
 | SeaweedFS | `chrislusf/seaweedfs:3.97` | 8333 S3 API | Object-store memory backend (S3 adapter, T12) |
-| Prometheus | `prom/prometheus:v3.5.0` | 9090 | Scrapes BAiD's admin port `/metrics` (T21) |
+| Prometheus | `prom/prometheus:v3.5.0` | 9090 | Scrapes BAiD's admin port `/metrics` |
 | Grafana | `grafana/grafana:12.1.1` | 3000 | Dashboards (T35); anonymous read-only access |
 
 ```bash
@@ -53,8 +53,8 @@ closed.
 ### BAiD itself
 
 BAiD runs on the host (`cargo run -p server -- -c baid.toml`). Prometheus reaches its admin
-port at `host.docker.internal:7071`; the `baid` target shows as down until `/metrics`
-exists (T21).
+port's `/metrics` at `host.docker.internal:7071`; the `baid` target shows as down while BAiD
+is not running.
 
 ### Why SeaweedFS, not MinIO
 

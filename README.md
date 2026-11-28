@@ -64,8 +64,8 @@ to 5 tasks lost 482 of them (`docs/demo-neo4j.md`).
     the fact, then writes again. Refusals are counted (`baid_stale_writes_refused_total`).
 
 Writes the check cannot cover are reported in `unchecked` and counted
-(`baid_unchecked_writes_total`). The counters exist in the server; exporting them on
-`/metrics` is planned.
+(`baid_unchecked_writes_total`). Every counter is exported in Prometheus format on the admin
+listener: `curl http://127.0.0.1:7071/metrics`.
 
 ### What it does not catch
 
@@ -150,7 +150,7 @@ crates/
   predict/      next-recall predictors (planned)
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
-  mcp/, telemetry/   planned: MCP server, metrics export
+  mcp/, telemetry/   planned: MCP server, tracing and OTLP export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
 api/            OpenAPI contract for the HTTP API (the boundary with the SDK)
 python/         Python SDK (planned)
