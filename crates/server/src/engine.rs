@@ -137,6 +137,19 @@ pub struct Remembered {
     /// Entities the write was `based_on` (read, not written) that another session wrote
     /// after this session last saw them (TG4). Same rules as `stale_writes`.
     pub stale_reads: Vec<StaleWrite>,
+    /// Entities of the write (in `entities` or `based_on`) that the stale check could not
+    /// cover: another session wrote them through BAiD and this session never saw them.
+    /// Reported, never refused. Empty if none, with `guard = "off"`, or if the session
+    /// tracker failed.
+    pub unchecked: Vec<EntityId>,
+}
+
+/// What the stale check could not cover for one write (C2).
+struct Unchecked {
+    /// Entities written by another session and never seen by this one.
+    entities: Vec<EntityId>,
+    /// The write named no entities, so nothing about it could be checked.
+    named_none: bool,
 }
 
 /// The engine's "now". Tokio's clock, which is the system clock except under a paused test
@@ -677,6 +690,14 @@ impl Engine {
                 reads: stale_reads,
             });
         }
+        // Before the write is recorded (after it, this session is the newest writer); counted
+        // only once the backend acknowledges it.
+        let unchecked = match t.config.guard {
+            GuardMode::Off => None,
+            GuardMode::Shadow | GuardMode::Protect => {
+                Some(self.unchecked(t, session, &fact.entities, &basis))
+            }
+        };
         let result = call_backend(&self.fo, backstop(t), backend.write(&t.id, &fact)).await;
 
         let ack = match result {
@@ -706,6 +727,9 @@ impl Engine {
             replayed: false,
             stale_writes,
             stale_reads,
+            unchecked: unchecked
+                .map(|u| self.count_unchecked(t, u))
+                .unwrap_or_default(),
         };
         if let Some(k) = fact.idempotency_key {
             self.idempotency.insert(t.id.clone(), k, r.clone(), now);
@@ -733,6 +757,37 @@ impl Engine {
             debug!(tenant = %t.id, stale = ?stale, "stale write details");
         }
         stale
+    }
+
+    /// The entities of this write the stale check cannot cover (C2), and whether it named
+    /// none at all. A tracker failure means "none found".
+    fn unchecked(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        basis: &[EntityId],
+    ) -> Unchecked {
+        let all: Vec<EntityId> = entities.iter().chain(basis).cloned().collect();
+        let entities = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions.unchecked(&t.id, session, &all)
+            })
+            .unwrap_or_default();
+        Unchecked {
+            entities,
+            named_none: all.is_empty(),
+        }
+    }
+
+    /// Counts an applied write the stale check could not fully cover; returns its entities.
+    fn count_unchecked(&self, t: &Tenant, u: Unchecked) -> Vec<EntityId> {
+        if u.named_none || !u.entities.is_empty() {
+            self.fo.counters().count_unchecked(u.entities.len());
+            debug!(tenant = %t.id, unchecked = ?u.entities, named_none = u.named_none, "write not fully covered by the stale check");
+        }
+        u.entities
     }
 
     /// TG4: the `based_on` entities another session wrote after this session last saw

@@ -478,6 +478,15 @@ components:
             them (shadow mode). The write was applied anyway. Omitted when empty.
           items:
             $ref: "#/components/schemas/StaleWrite"
+        unchecked:
+          type: array
+          description: |
+            Entities of this write (in `entities` or `based_on`) that the stale check could
+            not cover: another session wrote them through BAiD and this session never read
+            them, so a teammate's change may have been overwritten without being reported.
+            Reported in `shadow` and `protect` modes, never refused. Omitted when empty.
+          items:
+            $ref: "#/components/schemas/EntityId"
 
     StaleWrite:
       type: object

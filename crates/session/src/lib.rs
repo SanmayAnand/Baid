@@ -99,6 +99,17 @@ impl Sessions {
         self.guard.stale_writes(tenant, session, entities)
     }
 
+    /// The entities of a write by `session` that the stale check cannot cover: written by
+    /// another session through BAiD, never seen by this one. See [`guard::Ledger::unchecked`].
+    pub fn unchecked(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+    ) -> Vec<EntityId> {
+        self.guard.unchecked(tenant, session, entities)
+    }
+
     /// Ends a session. Returns true if it existed.
     pub fn end(&self, tenant: &TenantId, session: &SessionId) -> bool {
         self.guard.forget(tenant, session);

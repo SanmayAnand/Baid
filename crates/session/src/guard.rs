@@ -131,6 +131,33 @@ impl Ledger {
             .collect()
     }
 
+    /// The entities of a write by `session` that the stale check cannot cover, sorted by
+    /// entity: another session has written each one through BAiD, but `session` never saw
+    /// it (it never read it, or its view is past [`MAX_SEEN_PER_SESSION`]). Such a write may
+    /// overwrite a teammate's change without being reported as stale. An entity nobody else
+    /// has written is not listed: there is no teammate's change to lose.
+    pub fn unchecked(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+    ) -> Vec<EntityId> {
+        let seen = self.seen.get(&(tenant.clone(), session.clone()));
+        let mut distinct: Vec<&EntityId> = entities.iter().collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        distinct
+            .into_iter()
+            .filter(|e| seen.as_ref().is_none_or(|s| !s.contains_key(*e)))
+            .filter(|e| {
+                self.last
+                    .get(&(tenant.clone(), (*e).clone()))
+                    .is_some_and(|last| &last.value().1 != session)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Forgets what `session` has seen. Its writes stay recorded as entities' newest.
     pub fn forget(&self, tenant: &TenantId, session: &SessionId) {
         self.seen.remove(&(tenant.clone(), session.clone()));
@@ -285,5 +312,79 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_teammates_entity_this_session_never_read_is_unchecked() {
+        let l = Ledger::new();
+        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1);
+        l.note_read(&t("a"), &s("coder"), [&e("policy")], 1);
+        assert_eq!(
+            l.unchecked(&t("a"), &s("coder"), &[e("ticket")]),
+            vec![e("ticket")]
+        );
+        // A session that never recalled anything has no view at all.
+        assert_eq!(
+            l.unchecked(&t("a"), &s("new"), &[e("ticket")]),
+            vec![e("ticket")]
+        );
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("ticket")])
+            .is_empty());
+    }
+
+    #[test]
+    fn read_own_and_new_entities_are_checked() {
+        let l = Ledger::new();
+        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1);
+        l.note_read(&t("a"), &s("coder"), [&e("ticket")], 0);
+        // Read (even an old version): the stale check covers it.
+        assert!(l.unchecked(&t("a"), &s("coder"), &[e("ticket")]).is_empty());
+        // Its own write: seen.
+        assert!(l
+            .unchecked(&t("a"), &s("planner"), &[e("ticket")])
+            .is_empty());
+        // Nobody wrote it: nothing to lose.
+        assert!(l.unchecked(&t("a"), &s("coder"), &[e("fresh")]).is_empty());
+        // Another tenant's write never counts.
+        assert!(l.unchecked(&t("b"), &s("coder"), &[e("ticket")]).is_empty());
+    }
+
+    #[test]
+    fn unchecked_entities_are_listed_once_and_sorted() {
+        let l = Ledger::new();
+        l.note_write(&t("a"), &s("planner"), &[e("b"), e("a")], 1);
+        assert_eq!(
+            l.unchecked(&t("a"), &s("coder"), &[e("b"), e("a"), e("b")]),
+            vec![e("a"), e("b")]
+        );
+    }
+
+    #[test]
+    fn past_the_view_bound_entities_are_unchecked() {
+        let l = Ledger::new();
+        let many: Vec<EntityId> = (0..MAX_SEEN_PER_SESSION)
+            .map(|i| e(&format!("x{i}")))
+            .collect();
+        l.note_read(&t("a"), &s("coder"), many.iter(), 0);
+        l.note_write(&t("a"), &s("planner"), &[e("late")], 1);
+        l.note_read(&t("a"), &s("coder"), [&e("late")], 1);
+        assert_eq!(
+            l.unchecked(&t("a"), &s("coder"), &[e("late")]),
+            vec![e("late")]
+        );
+    }
+
+    #[test]
+    fn past_the_view_bound_own_writes_are_still_not_unchecked() {
+        let l = Ledger::new();
+        let many: Vec<EntityId> = (0..MAX_SEEN_PER_SESSION)
+            .map(|i| e(&format!("x{i}")))
+            .collect();
+        l.note_read(&t("a"), &s("coder"), many.iter(), 0);
+        // The view is full, so this write is not recorded as seen; the coder is still its
+        // newest writer, so there is no teammate's change to lose.
+        l.note_write(&t("a"), &s("coder"), &[e("mine")], 1);
+        assert!(l.unchecked(&t("a"), &s("coder"), &[e("mine")]).is_empty());
     }
 }
