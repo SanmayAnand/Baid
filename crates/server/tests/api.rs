@@ -335,3 +335,106 @@ async fn a_blind_write_reports_unchecked_over_http() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v.get("unchecked").is_none(), "{v}");
 }
+
+/// One tenant with `guard = "protect"`.
+async fn protect_app() -> Router {
+    let config: Config = toml::from_str(
+        r#"
+[[tenants]]
+id = "acme"
+api_key_env = "K_ACME"
+adapter = "memory"
+adapter_url = "memory://"
+guard = "protect"
+"#,
+    )
+    .unwrap();
+    let env: HashMap<&str, &str> = [("K_ACME", ACME)].into();
+    let secrets = resolve_secrets(&config, |k| env.get(k).map(|v| v.to_string())).unwrap();
+    public_router(State::build(config, secrets).await.unwrap())
+}
+
+#[tokio::test]
+async fn protect_mode_refuses_a_stale_write_over_http_until_the_agent_recalls() {
+    let app = protect_app().await;
+    remember(&app, ACME, "seed", "ticket 42: login fails", &["ticket-42"]).await;
+    recall(&app, ACME, "planner", "ticket login").await;
+    recall(&app, ACME, "coder", "ticket login").await;
+    remember(
+        &app,
+        ACME,
+        "planner",
+        "ticket 42: cookie flag",
+        &["ticket-42"],
+    )
+    .await;
+
+    let body = json!({
+        "session_id": "coder",
+        "text": "ticket 42: CSS bug",
+        "entities": ["ticket-42"],
+    })
+    .to_string();
+    let (s, v) = send(&app, "POST", "/v1/remember", Some(ACME), &body).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let e = &v["error"];
+    assert_eq!(e["code"], "stale_write", "{v}");
+    assert_eq!(e["retryable"], false, "{v}");
+    assert!(!e["message"].as_str().unwrap().is_empty(), "{v}");
+    assert_eq!(e["stale_writes"][0]["entity"], "ticket-42", "{v}");
+    assert_eq!(e["stale_writes"][0]["by"], "planner", "{v}");
+    let (seen, latest) = (
+        e["stale_writes"][0]["seen"].as_u64().unwrap(),
+        e["stale_writes"][0]["latest"].as_u64().unwrap(),
+    );
+    assert!(latest > seen, "{v}");
+    assert!(e.get("stale_reads").is_none(), "{v}");
+
+    // Nothing was written: a reader still sees only the planner's version.
+    let r = recall(&app, ACME, "reviewer", "ticket").await;
+    assert!(!texts(&r).iter().any(|t| t.contains("CSS bug")), "{r}");
+
+    // The agent recalls, rebuilds, and the same session's write now goes through.
+    recall(&app, ACME, "coder", "ticket cookie").await;
+    let (s, v) = send(&app, "POST", "/v1/remember", Some(ACME), &body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.get("stale_writes").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn protect_mode_refuses_a_write_based_on_a_changed_entity_over_http() {
+    let app = protect_app().await;
+    remember(
+        &app,
+        ACME,
+        "seed",
+        "policy: cookies use SameSite=Lax",
+        &["policy-7"],
+    )
+    .await;
+    recall(&app, ACME, "coder", "policy cookies").await;
+    remember(
+        &app,
+        ACME,
+        "planner",
+        "policy: cookies use SameSite=None",
+        &["policy-7"],
+    )
+    .await;
+
+    let body = json!({
+        "session_id": "coder",
+        "text": "ticket 42 fix: set SameSite=Lax",
+        "entities": ["ticket-42"],
+        "based_on": ["policy-7"],
+    })
+    .to_string();
+    let (s, v) = send(&app, "POST", "/v1/remember", Some(ACME), &body).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let e = &v["error"];
+    assert_eq!(e["code"], "stale_write", "{v}");
+    assert_eq!(e["retryable"], false, "{v}");
+    assert_eq!(e["stale_reads"][0]["entity"], "policy-7", "{v}");
+    assert_eq!(e["stale_reads"][0]["by"], "planner", "{v}");
+    assert_eq!(e["stale_writes"], json!([]), "{v}");
+}
