@@ -14,7 +14,8 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
   reports reads and writes to BAiD (ADR-014).
 - A contract test against a pinned copy of `api/openapi.yaml`.
 
-So far only the package skeleton exists (plan task S1); the client follows the behaviour set
+So far: the package (S1) and the request and response models with their contract test (S2,
+see [`contract/`](contract/README.md)). The client comes next and follows the behaviour set
 in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
 
 ## Development
