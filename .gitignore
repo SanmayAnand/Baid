@@ -18,3 +18,11 @@ CLAUDE.md
 CLAUDE.local.md
 .claude/
 .notes/
+
+# Python SDK (python/): virtualenvs, caches, build output
+python/.venv/
+__pycache__/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+python/dist/

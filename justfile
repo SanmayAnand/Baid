@@ -21,6 +21,14 @@ fmt:
 test:
     cargo test --workspace
 
+# Python SDK: lint, format check, type check and tests (run from python/ with its venv active)
+[working-directory: 'python']
+py-check:
+    ruff check .
+    ruff format --check .
+    mypy
+    pytest
+
 # Licences, advisories, bans and sources (needs cargo-deny)
 deny:
     cargo deny check
