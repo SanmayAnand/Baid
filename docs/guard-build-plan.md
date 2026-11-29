@@ -42,16 +42,14 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 11 | **Name:** just BAiD. Not "BAiD Guard" (owner, 2026-11-28). |
 | 12 | **Acceleration is kept** (owner, 2026-11-28): the cache stays, and prefetch, packing and their benchmark (T19-T31) remain planned as track A, after the memory-safety work. ADR-003 stands. |
 
-## Where things stand (2026-11-28, after the merges)
+## Where things stand (2026-11-29)
 
-- Upstream `main` (`c2011c0`): recall/remember over HTTP, the adapters, the RAM cache, fail
-  open and write numbers, plus stale-write detection: TG1 shadow (#15), TG2 demo and
-  TG3 protect (#16), TG4 stale reads through `based_on` (#17). #16 was merged **without** C1,
-  so `retryable: true` on a 409 is on upstream `main`; C1 lands as a small follow-up.
-- Upstream `main` still lacks the G29 Bolt fix and the `url` 2.5.9 update (`deny` fails there).
-- Fork `main` (`2cc11b9`) = upstream + G29 + `url` 2.5.9; CI green. T19 waits on its own
-  branch (`.notes/patches/b-t19-parked.patch`) for track A.
-- Local folder, uncommitted: C1 and the session 1 docs (this plan, ADR-013, ADR-014, README).
+- Upstream `main` has: recall/remember over HTTP, the adapters, the RAM cache, fail open,
+  write numbers; stale-write detection TG1-TG4 (#15-#17); the G29 Bolt fix and `url` 2.5.9
+  (#20); C1 `stale_write` not retryable (#20); the docs for the current direction (#20, #24);
+  C2 unchecked writes (#22); C4 refusals over HTTP (#26); C3 `/metrics` (#28).
+- Fork `main` is level with upstream. `park/t19` holds the T19 work for track A;
+  `backup/main-2026-11-28` holds the old fork history.
 
 ## ADR numbers
 
@@ -85,8 +83,8 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 | --- | --- | --- | --- | --- | --- | --- |
 | R1 | Split `fa5469f` into (a) G29 and (b) parked T19 | patches in `.notes/patches/` | none | fork `main` = upstream + G29; T19 on its own branch | S | [x] fork CI green |
 | R2 | Verify each piece | none | R1 | (a): fmt, clippy, xtask, 241 tests green; (b) on top of (a) reproduces `fa5469f` plus the two fixes | S | [x] |
-| R3 | Clear RUSTSEC-2026-0592 | `Cargo.lock` (`url` 2.5.9, `form_urlencoded` 1.2.3) | none | `cargo deny check` green | S | [~] on the fork; PR upstream pending |
-| R3b | Open the G29 PR upstream (a), size explained | owner's git | R1 | merged upstream | S | [ ] owner |
+| R3 | Clear RUSTSEC-2026-0592 | `Cargo.lock` (`url` 2.5.9, `form_urlencoded` 1.2.3) | none | `cargo deny check` green | S | [x] #20 |
+| R3b | Open the G29 PR upstream (a), size explained | owner's git | R1 | merged upstream | S | [x] #20 |
 | R4 | Land #15/#16/#17 | — | — | merged | S | [x] merged 2026-11-28 |
 | R5 | Run the Neo4j stale-write demo live on the fixed adapter; record results | `docs/demo-neo4j.md` | R4 | bolt rows come from a real run | S | [ ] |
 | R6 | Remove unused workspace dependencies (CI warnings) | `Cargo.toml` | R4 | no `unused workspace dependency` warnings | S | [ ] |
@@ -95,13 +93,13 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 
 | ID | Goal | Touches | Depends on | Done when | Size | State |
 | --- | --- | --- | --- | --- | --- | --- |
-| D0 | Naming sweep | prose, CLI help, comments | none | no wrong spelling in anything a person reads; identifier renames listed for the owner | S | [~] docs patch |
-| D1 | ADR-013 (direction, scope of fail open) | `docs/adr/013-*`, index, 003, 009 status | none | written | S | [~] docs patch |
-| D1b | ADR-014 (proxy vs ledger) | `docs/adr/014-*`, index | none | written | S | [~] docs patch |
-| D2 | README for both parts (safety and acceleration); correct the fail-open claims | `README.md`, `docs/adr/009-fail-open.md` | #15-#17 (README describes them) | safety and acceleration both described; fail open stated with its limit | M | [~] docs patch |
-| D3 | OpenAPI summary, CLI help, `python/README.md`, root `Cargo.toml` comment | those files | D1 | no "accelerator" outside history | S | [~] docs patch |
-| D4 | `docs/build-plan.md`: refresh status, mark phases 3-5 as track A here, link here; reword G8 so it no longer names the old project | `docs/build-plan.md` | R4 (avoids the conflict) | status matches reality | S | [ ] |
-| D5 | ADR-012 limits: ledger in process memory, lost on restart, one BAiD per tenant, protect not atomic | `docs/adr/012-*` | #17 merged | limits in Consequences | S | [ ] |
+| D0 | Naming sweep | prose, CLI help, comments | none | no wrong spelling in anything a person reads; identifier renames listed for the owner | S | [x] |
+| D1 | ADR-013 (direction, scope of fail open) | `docs/adr/013-*`, index, 003, 009 status | none | written | S | [x] |
+| D1b | ADR-014 (proxy vs ledger) | `docs/adr/014-*`, index | none | written | S | [x] |
+| D2 | README for both parts (safety and acceleration); correct the fail-open claims | `README.md`, `docs/adr/009-fail-open.md` | #15-#17 (README describes them) | safety and acceleration both described; fail open stated with its limit | M | [x] |
+| D3 | OpenAPI summary, CLI help, `python/README.md`, root `Cargo.toml` comment | those files | D1 | no "accelerator" outside history | S | [x] |
+| D4 | `docs/build-plan.md`: refresh status, mark phases 3-5 as track A here, link here; reword G8 so it no longer names the old project | `docs/build-plan.md` | R4 (avoids the conflict) | status matches reality | S | [x] |
+| D5 | ADR-012 limits: ledger in process memory, lost on restart, one BAiD per tenant, protect not atomic | `docs/adr/012-*` | #17 merged | limits in Consequences | S | [x] |
 
 ### C: core contract (server and `openapi.yaml`)
 
@@ -198,11 +196,11 @@ Apply in this order. Paths are under `.notes/patches/`.
 ## Recommended order for the next three sessions
 
 **Session 1 (2026-11-28): done.** Naming sweep, R1-R3, C1, ADR-013, ADR-014, the README and
-fail-open fixes, this plan. The fork is green; C1 and the docs sit in the folder for the
-owner to commit.
+fail-open fixes, this plan (merged in #20 and #24).
 
-**Session 2: contract.** C1 lands (follow-up PR), then C2 (unchecked writes), C4 (stale writes over
-HTTP), C3 (`/metrics`), D4 and D5. Stop point: the contract the SDK builds on is fixed.
+**Session 2 (2026-11-28/29): done.** C2 (#22), C4 (#26), C3 (#28), D4 and D5. The contract the
+SDK builds on is fixed: `stale_write` 409 with `retryable: false`, `stale_writes`,
+`stale_reads`, `unchecked`.
 
 **Session 3: SDK client.** S0, S1, S2, S3, S4, S5, S6 if time allows. Stop point: an
 installable `baid` package with sessions, typed errors and the protect helper, tested against
