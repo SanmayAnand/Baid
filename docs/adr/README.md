@@ -20,3 +20,4 @@ next number; a changed decision gets a new ADR that supersedes the old one.
 | [012](012-guard-stale-writes-shadow.md) | Report stale writes between sessions, shadow mode first | Accepted |
 | [013](013-direction-safety-and-speed.md) | Memory safety first, acceleration kept; BAiD Engine only after teams pay (amends 009) | Accepted |
 | [014](014-ledger-api-for-wrappers.md) | How BAiD reaches a team's store: proxy for HTTP and MCP, a ledger-only API for wrappers | Accepted |
+| [015](015-sdk-behaviour.md) | SDK behaviour: one session per agent, typed errors, no silent retry of a refused write, BAiD unreachable | Accepted |
