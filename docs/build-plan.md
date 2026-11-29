@@ -6,13 +6,14 @@ with `just check` green.
 
 Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
-## Current status (2026-11-21)
+## Current status (2026-11-29)
 
 - **Done:** T01–T18 (foundation, vertical slice, adapters, correctness, fail open, datasets).
   Live adapter and loader tests: `just test-live` and `.github/workflows/contract.yml`.
 - **Done:** G29, the Bolt connection desync under load (A + D, see the gaps table).
-- **Next:** **T19**, tracegen and replay mode `off`. Not started.
-- **Stale-write detection (2026-11-28):** TG1 in PR #15; TG2 (demo) and TG3 (protect mode) in PR #16; TG4 (stale reads, `based_on`) on `soumacloud/guard-stale-reads`. Next: TG5 Postgres and LangGraph-store adapter.
+- **Current plan:** [`docs/guard-build-plan.md`](guard-build-plan.md) (tracks, tasks and decisions since the change of direction, ADR-013). Phases 3-5 below are its acceleration track (track A).
+- **T19:** partly built and on hold on the fork's `park/t19` branch until track A resumes (`docs/handoff-t19-replay.md` there).
+- **Stale-write detection:** TG1-TG4 merged (#15, #16, #17). Contract work merged: C1 `stale_write` not retryable (#20), C2 unchecked writes (#22), C4 refusals over HTTP (#26), C3 `/metrics` (#28). Next: the ledger-only API for store wrappers (C5, ADR-014); TG5 is deferred.
 - **Open follow-ups** (no action until the trigger happens):
   - neo4rs 0.9 stable: switch (G29 option B: 0.9 drains pending replies before reusing a
     connection), then drop the `deny.toml` ignores it no longer needs (G18). With 0.9, set
@@ -33,7 +34,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 | G5 | baid-core needs `async-trait`, `time` and `unicode-normalization`. | Add them; none does I/O. |
 | G6 | `entity_ver` lives in cache (`versions.rs`), and invalidate bumps it. | Superseded by G13: the cache owns the write log; invalidate only evicts through the `CacheStore` trait and needs no cache-crate dependency. |
 | G7 | mcp must call the engine without depending on cache or exec. | Add a `MemoryService` trait in baid-core at T32 (with an ADR). |
-| G8 | The project was renamed from GraphCache to BAiD. | Done: crate folders drop the `gc-` prefix, the core package is `baid-core` (`core` clashes with Rust's built-in crate), keys are `baid:v1:`, env vars will be `BAID_`, metrics `baid_`, the binary is `baid`. |
+| G8 | The project was renamed to BAiD. | Done: crate folders drop the old prefix, the core package is `baid-core` (`core` clashes with Rust's built-in crate), keys are `baid:v1:`, env vars will be `BAID_`, metrics `baid_`, the binary is `baid`. |
 | G9 | Can foyer honour custom priority (ADR-005)? | Spike done: two levels only (`Hint::Low` is evicted first). One foyer LRU per tenant; speculative → Low, normal and hub → Normal. foyer admits oversized entries, so BAiD refuses entries over 1/4 of a shard. ADR-005 is Accepted. |
 | G10 | The dependency table in the PDF is garbled. | The layer-check xtask (T05) becomes the source of truth. |
 | G11 | The SRS is not used. | Targets come from the two spec tabs and this plan. |
@@ -81,13 +82,13 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **T16** Staleness property (`crates/server/tests/staleness.rs`): random multi-session traces against the real engine, backend replies delayed after reading, checked for (1) no stale filtered read after an acknowledged write and (2) read-your-writes. Paused-clock variant (256 cases, deterministic, shrinks) plus a real-thread variant (32 cases); `BAID_PROPTEST_CASES` scales both for nightly. Catches four distinct injected bugs.
 - [x] **T17** Fail open (`server::failopen`): panics in the cache, index, packer, session tracker and adapters are caught; optional work falls back (miss, no caching, `fallback_pack`), write records failing put the tenant into cache bypass until flushed (G24); a per-component breaker bypasses a component after 5 panics in 60 s for 30 s; `Resilient` turns adapter panics into recorded failures; a supervisor restarts background tasks; the HTTP layer answers an uncaught panic with a 500; `compile_error!` under `panic = "abort"`. Stale-if-error (G23) via `CacheStore::get_stale`, `cache: "stale"` and `age_ms`. `/readyz` `degraded` (G25). Counters for `baid_internal_errors_total`, `baid_component_trips_total`, `baid_stale_served_total`, `baid_cache_bypass_*`, `baid_task_restarts_total` (exported in T21). Tests: `crates/server/tests/failopen.rs` (22) and an outage profile in the staleness proptest; every guard mutation-tested.
 
-### Phase 3: measuring stick (memharness)
+### Phase 3: measuring stick (memharness) (track A in `docs/guard-build-plan.md`)
 - [x] **T18** Datagen and the Neo4j/S3 loaders (`just load`; G26-G28). `memharness datagen`: accounts with people, projects and tickets, power-law hubs (products, teams), letters-only unique words; SplitMix64 with integer-only sampling, `tiny` hash pinned. `memharness load`: through the adapters and `Resilient`, idempotency keys, refuses on a manifest mismatch or a running local BAiD; `--verify` reports what it checked. Manifests for small, medium and large in `bench/datasets/` (see `bench/README.md` for rates). Tests: `crates/memharness/tests/{datagen,load,live}.rs` and unit tests; 16 mutations, all caught. Found G29.
 - [ ] **T19** Tracegen with think time; replay mode `off`; report (memory wait, tokens per task).
 - [ ] **T20** Replay mode `cache-only`.
 
-### Phase 4: prefetch
-- [ ] **T21** Telemetry: metrics, Prometheus `/metrics`, tracing, OTLP feature.
+### Phase 4: prefetch (track A)
+- [~] **T21** Telemetry: metrics, Prometheus `/metrics`, tracing, OTLP feature. `/metrics` on the admin listener is done (C3, #28); tracing and OTLP remain.
 - [ ] **T22** Session tracker: window, think-time EWMA, cancel tokens. (Already there from T08: per-session last write for read-your-writes, idle expiry via housekeeping.)
 - [ ] **T23** Query classes and the neighbour predictor.
 - [ ] **T24** Executor: deadlines, cancellation, task state metrics.
@@ -96,7 +97,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [ ] **T27** Batched UNWIND (Bolt) and coalesced reads (S3).
 - [ ] **T28** Replay mode `prefetch`, targeting a memory-wait cut of at least 50%.
 
-### Phase 5: packing and prediction
+### Phase 5: packing and prediction (track A)
 - [ ] **T29** Packer: dedupe, rank, trim, stable order, tiktoken counts.
 - [ ] **T30** Transition and popularity predictors, and the ensemble.
 - [ ] **T31** Partial hits through neighbourhood entries.
@@ -107,11 +108,12 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
 ### Phase G: stale-write detection (the `guard` setting, ADR-012)
 - [x] **TG1** Shadow mode: the session ledger records what each session saw and who wrote each entity last; `remember` reports `stale_writes` (entity, seen, latest, by), logs and counts them, and never refuses. Tests: `crates/session/src/guard.rs` (unit) and `crates/server/tests/guard.rs` (engine).
-- [x] **TG2** Demo and benchmark: `cargo run -p server --example guard_demo` runs N agents on one shared memory (memory or Neo4j backend), counts updates really lost against its own ground truth and compares with what Guard reported or refused; `--audit-to-neo4j` writes the run as a graph. Results and steps: `docs/demo-neo4j.md`.
+- [x] **TG2** Demo and benchmark: `cargo run -p server --example guard_demo` runs N agents on one shared memory (memory or Neo4j backend), counts updates really lost against its own ground truth and compares with what BAiD reported or refused; `--audit-to-neo4j` writes the run as a graph. Results and steps: `docs/demo-neo4j.md`.
 - [x] **TG3** Protect mode: per-tenant `guard = "off" | "shadow" | "protect"` (default `shadow`); protect refuses a stale write with `409 stale_write` listing the entities, before the backend is called; fail open. Counter `baid_stale_writes_refused_total`. Tests in `crates/server/tests/guard.rs`.
 - [x] **TG4** Stale reads across several entities: `remember` takes optional `based_on` (entities relied on, not written); changed ones come back in `stale_reads`, or refuse the write in protect mode. Counter `baid_stale_reads_total`. Tests: `crates/server/tests/guard.rs` (TG4 section), `based_on_reports_a_stale_read_over_http` in `crates/server/tests/api.rs`.
-- [ ] **TG5** Postgres and LangGraph-store adapter, so stale-write detection runs on the store teams already use.
-- [ ] **TG6** Audit report: stale writes per week, by entity and session, with their cost.
+- [x] **C1-C4** (`docs/guard-build-plan.md`): `stale_write` is not retryable as is (#20); unchecked writes reported and counted (#22); refusals tested over HTTP (#26); counters on the admin `/metrics` (#28).
+- [ ] **TG5** Postgres and LangGraph-store adapter. Deferred until a team needs the proxy path on Postgres; store wrappers use the ledger-only API instead (ADR-014).
+- [ ] **TG6** Audit report: stale and unchecked writes per day, by entity and session, with their cost. Events go in an append-only per-tenant log on the BAiD host, with an admin export (decided; ADR-016).
 
 ### Phase 7: operations and launch
 - [ ] **T34** Admin API, SIGHUP reload, freshness probe.

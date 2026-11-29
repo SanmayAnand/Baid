@@ -66,7 +66,18 @@ found", and never puts a tenant into cache bypass.
   (`baid_unchecked_writes_total`, `baid_unchecked_entities_total`); a write that names no
   entities is counted as unchecked too. An entity nobody else wrote is not unchecked. Counted
   only once the backend acknowledges the write, so refused and failed writes do not count.
-- Next: Postgres and LangGraph-store adapter (TG5), audit report (TG6).
+- Where the ledger lives: in the BAiD process's memory, like the write numbers it uses
+  (ADR-011). After a restart both start empty, so a stale write whose earlier read happened
+  before the restart is not reported; sessions re-establish their view on their next recall.
+  Each tenant must be served by one BAiD process: two replicas would keep two ledgers and two
+  sets of write numbers, and neither would see the other's writes.
+- Protect is a check before the write, not part of the backend's transaction. Two writes
+  about the same entity can both pass when both checks run before either write is recorded
+  (within one backend round trip); that is the remainder the demo measures above. A store
+  wrapper (ADR-014) widens this window to include its own write and its report back.
+- Next: the ledger-only API for store wrappers (ADR-014; the TG5 Postgres adapter is
+  deferred), and the audit report (TG6), whose events go in an append-only per-tenant log on
+  the BAiD host (decided; to be written up as ADR-016).
 
 ## Status
 
