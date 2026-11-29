@@ -1,6 +1,6 @@
 # python/
 
-Will hold the BAiD Python SDK: the `baid` package (distribution name `baid`, import name
+Holds the BAiD Python SDK: the `baid` package (distribution name `baid`, import name
 `baid`). It is built as its own package, with its own `pyproject.toml`, CI job and pinned
 copy of the API contract, so it can move to its own repository later without changes.
 
@@ -14,4 +14,21 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
   reports reads and writes to BAiD (ADR-014).
 - A contract test against a pinned copy of `api/openapi.yaml`.
 
-Not set up yet.
+So far only the package skeleton exists (plan task S1); the client follows the behaviour set
+in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
+
+## Development
+
+Needs Python 3.10 or later and pip 25.1 or later (for `--group`). From this directory:
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install --upgrade "pip>=25.1"   # Windows: .venv\Scripts\python
+.venv/bin/python -m pip install -e . --group dev
+. .venv/bin/activate                                    # Windows: .venv\Scripts\Activate.ps1
+ruff check . && ruff format --check . && mypy && pytest
+```
+
+From the repository root, `just py-check` runs the same four checks. CI runs them in
+`.github/workflows/python.yml` on Python 3.10 and the newest release, only when `python/`
+changes. The dev tools are pinned in `pyproject.toml` so results do not drift.
