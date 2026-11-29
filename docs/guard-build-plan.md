@@ -121,7 +121,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | S1 | Package skeleton: `python/pyproject.toml` (hatchling, name `baid`, Python 3.10+), `src/baid/`, ruff, mypy, pytest; `.github/workflows/python.yml` with a path filter | `python/`, workflow | none | CI job green on an empty test; skips on Rust-only changes | S | [x] |
 | S2 | Hand-written pydantic v2 models and the pinned contract test | `python/src/baid/models.py`, `python/contract/`, `python/tests/test_contract.py` | S1, C1 | renaming a field in `openapi.yaml` fails the test (mutation-checked) | M | [x] |
 | S3 | Async client: `recall`, `remember`, `end_session`; auth; timeouts; typed errors (`BaidUnavailable`, `StaleWriteError`, `RateLimited`, ...); jittered retry only when `retryable` | `client.py`, `errors.py` | S2 | every error code maps to one exception; 409 never auto-retried | M | [x] |
-| S4 | Sessions: `client.session("planner")`, generated id if none, `async with` ends it | `session.py` | S3 | tests for generated id, close on exit and on error | S | [ ] |
+| S4 | Sessions: `client.session("planner")`, generated id if none, `async with` ends it | `session.py` | S3 | tests for generated id, close on exit and on error | S | [x] |
 | S5 | Sync wrapper | `sync.py` | S4 | same suite passes on both | S | [ ] |
 | S6 | Protect helper: `remember_or_rebuild(fact, rebuild)`, bounded attempts | `guard.py` | S3 | succeeds after one rebuild; gives up after N with the last error | S | [ ] |
 | S7 | Integration tests against a real `baid` (memory adapter) in CI | `python/tests/integration/`, workflow | S4, C4 | 409 in protect and `stale_writes` in shadow, end to end | M | [ ] |

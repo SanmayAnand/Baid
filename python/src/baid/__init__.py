@@ -21,9 +21,11 @@ from .errors import (
     Unauthorized,
 )
 from .models import MemoryItem, RecallResponse, RememberResponse, StaleWrite, WhoAmI
+from .session import AsyncSession
 
 __all__ = [
     "AsyncClient",
+    "AsyncSession",
     "BackendError",
     "BackendUnavailable",
     "BaidError",
