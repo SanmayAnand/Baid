@@ -40,6 +40,7 @@ from .models import (
     RememberResponse,
     WhoAmI,
 )
+from .session import AsyncSession, new_session_id
 
 __all__ = ["DEFAULT_CONNECT_TIMEOUT", "DEFAULT_TIMEOUT", "AsyncClient", "Retry"]
 
@@ -140,6 +141,16 @@ class AsyncClient:
     async def aclose(self) -> None:
         """Close the connections. The client cannot be used afterwards."""
         await self._http.aclose()
+
+    # --- Sessions --------------------------------------------------------------------------
+
+    def session(self, name: str = "session", *, session_id: str | None = None) -> AsyncSession:
+        """A session for one agent: `async with client.session("planner") as s: ...`.
+
+        The id is `<name>-<12 hex digits>`, new on every call, unless `session_id` is given.
+        Never give two agents running at the same time the same session (ADR-015).
+        """
+        return AsyncSession(self, session_id if session_id is not None else new_session_id(name))
 
     # --- Operations ------------------------------------------------------------------------
 

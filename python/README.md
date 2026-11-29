@@ -15,20 +15,26 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
 - A contract test against a pinned copy of `api/openapi.yaml`.
 
 So far: the package (S1), the request and response models with their contract test (S2,
-see [`contract/`](contract/README.md)), and the async client with typed errors (S3). It
-follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`). Sessions, the sync
-client and the protect helper come next.
+see [`contract/`](contract/README.md)), the async client with typed errors (S3), and sessions (S4).
+It follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`). The sync client
+and the protect helper come next.
 
 ```python
 from baid import AsyncClient, StaleWriteError
 
-async with AsyncClient() as baid:  # BAID_URL and BAID_API_KEY from the environment
-    found = await baid.recall("planner-1", "When does Acme renew?", entity_ids=["acme"])
+async with AsyncClient() as baid, baid.session("planner") as planner:
+    # BAID_URL and BAID_API_KEY come from the environment; the session id is planner-<hex>.
+    found = await planner.recall("When does Acme renew?", entity_ids=["acme"])
     try:
-        await baid.remember("planner-1", "Acme renews on 1 March 2027.", entities=["acme"])
+        await planner.remember("Acme renews on 1 March 2027.", entities=["acme"])
     except StaleWriteError as e:  # guard = protect: a teammate changed these first
         ...  # recall e.entities, rebuild the fact, write again
+# Leaving the block ends the session, also on error or cancellation.
 ```
+
+- One session per agent: never share a session between agents running at the same time, and
+  keep the recall and the remember that depends on it in one session. An ended session
+  refuses further calls.
 
 - Every API error code raises its own exception, all subclasses of `BaidError`;
   `BaidUnavailable` means no answer from BAiD.

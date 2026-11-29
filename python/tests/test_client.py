@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any
 
 import httpx
 import pytest
@@ -24,62 +22,17 @@ from baid import (
     Unauthorized,
 )
 from baid.client import DEFAULT_CONNECT_TIMEOUT, DEFAULT_TIMEOUT
+from fake_baid import (
+    KEY,
+    FakeBaid,
+    error,
+    recalled,
+    refuse_to_connect,
+    remembered,
+    time_out,
+)
 
 pytestmark = pytest.mark.anyio
-
-KEY = "sk-test-secret-key"
-NO_WAIT = Retry(attempts=3, base_delay=0)
-
-Answer = httpx.Response | Callable[[httpx.Request], httpx.Response]
-
-
-class FakeBaid:
-    """Answers each request with the next scripted answer and records what was sent."""
-
-    def __init__(self, *answers: Answer) -> None:
-        self.answers = list(answers)
-        self.requests: list[httpx.Request] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        assert self.answers, f"unexpected request {request.method} {request.url}"
-        answer = self.answers.pop(0)
-        return answer(request) if callable(answer) else answer
-
-    def bodies(self) -> list[dict[str, Any]]:
-        return [json.loads(r.content) for r in self.requests]
-
-    def client(self, retry: Retry = NO_WAIT) -> AsyncClient:
-        return AsyncClient(
-            "http://baid.test", KEY, retry=retry, transport=httpx.MockTransport(self)
-        )
-
-
-def error(status: int, code: str, retryable: bool, **extra: Any) -> httpx.Response:
-    return httpx.Response(
-        status,
-        json={
-            "error": {"code": code, "message": f"{code} happened", "retryable": retryable, **extra}
-        },
-    )
-
-
-def recalled() -> httpx.Response:
-    return httpx.Response(200, json={"items": [], "tokens": 0, "dropped": 0, "cache": "miss"})
-
-
-def remembered(**extra: Any) -> httpx.Response:
-    return httpx.Response(
-        200, json={"id": "f1", "entities": ["acme"], "version": 7, "replayed": False, **extra}
-    )
-
-
-def refuse_to_connect(request: httpx.Request) -> httpx.Response:
-    raise httpx.ConnectError("connection refused", request=request)
-
-
-def time_out(request: httpx.Request) -> httpx.Response:
-    raise httpx.ReadTimeout("timed out", request=request)
 
 
 # --- Requests ---------------------------------------------------------------------------------
@@ -251,9 +204,10 @@ async def test_attempts_of_one_turns_retries_off() -> None:
 
 
 async def test_retries_never_wait_past_the_total_budget() -> None:
-    # The first wait could be up to 10 s, past a 10 ms budget, so the client gives up at once.
+    # Any wait passes a zero budget, so the client gives up at once. (A small nonzero budget
+    # would let a retry through whenever the random wait happened to fall under it.)
     fake = FakeBaid(error(429, "rate_limited", True), recalled())
-    slow = Retry(attempts=5, base_delay=10, max_delay=10, total=0.01)
+    slow = Retry(attempts=5, base_delay=10, max_delay=10, total=0)
     async with fake.client(slow) as baid:
         with pytest.raises(RateLimited):
             await baid.recall("s", "q")
