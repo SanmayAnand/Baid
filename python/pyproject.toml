@@ -17,6 +17,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "anyio>=4",
+    "httpx>=0.27,<1",
     "pydantic>=2.7,<3",
 ]
 

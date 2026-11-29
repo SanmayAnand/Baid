@@ -1,11 +1,48 @@
 """Python SDK for BAiD: fast, safe shared memory for teams of AI agents.
 
-The client, sessions and typed errors follow ADR-015 (`docs/adr/015-sdk-behaviour.md`) and
-arrive in later releases; this release holds only the package itself.
+The client, sessions and typed errors follow ADR-015 (`docs/adr/015-sdk-behaviour.md`).
 """
 
-from importlib.metadata import version as _version
+import logging
 
-__all__ = ["__version__"]
+from ._version import __version__
+from .client import AsyncClient, Retry
+from .errors import (
+    BackendError,
+    BackendUnavailable,
+    BaidError,
+    BaidUnavailable,
+    BudgetTooSmall,
+    InternalError,
+    InvalidArgument,
+    NotFound,
+    RateLimited,
+    StaleWriteError,
+    Unauthorized,
+)
+from .models import MemoryItem, RecallResponse, RememberResponse, StaleWrite, WhoAmI
 
-__version__: str = _version("baid")
+__all__ = [
+    "AsyncClient",
+    "BackendError",
+    "BackendUnavailable",
+    "BaidError",
+    "BaidUnavailable",
+    "BudgetTooSmall",
+    "InternalError",
+    "InvalidArgument",
+    "MemoryItem",
+    "NotFound",
+    "RateLimited",
+    "RecallResponse",
+    "RememberResponse",
+    "Retry",
+    "StaleWrite",
+    "StaleWriteError",
+    "Unauthorized",
+    "WhoAmI",
+    "__version__",
+]
+
+# A library never configures logging; the application decides where "baid" records go.
+logging.getLogger("baid").addHandler(logging.NullHandler())
