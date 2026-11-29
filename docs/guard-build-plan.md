@@ -58,7 +58,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 012 | Stale writes: shadow and protect mode, stale reads (in #15-#17) | limits added in D5 |
 | 013 | Memory safety first, acceleration kept; scope of fail open (amends 009) | written |
 | 014 | Proxy for HTTP/MCP, ledger-only API for wrappers | written |
-| 015 | SDK behaviour: sessions, errors, no silent retry of 409, BAiD unreachable | S0 |
+| 015 | SDK behaviour: sessions, errors, no silent retry of 409, BAiD unreachable | written (S0) |
 | 016 | Audit events: append-only per-tenant log on the BAiD host, admin export | P1 (decided) |
 | 017 | In-transaction check for a Postgres wrapper | future |
 
@@ -117,7 +117,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 
 | ID | Goal | Touches | Depends on | Done when | Size | State |
 | --- | --- | --- | --- | --- | --- | --- |
-| S0 | ADR-015: SDK behaviour | `docs/adr/015-*` | D1 | owner accepts | S | [ ] |
+| S0 | ADR-015: SDK behaviour | `docs/adr/015-*` | D1 | owner accepts | S | [x] |
 | S1 | Package skeleton: `python/pyproject.toml` (hatchling, name `baid`, Python 3.10+), `src/baid/`, ruff, mypy, pytest; `.github/workflows/python.yml` with a path filter | `python/`, workflow | none | CI job green on an empty test; skips on Rust-only changes | S | [ ] |
 | S2 | Hand-written pydantic v2 models and the pinned contract test | `python/src/baid/models.py`, `python/contract/`, `python/tests/test_contract.py` | S1, C1 | renaming a field in `openapi.yaml` fails the test (mutation-checked) | M | [ ] |
 | S3 | Async client: `recall`, `remember`, `end_session`; auth; timeouts; typed errors (`BaidUnavailable`, `StaleWriteError`, `RateLimited`, ...); jittered retry only when `retryable` | `client.py`, `errors.py` | S2 | every error code maps to one exception; 409 never auto-retried | M | [ ] |
