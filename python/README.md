@@ -14,9 +14,29 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
   reports reads and writes to BAiD (ADR-014).
 - A contract test against a pinned copy of `api/openapi.yaml`.
 
-So far: the package (S1) and the request and response models with their contract test (S2,
-see [`contract/`](contract/README.md)). The client comes next and follows the behaviour set
-in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
+So far: the package (S1), the request and response models with their contract test (S2,
+see [`contract/`](contract/README.md)), and the async client with typed errors (S3). It
+follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`). Sessions, the sync
+client and the protect helper come next.
+
+```python
+from baid import AsyncClient, StaleWriteError
+
+async with AsyncClient() as baid:  # BAID_URL and BAID_API_KEY from the environment
+    found = await baid.recall("planner-1", "When does Acme renew?", entity_ids=["acme"])
+    try:
+        await baid.remember("planner-1", "Acme renews on 1 March 2027.", entities=["acme"])
+    except StaleWriteError as e:  # guard = protect: a teammate changed these first
+        ...  # recall e.entities, rebuild the fact, write again
+```
+
+- Every API error code raises its own exception, all subclasses of `BaidError`;
+  `BaidUnavailable` means no answer from BAiD.
+- Retries: only errors marked `retryable`, and no answer from BAiD, with jittered backoff
+  (`Retry(attempts=3, base_delay=0.1, max_delay=2.0, total=15.0)`). A refused write is never
+  retried. `remember` always sends an idempotency key, so a retry cannot store a fact twice.
+- Shadow-mode findings (`stale_writes`, `stale_reads`, `unchecked`) come back on the result
+  and are logged as a warning on the `baid` logger.
 
 ## Development
 
