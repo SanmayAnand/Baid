@@ -81,6 +81,15 @@ init_typed = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
-addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+# langsmith (installed with LangGraph) registers a pytest plugin this suite does not use, and
+# its import warns on newer Pythons, which filterwarnings turns into an error.
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--import-mode=importlib",
+    "-p",
+    "no:langsmith_plugin",
+]
 xfail_strict = true
 filterwarnings = ["error"]

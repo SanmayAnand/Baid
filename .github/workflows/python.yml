@@ -31,11 +31,7 @@ jobs:
         # Oldest supported Python with the oldest supported dependencies, and newest of all.
         include:
           - python: "3.10"
-            # langchain-core and langsmith come with langgraph-checkpoint; their newest
-            # releases no longer work with pydantic 2.7, so pin them to that era too.
-            deps: >-
-              pydantic==2.7.* httpx==0.27.* langgraph-checkpoint==2.1.*
-              langchain-core==0.3.* langsmith==0.4.*
+            deps: "pydantic==2.7.* httpx==0.27.* langgraph-checkpoint==2.1.*"
           - python: "3.15"
             # LangGraph at the release tests/langgraph_store/ is vendored from, so its
             # store tests always run against the wrapper somewhere.
