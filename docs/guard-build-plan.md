@@ -109,7 +109,7 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 | C2 | Count unchecked writes: writes naming no entities, and entities (in `entities` or `based_on`) another session wrote that this session never saw | `session/src/guard.rs`, `server/src/engine.rs`, `failopen.rs`, `http/api.rs`, `api/openapi.yaml`, tests | — | counters `baid_unchecked_writes_total` and `baid_unchecked_entities_total`; `unchecked` list on the remember response, omitted when empty; counted only after the ack | M | [x] |
 | C3 | Export counters on the admin listener's `/metrics` (slice of T21) | `server` admin router, `failopen.rs`, `deploy/` | none | `GET :7071/metrics` serves every counter in Prometheus text format; `crates/server/tests/metrics.rs` drives stale and unchecked writes through the API and scrapes it | M | [x] |
 | C4 | Stale writes over real HTTP: 409 body, `stale_writes`, `stale_reads` through the router | `server/tests/api.rs` | C1 | protect-mode tests drive two sessions through axum: 409 with `retryable: false`, nothing written, retry succeeds after a recall; `based_on` refusal | S | [x] |
-| C5 | Ledger-only endpoints (ADR-014): record reads, check a write, record an applied write | `api/openapi.yaml`, `server/src/http/api.rs`, `engine.rs`, `session`, tests | C1, C2 | contract test plus engine tests; ADR-012 limits restated for wrapper mode | M | [ ] |
+| C5 | Ledger-only endpoints (ADR-014): record reads, check a write, record an applied write | `api/openapi.yaml`, `server/src/http/api.rs`, `engine.rs`, `session`, tests | C1, C2 | contract test plus engine tests; ADR-012 limits restated for wrapper mode | M | [x] |
 
 C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 

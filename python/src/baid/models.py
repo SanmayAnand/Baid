@@ -26,6 +26,9 @@ __all__ = [
     "KNOWN_STATUS_VALUES",
     "ErrorBody",
     "ErrorDetail",
+    "LedgerCheckResponse",
+    "LedgerReadRequest",
+    "LedgerWriteRequest",
     "MemoryItem",
     "RecallRequest",
     "RecallResponse",
@@ -93,6 +96,22 @@ class RememberRequest(_Request):
     based_on: list[str] | None = None
 
 
+class LedgerReadRequest(_Request):
+    """Body of `POST /v1/ledger/reads`: entities a store wrapper's session read (ADR-014)."""
+
+    session_id: str
+    entities: list[str]
+
+
+class LedgerWriteRequest(_Request):
+    """Body of `POST /v1/ledger/check` and `POST /v1/ledger/writes`: a write a store wrapper
+    is about to make, or has made (ADR-014). `based_on` left as `None` is not sent."""
+
+    session_id: str
+    entities: list[str]
+    based_on: list[str] | None = None
+
+
 # --- Responses ----------------------------------------------------------------------------
 
 
@@ -138,6 +157,15 @@ class RememberResponse(_Response):
     entities: list[str]
     version: int | None
     replayed: bool
+    stale_writes: list[StaleWrite] = []
+    stale_reads: list[StaleWrite] = []
+    unchecked: list[str] = []
+
+
+class LedgerCheckResponse(_Response):
+    """Body of a successful ledger check: `remember`'s findings without the write. The three
+    lists are empty when absent."""
+
     stale_writes: list[StaleWrite] = []
     stale_reads: list[StaleWrite] = []
     unchecked: list[str] = []

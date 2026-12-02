@@ -25,6 +25,11 @@
 //!   and returned in [`Remembered::stale_writes`], and the write goes ahead. In `protect`
 //!   mode it is refused with [`ApiError::StaleWrite`] before the backend is called. If the
 //!   check fails, the write goes ahead (fail open).
+//! - **Store wrappers** (ADR-014, [`Engine::ledger_read`], [`Engine::ledger_check`],
+//!   [`Engine::ledger_written`]). A wrapper reads and writes the team's own store and only
+//!   reports to BAiD: what a session read, the check before a write (the same rules as
+//!   `remember`), and the write once applied. An applied write is recorded exactly like a
+//!   `remember`'s, so it also invalidates BAiD's own cache for those entities.
 //! - **Stale-if-error** (G23). When the backend times out, is unavailable or its breaker is
 //!   open, an entry that expired less than the tenant's `stale_if_error` ago may be served,
 //!   marked `stale`. Only the TTL is relaxed: write invalidation, read-your-writes and the
@@ -144,6 +149,22 @@ pub struct Remembered {
     pub unchecked: Vec<EntityId>,
 }
 
+/// What a ledger check found for a write a store wrapper is about to make (ADR-014). The
+/// same findings a `remember` reports, without the write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    /// Entities of the write another session wrote after this session last saw them.
+    pub stale_writes: Vec<StaleWrite>,
+    /// `based_on` entities another session wrote after this session last saw them.
+    pub stale_reads: Vec<StaleWrite>,
+    /// Entities the check could not cover: another session wrote them, this one never saw
+    /// them. Reported, never refused; counted when the write is reported applied.
+    pub unchecked: Vec<EntityId>,
+}
+
+/// Most entities one ledger read report may name (a store search can return many).
+pub const MAX_LEDGER_READ_ENTITIES: usize = 256;
+
 /// What the stale check could not cover for one write (C2).
 struct Unchecked {
     /// Entities written by another session and never seen by this one.
@@ -165,6 +186,37 @@ pub const BACKSTOP_MARGIN: Duration = Duration::from_millis(250);
 
 fn backstop(t: &Tenant) -> Duration {
     t.config.backend_timeout.get() + BACKSTOP_MARGIN
+}
+
+/// The entities a write relied on but does not write, sorted, without repeats: an entity in
+/// both lists is checked once, as a write (TG4).
+fn basis(entities: &[EntityId], based_on: &[EntityId]) -> Vec<EntityId> {
+    let mut basis: Vec<EntityId> = based_on
+        .iter()
+        .filter(|e| !entities.contains(e))
+        .cloned()
+        .collect();
+    basis.sort_unstable();
+    basis.dedup();
+    basis
+}
+
+/// The limits on a write reported through the ledger API: `remember`'s, and it must name at
+/// least one entity (a store write is always about something).
+fn validate_ledger_write(entities: &[EntityId], based_on: &[EntityId]) -> Result<(), ApiError> {
+    if entities.is_empty() || entities.len() > Fact::MAX_ENTITIES {
+        return Err(ApiError::InvalidArgument(format!(
+            "entities must name 1 to {} entities",
+            Fact::MAX_ENTITIES
+        )));
+    }
+    if based_on.len() > Fact::MAX_ENTITIES {
+        return Err(ApiError::InvalidArgument(format!(
+            "based_on names at most {} entities",
+            Fact::MAX_ENTITIES
+        )));
+    }
+    Ok(())
 }
 
 /// Longest accepted idempotency key.
@@ -665,31 +717,9 @@ impl Engine {
             }
         }
         let backend = self.backend(t)?;
-        // Entities relied on but not written; the written ones are checked as writes.
-        let mut basis: Vec<EntityId> = based_on
-            .iter()
-            .filter(|e| !fact.entities.contains(e))
-            .cloned()
-            .collect();
-        basis.sort_unstable();
-        basis.dedup();
-        let (stale_writes, stale_reads) = match t.config.guard {
-            GuardMode::Off => (Vec::new(), Vec::new()),
-            GuardMode::Shadow | GuardMode::Protect => (
-                self.stale_writes(t, session, &fact.entities),
-                self.stale_reads(t, session, &basis),
-            ),
-        };
-        if t.config.guard == GuardMode::Protect
-            && !(stale_writes.is_empty() && stale_reads.is_empty())
-        {
-            // Refused before the backend sees it: nothing to record or invalidate.
-            self.fo.counters().count_stale_refused();
-            return Err(ApiError::StaleWrite {
-                writes: stale_writes,
-                reads: stale_reads,
-            });
-        }
+        let basis = basis(&fact.entities, based_on);
+        // Refused before the backend sees it: nothing to record or invalidate.
+        let (stale_writes, stale_reads) = self.check_write(t, session, &fact.entities, &basis)?;
         // Before the write is recorded (after it, this session is the newest writer); counted
         // only once the backend acknowledges it.
         let unchecked = match t.config.guard {
@@ -735,6 +765,129 @@ impl Engine {
             self.idempotency.insert(t.id.clone(), k, r.clone(), now);
         }
         Ok(r)
+    }
+
+    /// The stale check before a write (ADR-012), shared by `remember` and the ledger check:
+    /// the stale writes and stale reads found (shadow), or the refusal (protect). `basis` is
+    /// `based_on` without the written entities ([`basis`]).
+    fn check_write(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        basis: &[EntityId],
+    ) -> Result<(Vec<StaleWrite>, Vec<StaleWrite>), ApiError> {
+        let (stale_writes, stale_reads) = match t.config.guard {
+            GuardMode::Off => return Ok((Vec::new(), Vec::new())),
+            GuardMode::Shadow | GuardMode::Protect => (
+                self.stale_writes(t, session, entities),
+                self.stale_reads(t, session, basis),
+            ),
+        };
+        if t.config.guard == GuardMode::Protect
+            && !(stale_writes.is_empty() && stale_reads.is_empty())
+        {
+            self.fo.counters().count_stale_refused();
+            return Err(ApiError::StaleWrite {
+                writes: stale_writes,
+                reads: stale_reads,
+            });
+        }
+        Ok((stale_writes, stale_reads))
+    }
+
+    /// Ledger API (ADR-014): records that a store wrapper's `session` read `entities` from
+    /// the team's store, as of BAiD's current write number. Report a read *before* reading
+    /// the store when its entities are known (a key lookup): a write another session
+    /// reports between the store read and this report would otherwise count as seen.
+    /// Best effort: a tracker failure records nothing.
+    pub fn ledger_read(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+    ) -> Result<(), ApiError> {
+        if entities.is_empty() || entities.len() > MAX_LEDGER_READ_ENTITIES {
+            return Err(ApiError::InvalidArgument(format!(
+                "entities must name 1 to {MAX_LEDGER_READ_ENTITIES} entities"
+            )));
+        }
+        let now = clock_now();
+        let at = self
+            .fo
+            .run(Component::Cache, || self.cache.write_seq(&t.id));
+        self.fo.run(Component::Sessions, || {
+            self.sessions.touch(&t.id, session, now);
+            if let Some(at) = at {
+                self.sessions.note_read(&t.id, session, entities, at);
+            }
+        });
+        Ok(())
+    }
+
+    /// Ledger API (ADR-014): the stale check for a write a store wrapper is about to make,
+    /// by the same rules as [`Engine::remember_based_on`]. Shadow: the findings, logged and
+    /// counted. Protect: [`ApiError::StaleWrite`] if any entity changed, and the wrapper
+    /// must not write. Nothing is recorded as written; report the write with
+    /// [`Engine::ledger_written`] once applied.
+    pub fn ledger_check(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        based_on: &[EntityId],
+    ) -> Result<Checked, ApiError> {
+        validate_ledger_write(entities, based_on)?;
+        let now = clock_now();
+        self.fo.run(Component::Sessions, || {
+            self.sessions.touch(&t.id, session, now);
+        });
+        let basis = basis(entities, based_on);
+        let (stale_writes, stale_reads) = self.check_write(t, session, entities, &basis)?;
+        let unchecked = match t.config.guard {
+            GuardMode::Off => Vec::new(),
+            GuardMode::Shadow | GuardMode::Protect => {
+                self.unchecked(t, session, entities, &basis).entities
+            }
+        };
+        Ok(Checked {
+            stale_writes,
+            stale_reads,
+            unchecked,
+        })
+    }
+
+    /// Ledger API (ADR-014): records a write a store wrapper applied to the team's store,
+    /// exactly as an acknowledged `remember` is recorded: the entities get a write number
+    /// with `session` as their newest writer, BAiD's cached results that depend on them are
+    /// invalidated, and the session's read-your-writes floor rises. Entities the stale check
+    /// could not cover are counted here, once the write is known to be applied (C2).
+    /// Reporting the same write twice only gives it a newer write number.
+    pub async fn ledger_written(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        based_on: &[EntityId],
+    ) -> Result<(), ApiError> {
+        validate_ledger_write(entities, based_on)?;
+        let now = clock_now();
+        let basis = basis(entities, based_on);
+        // Before the write is recorded: after it, this session is the newest writer.
+        let unchecked = match t.config.guard {
+            GuardMode::Off => None,
+            GuardMode::Shadow | GuardMode::Protect => {
+                Some(self.unchecked(t, session, entities, &basis))
+            }
+        };
+        let mut written = entities.to_vec();
+        written.sort_unstable();
+        written.dedup();
+        self.record_write(t, session, &written, now).await;
+        if let Some(u) = unchecked {
+            self.count_unchecked(t, u);
+        }
+        Ok(())
     }
 
     /// Shadow mode (ADR-012): the entities this write is stale for. Logged and counted;

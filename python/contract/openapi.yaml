@@ -8,6 +8,12 @@ info:
     writes between sessions. Agents call two operations:
     `recall` (what do I already know about this?) and `remember` (store a durable fact).
 
+    **Ledger API** (`/v1/ledger/*`). For store wrappers that read and write the team's own
+    store and only tell BAiD what happened (ADR-014): what a session read, a check before a
+    write (the same stale-write rules as `remember`), and the write once applied. No memory
+    content passes through BAiD on these calls; a reported write still invalidates BAiD's
+    cached recall results for its entities, so the two paths can share a tenant.
+
     **Authentication.** Every `/v1` call needs `Authorization: Bearer <api key>`. The key
     alone decides the tenant; there is no tenant field anywhere in a request.
 
@@ -207,6 +213,117 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /v1/ledger/reads:
+    post:
+      operationId: recordReads
+      summary: "Ledger API: record what a session read from the team's own store."
+      description: |
+        For store wrappers (ADR-014), which read and write the team's store themselves and
+        only report to BAiD. Records the entities as seen by the session at BAiD's current
+        write number, as a recall does. Report a read *before* reading the store when its
+        entities are known (a key lookup): a write another session reports between the
+        store read and this report would otherwise count as seen, and could later pass the
+        check unreported. Reporting first can only over-report.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LedgerReadRequest"
+            example:
+              session_id: "planner-3f9a1c2e7b4d"
+              entities: ["memories/acme/renewal"]
+      responses:
+        "204":
+          description: Recorded.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/ledger/check:
+    post:
+      operationId: checkWrite
+      summary: "Ledger API: check a write before making it to the team's own store."
+      description: |
+        The stale check `remember` runs, without the write. With guard = shadow the
+        findings come back and the wrapper writes anyway; with guard = protect a stale
+        write is refused with `409 stale_write` and the wrapper must not write. Nothing is
+        recorded as written: report the write to `/v1/ledger/writes` once applied. Another
+        session's write reported between this check and that report is not seen by it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LedgerWriteRequest"
+            example:
+              session_id: "planner-3f9a1c2e7b4d"
+              entities: ["memories/acme/renewal"]
+              based_on: ["memories/acme/contract"]
+      responses:
+        "200":
+          description: The write may go ahead; any findings are listed (shadow mode).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerCheckResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: |
+            `stale_write` (guard = protect only), as for `remember`: another session changed
+            one or more of the entities after this session last read them. Do not write.
+            Not retryable as is: read the entities in `error.stale_writes` and
+            `error.stale_reads` again, rebuild the write, then check again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/ledger/writes:
+    post:
+      operationId: recordWrite
+      summary: "Ledger API: record a write applied to the team's own store."
+      description: |
+        Records the write as an acknowledged `remember` is recorded: its entities get a
+        write number with this session as their newest writer, and BAiD's cached recall
+        results that depend on them are invalidated. Entities the check could not cover
+        (`unchecked`) are counted now that the write is applied. Send it after every
+        applied write, checked or not; a write that is never reported is invisible to every
+        other session's check. Safe to repeat: a repeat only gives the write a newer number.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LedgerWriteRequest"
+            example:
+              session_id: "planner-3f9a1c2e7b4d"
+              entities: ["memories/acme/renewal"]
+              based_on: ["memories/acme/contract"]
+      responses:
+        "204":
+          description: Recorded.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/Internal"
 
 components:
   securitySchemes:
@@ -485,6 +602,67 @@ components:
             not cover: another session wrote them through BAiD and this session never read
             them, so a teammate's change may have been overwritten without being reported.
             Reported in `shadow` and `protect` modes, never refused. Omitted when empty.
+          items:
+            $ref: "#/components/schemas/EntityId"
+
+    LedgerReadRequest:
+      type: object
+      additionalProperties: false
+      required: [session_id, entities]
+      properties:
+        session_id:
+          $ref: "#/components/schemas/SessionId"
+        entities:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items:
+            $ref: "#/components/schemas/EntityId"
+          description: The entities the session read (asked for, or shown).
+
+    LedgerWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [session_id, entities]
+      properties:
+        session_id:
+          $ref: "#/components/schemas/SessionId"
+        entities:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/EntityId"
+          description: The entities the write is about.
+        based_on:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/EntityId"
+          description: Entities the write relied on without being about them, as for `remember`.
+
+    LedgerCheckResponse:
+      type: object
+      properties:
+        stale_writes:
+          type: array
+          description: |
+            Entities another session wrote after this session last saw them (shadow mode).
+            Omitted when empty.
+          items:
+            $ref: "#/components/schemas/StaleWrite"
+        stale_reads:
+          type: array
+          description: |
+            Entities in `based_on` that another session wrote after this session last saw
+            them (shadow mode). Omitted when empty.
+          items:
+            $ref: "#/components/schemas/StaleWrite"
+        unchecked:
+          type: array
+          description: |
+            Entities the check could not cover: another session wrote them and this session
+            never read them. Reported, never refused. Omitted when empty.
           items:
             $ref: "#/components/schemas/EntityId"
 

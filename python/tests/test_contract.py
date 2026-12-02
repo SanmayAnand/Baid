@@ -54,6 +54,9 @@ MODELS: dict[type[BaseModel], tuple[str, ...]] = {
     models.RememberRequest: ("components", "schemas", "RememberRequest"),
     models.RememberResponse: ("components", "schemas", "RememberResponse"),
     models.StaleWrite: ("components", "schemas", "StaleWrite"),
+    models.LedgerReadRequest: ("components", "schemas", "LedgerReadRequest"),
+    models.LedgerWriteRequest: ("components", "schemas", "LedgerWriteRequest"),
+    models.LedgerCheckResponse: ("components", "schemas", "LedgerCheckResponse"),
     models.ErrorBody: ("components", "schemas", "Error"),
     models.ErrorDetail: ("components", "schemas", "Error", "properties", "error"),
     models.Status: ("components", "schemas", "Status"),
@@ -69,7 +72,12 @@ MODELS: dict[type[BaseModel], tuple[str, ...]] = {
     ),
 }
 
-REQUESTS = (models.RecallRequest, models.RememberRequest)
+REQUESTS = (
+    models.RecallRequest,
+    models.RememberRequest,
+    models.LedgerReadRequest,
+    models.LedgerWriteRequest,
+)
 
 # Schemas named in a `$ref`, by the model that stands for them.
 MODEL_FOR_REF: dict[str, type[BaseModel]] = {
@@ -220,8 +228,14 @@ def test_known_values_match_the_contract_enumeration(
 
 @pytest.mark.parametrize(
     ("model", "path"),
-    [(models.RecallRequest, "/v1/recall"), (models.RememberRequest, "/v1/remember")],
-    ids=["recall", "remember"],
+    [
+        (models.RecallRequest, "/v1/recall"),
+        (models.RememberRequest, "/v1/remember"),
+        (models.LedgerReadRequest, "/v1/ledger/reads"),
+        (models.LedgerWriteRequest, "/v1/ledger/check"),
+        (models.LedgerWriteRequest, "/v1/ledger/writes"),
+    ],
+    ids=["recall", "remember", "ledger reads", "ledger check", "ledger writes"],
 )
 def test_request_examples_in_the_contract_are_valid(
     spec: Spec, model: type[BaseModel], path: str

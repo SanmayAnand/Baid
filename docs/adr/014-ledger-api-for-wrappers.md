@@ -32,8 +32,11 @@ Two ways to reach the store, for two kinds of client:
      wrapper does the write only if allowed;
    - that the write was applied, so BAiD gives it a write number and records who made it.
 
-   No memory content passes through BAiD in this mode, and BAiD's cache is not used. The
-   exact endpoints are a core task (plan C5) and are added to `api/openapi.yaml` additively.
+   No memory content passes through BAiD in this mode, and BAiD's cache is not read; a
+   reported write still invalidates BAiD's cached recalls for its entities, so proxy and
+   wrapper clients can share a tenant. The endpoints (plan C5, added to `api/openapi.yaml`
+   additively) are `POST /v1/ledger/reads`, `POST /v1/ledger/check` and
+   `POST /v1/ledger/writes`; ADR-012 lists their limits.
 
 3. **TG5, the Postgres adapter, is deferred** until a team needs the proxy path on Postgres.
 
