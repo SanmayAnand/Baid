@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Any, ClassVar
 
@@ -16,7 +16,7 @@ import anyio.lowlevel
 import httpx
 import pytest
 
-from baid import AsyncClient, Client, Retry, Session
+from baid import AsyncClient, Client, Fact, Retry, Session, StaleWriteError
 from baid.models import RecallResponse, RememberResponse, WhoAmI
 
 URL = "http://baid.test"
@@ -152,8 +152,28 @@ class SessionAsAsync:
     async def remember(self, *args: Any, **kwargs: Any) -> RememberResponse:
         return self.sync.remember(*args, **kwargs)
 
+    async def remember_or_rebuild(
+        self,
+        fact: Fact,
+        rebuild: Callable[[StaleWriteError], Awaitable[Fact]],
+        **kwargs: Any,
+    ) -> RememberResponse:
+        return self.sync.remember_or_rebuild(fact, lambda e: run_now(rebuild(e)), **kwargs)
+
     async def end(self) -> None:
         self.sync.end()
+
+
+def run_now(awaitable: Awaitable[Fact]) -> Fact:
+    """Run a test's async `rebuild` for the sync session. It only awaits adapter calls, which
+    never suspend, so it finishes on its first step."""
+    steps = awaitable.__await__()
+    try:
+        steps.send(None)
+    except StopIteration as done:
+        result: Fact = done.value
+        return result
+    raise AssertionError("a rebuild for the sync session must not suspend")
 
 
 def error(status: int, code: str, retryable: bool, **extra: Any) -> httpx.Response:

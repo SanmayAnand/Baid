@@ -39,9 +39,10 @@ from .client import (
     _session_path,
     _unreachable,
 )
-from .errors import BaidError, BaidUnavailable
+from .errors import BaidError, BaidUnavailable, StaleWriteError
+from .guard import DEFAULT_ATTEMPTS, Fact, Rebuild, _check_attempts, _rebuilt
 from .models import RecallResponse, RememberResponse, WhoAmI
-from .session import END_ON_EXIT_TIMEOUT, _SessionState, new_session_id
+from .session import _REBUILDING, END_ON_EXIT_TIMEOUT, _SessionState, new_session_id
 
 __all__ = ["Client", "Session"]
 
@@ -271,6 +272,32 @@ class Session(_SessionState):
             based_on=based_on,
             idempotency_key=idempotency_key,
         )
+
+    def remember_or_rebuild(
+        self, fact: Fact, rebuild: Rebuild, *, attempts: int = DEFAULT_ATTEMPTS
+    ) -> RememberResponse:
+        """Write `fact`; after each refusal, write what `rebuild(error)` returns instead.
+
+        Raises the last `StaleWriteError` after `attempts` writes in all, and `ValueError` if
+        `rebuild` returns the refused fact unchanged (see `baid.guard`). Other errors, from
+        BAiD or from `rebuild`, are raised at once.
+        """
+        _check_attempts(attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                return self.remember(
+                    fact.text,
+                    entities=fact.entities,
+                    labels=fact.labels,
+                    as_of=fact.as_of,
+                    based_on=fact.based_on,
+                )
+            except StaleWriteError as e:
+                if attempt == attempts:
+                    raise
+                log.info(_REBUILDING, self.id, ", ".join(e.entities), attempt, attempts)
+                fact = _rebuilt(fact, rebuild(e), e)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def end(self) -> None:
         """Tell BAiD to forget this session. Calling it again does nothing.

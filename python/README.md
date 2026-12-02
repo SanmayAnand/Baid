@@ -15,9 +15,9 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
 - A contract test against a pinned copy of `api/openapi.yaml`.
 
 So far: the package (S1), the request and response models with their contract test (S2,
-see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4)
-and the sync client (S5). It follows the behaviour set in ADR-015
-(`docs/adr/015-sdk-behaviour.md`). The protect helper comes next.
+see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4),
+the sync client (S5) and the protect helper (S6). It follows the behaviour set in ADR-015
+(`docs/adr/015-sdk-behaviour.md`).
 
 ```python
 from baid import AsyncClient, StaleWriteError
@@ -28,8 +28,26 @@ async with AsyncClient() as baid, baid.session("planner") as planner:
     try:
         await planner.remember("Acme renews on 1 March 2027.", entities=["acme"])
     except StaleWriteError as e:  # guard = protect: a teammate changed these first
-        ...  # recall e.entities, rebuild the fact, write again
+        ...  # recall e.entities, rebuild the fact, write again (or use remember_or_rebuild)
 # Leaving the block ends the session, also on error or cancellation.
+```
+
+In protect mode a refused write is never resent by the SDK. `remember_or_rebuild` makes the
+retry explicit: after each refusal it calls your `rebuild`, which recalls what changed and
+returns the fact to write instead. It gives up after 3 writes (`attempts=`) by raising the
+last `StaleWriteError`, and raises `ValueError` if `rebuild` returns the refused fact
+unchanged.
+
+```python
+from baid import Fact, StaleWriteError
+
+
+async def rebuild(refused: StaleWriteError) -> Fact:
+    now = await planner.recall("When does Acme renew?", entity_ids=refused.entities)
+    return Fact(renewal_from(now), entities=["acme"])
+
+
+await planner.remember_or_rebuild(Fact("Acme renews on 1 March 2027.", entities=["acme"]), rebuild)
 ```
 
 Without async, `Client` and `Session` have the same methods, results, errors and retries:
