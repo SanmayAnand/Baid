@@ -21,6 +21,7 @@ from .errors import (
     StaleWriteError,
     Unauthorized,
 )
+from .guard import Fact
 from .models import MemoryItem, RecallResponse, RememberResponse, StaleWrite, WhoAmI
 from .session import AsyncSession
 from .sync import Client, Session
@@ -34,6 +35,7 @@ __all__ = [
     "BaidUnavailable",
     "BudgetTooSmall",
     "Client",
+    "Fact",
     "InternalError",
     "InvalidArgument",
     "MemoryItem",

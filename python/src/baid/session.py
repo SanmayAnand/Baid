@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING
 
 import anyio
 
+from .errors import StaleWriteError
+from .guard import DEFAULT_ATTEMPTS, AsyncRebuild, Fact, _check_attempts, _rebuilt
 from .models import RecallResponse, RememberResponse
 
 if TYPE_CHECKING:
@@ -38,6 +40,8 @@ log = logging.getLogger("baid")
 MAX_SESSION_ID = 128
 """Longest session id the API accepts."""
 _SUFFIX_HEX = 12
+
+_REBUILDING = "BAiD refused a write by session %r (changed: %s); rebuilding, attempt %d of %d"
 
 END_ON_EXIT_TIMEOUT = 5.0
 """Most seconds spent ending a session when its `with` or `async with` block is left."""
@@ -150,6 +154,32 @@ class AsyncSession(_SessionState):
             based_on=based_on,
             idempotency_key=idempotency_key,
         )
+
+    async def remember_or_rebuild(
+        self, fact: Fact, rebuild: AsyncRebuild, *, attempts: int = DEFAULT_ATTEMPTS
+    ) -> RememberResponse:
+        """Write `fact`; after each refusal, write what `await rebuild(error)` returns instead.
+
+        Raises the last `StaleWriteError` after `attempts` writes in all, and `ValueError` if
+        `rebuild` returns the refused fact unchanged (see `baid.guard`). Other errors, from
+        BAiD or from `rebuild`, are raised at once.
+        """
+        _check_attempts(attempts)
+        for attempt in range(1, attempts + 1):
+            try:
+                return await self.remember(
+                    fact.text,
+                    entities=fact.entities,
+                    labels=fact.labels,
+                    as_of=fact.as_of,
+                    based_on=fact.based_on,
+                )
+            except StaleWriteError as e:
+                if attempt == attempts:
+                    raise
+                log.info(_REBUILDING, self.id, ", ".join(e.entities), attempt, attempts)
+                fact = _rebuilt(fact, await rebuild(e), e)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def end(self) -> None:
         """Tell BAiD to forget this session. Calling it again does nothing.
