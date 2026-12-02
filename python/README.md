@@ -16,8 +16,8 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
 
 So far: the package (S1), the request and response models with their contract test (S2,
 see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4),
-the sync client (S5) and the protect helper (S6). It follows the behaviour set in ADR-015
-(`docs/adr/015-sdk-behaviour.md`).
+the sync client (S5), the protect helper (S6) and the LangGraph store wrapper (I1). It
+follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
 
 ```python
 from baid import AsyncClient, StaleWriteError
@@ -75,6 +75,30 @@ as in the async client.
 - Shadow-mode findings (`stale_writes`, `stale_reads`, `unchecked`) come back on the result
   and are logged as a warning on the `baid` logger.
 
+## LangGraph
+
+`pip install "baid[langgraph]"`. `BaidStore` wraps the team's own LangGraph store (any
+`BaseStore`: in-memory, Postgres, ...). The store keeps every row; BAiD only hears which
+items each agent read and wrote, and checks each write first (ADR-014).
+
+```python
+from langgraph.store.memory import InMemoryStore
+from baid.langgraph import BaidStore
+
+shared = InMemoryStore()  # the team's store
+planner = BaidStore(shared, "planner")  # one wrapper, so one BAiD session, per agent
+coder = BaidStore(shared, "coder")
+graph = builder.compile(store=planner)
+```
+
+- Item `("memories", "acme")` / `"renewal"` is entity `memories/acme/renewal` in BAiD.
+- Shadow mode: stale writes are written, logged and counted (`store.stats.stale_writes`).
+  Protect mode: a stale `put` or `delete` raises `StaleWriteError` and is not written.
+- If BAiD is unreachable, the store carries on: writes go through unchecked and reads are
+  not recorded. They are counted in `store.stats.unguarded_writes` and
+  `store.stats.unrecorded_reads`, and logged once per outage with a summary each minute.
+- LangGraph's own store tests (vendored in `tests/langgraph_store/`) pass on the wrapper.
+
 ## Development
 
 Needs Python 3.10 or later and pip 25.1 or later (for `--group`). From this directory:
@@ -82,7 +106,7 @@ Needs Python 3.10 or later and pip 25.1 or later (for `--group`). From this dire
 ```sh
 python -m venv .venv
 .venv/bin/python -m pip install --upgrade "pip>=25.1"   # Windows: .venv\Scripts\python
-.venv/bin/python -m pip install -e . --group dev
+.venv/bin/python -m pip install -e ".[langgraph]" --group dev
 . .venv/bin/activate                                    # Windows: .venv\Scripts\Activate.ps1
 ruff check . && ruff format --check . && mypy && pytest
 ```

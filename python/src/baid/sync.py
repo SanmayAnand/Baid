@@ -31,6 +31,9 @@ from .client import (
     DEFAULT_TIMEOUT,
     Retry,
     _http_options,
+    _ids,
+    _json,
+    _ledger_write_body,
     _log_findings,
     _parse,
     _recall_body,
@@ -41,7 +44,13 @@ from .client import (
 )
 from .errors import BaidError, BaidUnavailable, StaleWriteError
 from .guard import DEFAULT_ATTEMPTS, Fact, Rebuild, _check_attempts, _rebuilt
-from .models import RecallResponse, RememberResponse, WhoAmI
+from .models import (
+    LedgerCheckResponse,
+    LedgerReadRequest,
+    RecallResponse,
+    RememberResponse,
+    WhoAmI,
+)
 from .session import _REBUILDING, END_ON_EXIT_TIMEOUT, _SessionState, new_session_id
 
 __all__ = ["Client", "Session"]
@@ -141,7 +150,7 @@ class Client:
         """
         body = _remember_body(session_id, text, entities, labels, as_of, based_on, idempotency_key)
         result = self._call("POST", "/v1/remember", body, RememberResponse)
-        _log_findings(session_id, result)
+        _log_findings(session_id, result, "remember")
         return result
 
     def end_session(self, session_id: str) -> None:
@@ -151,6 +160,46 @@ class Client:
     def whoami(self) -> WhoAmI:
         """Which tenant the API key belongs to."""
         return self._call("GET", "/v1/whoami", None, WhoAmI)
+
+    # --- Ledger API, for store wrappers (ADR-014) --------------------------------------------
+
+    def record_reads(self, session_id: str, entities: Sequence[str]) -> None:
+        """Tell BAiD that session `session_id` read `entities` from the team's own store.
+
+        They count as seen at BAiD's current write number, so report a key lookup *before*
+        reading the store; results only known afterwards (a search), right after.
+        """
+        body = _json(LedgerReadRequest(session_id=session_id, entities=_ids(entities)))
+        self._call_empty("POST", "/v1/ledger/reads", body)
+
+    def check_write(
+        self,
+        session_id: str,
+        entities: Sequence[str],
+        *,
+        based_on: Sequence[str] | None = None,
+    ) -> LedgerCheckResponse:
+        """The stale check `remember` runs, for a write the caller is about to make itself.
+
+        Raises `StaleWriteError` if BAiD refuses it (guard = protect): do not write then. In
+        shadow mode the findings come back on the result and are logged as a warning.
+        """
+        body = _ledger_write_body(session_id, entities, based_on)
+        result = self._call("POST", "/v1/ledger/check", body, LedgerCheckResponse)
+        _log_findings(session_id, result, "check")
+        return result
+
+    def record_write(
+        self,
+        session_id: str,
+        entities: Sequence[str],
+        *,
+        based_on: Sequence[str] | None = None,
+    ) -> None:
+        """Tell BAiD that session `session_id` applied a write about `entities` to the team's
+        own store. Send it after every applied write; repeating it is harmless."""
+        body = _ledger_write_body(session_id, entities, based_on)
+        self._call_empty("POST", "/v1/ledger/writes", body)
 
     # --- Transport, errors and retries -----------------------------------------------------
 
@@ -176,6 +225,11 @@ class Client:
         )
         assert result is not None  # a model was asked for, so a success parsed into one
         return result
+
+    def _call_empty(self, method: str, path: str, payload: dict[str, Any]) -> None:
+        _with_retries(
+            self.retry, f"{method} {path}", lambda: self._send(method, path, payload, None)
+        )
 
     def _send(
         self,

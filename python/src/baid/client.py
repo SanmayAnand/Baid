@@ -37,6 +37,9 @@ from ._version import __version__
 from .errors import BaidError, BaidUnavailable, StaleWriteError, error_from_body
 from .models import (
     ErrorBody,
+    LedgerCheckResponse,
+    LedgerReadRequest,
+    LedgerWriteRequest,
     RecallRequest,
     RecallResponse,
     RememberRequest,
@@ -173,7 +176,7 @@ class AsyncClient:
         """
         body = _remember_body(session_id, text, entities, labels, as_of, based_on, idempotency_key)
         result = await self._call("POST", "/v1/remember", body, RememberResponse)
-        _log_findings(session_id, result)
+        _log_findings(session_id, result, "remember")
         return result
 
     async def end_session(self, session_id: str) -> None:
@@ -186,6 +189,46 @@ class AsyncClient:
     async def whoami(self) -> WhoAmI:
         """Which tenant the API key belongs to."""
         return await self._call("GET", "/v1/whoami", None, WhoAmI)
+
+    # --- Ledger API, for store wrappers (ADR-014) --------------------------------------------
+
+    async def record_reads(self, session_id: str, entities: Sequence[str]) -> None:
+        """Tell BAiD that session `session_id` read `entities` from the team's own store.
+
+        They count as seen at BAiD's current write number, so report a key lookup *before*
+        reading the store; results only known afterwards (a search), right after.
+        """
+        body = _json(LedgerReadRequest(session_id=session_id, entities=_ids(entities)))
+        await self._call_empty("POST", "/v1/ledger/reads", body)
+
+    async def check_write(
+        self,
+        session_id: str,
+        entities: Sequence[str],
+        *,
+        based_on: Sequence[str] | None = None,
+    ) -> LedgerCheckResponse:
+        """The stale check `remember` runs, for a write the caller is about to make itself.
+
+        Raises `StaleWriteError` if BAiD refuses it (guard = protect): do not write then. In
+        shadow mode the findings come back on the result and are logged as a warning.
+        """
+        body = _ledger_write_body(session_id, entities, based_on)
+        result = await self._call("POST", "/v1/ledger/check", body, LedgerCheckResponse)
+        _log_findings(session_id, result, "check")
+        return result
+
+    async def record_write(
+        self,
+        session_id: str,
+        entities: Sequence[str],
+        *,
+        based_on: Sequence[str] | None = None,
+    ) -> None:
+        """Tell BAiD that session `session_id` applied a write about `entities` to the team's
+        own store. Send it after every applied write; repeating it is harmless."""
+        body = _ledger_write_body(session_id, entities, based_on)
+        await self._call_empty("POST", "/v1/ledger/writes", body)
 
     # --- Transport, errors and retries -----------------------------------------------------
 
@@ -201,6 +244,11 @@ class AsyncClient:
         )
         assert result is not None  # a model was asked for, so a success parsed into one
         return result
+
+    async def _call_empty(self, method: str, path: str, payload: dict[str, Any]) -> None:
+        await _with_retries(
+            self.retry, f"{method} {path}", lambda: self._send(method, path, payload, None)
+        )
 
     async def _send(
         self,
@@ -298,21 +346,32 @@ def _remember_body(
     )
 
 
+def _ledger_write_body(
+    session_id: str, entities: Sequence[str], based_on: Sequence[str] | None
+) -> dict[str, Any]:
+    return _json(
+        LedgerWriteRequest(session_id=session_id, entities=_ids(entities), based_on=_list(based_on))
+    )
+
+
 def _session_path(session_id: str) -> str:
     return f"/v1/sessions/{quote(session_id, safe='')}"
 
 
-def _log_findings(session_id: str, result: RememberResponse) -> None:
+def _log_findings(
+    session_id: str, result: RememberResponse | LedgerCheckResponse, what: str
+) -> None:
     """Log shadow-mode findings as a warning: returned to the caller, never raised."""
     if not (result.stale_writes or result.stale_reads or result.unchecked):
         return
     log.warning(
         "BAiD found %d stale write(s), %d stale read(s) and %d unchecked entit%s "
-        "on a remember by session %r: %s",
+        "on a %s by session %r: %s",
         len(result.stale_writes),
         len(result.stale_reads),
         len(result.unchecked),
         "y" if len(result.unchecked) == 1 else "ies",
+        what,
         session_id,
         ", ".join(
             dict.fromkeys(
@@ -371,6 +430,12 @@ def _retry_wait(
 
 def _json(body: BaseModel) -> dict[str, Any]:
     return body.model_dump(mode="json", exclude_none=True)
+
+
+def _ids(values: Sequence[str]) -> list[str]:
+    ids = _list(values)
+    assert ids is not None
+    return ids
 
 
 def _list(values: Sequence[str] | None) -> list[str] | None:

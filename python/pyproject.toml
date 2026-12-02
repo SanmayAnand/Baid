@@ -22,6 +22,10 @@ dependencies = [
     "pydantic>=2.7,<3",
 ]
 
+[project.optional-dependencies]
+# The LangGraph store wrapper, `baid.langgraph` (plan I1).
+langgraph = ["langgraph-checkpoint>=2.1,<5"]
+
 [project.urls]
 Source = "https://github.com/froth-labs/BAiD"
 
@@ -31,6 +35,7 @@ Source = "https://github.com/froth-labs/BAiD"
 dev = [
     "mypy==2.4.1",
     "pytest==9.2.0",
+    "pytest-mock==3.17.0",         # used by the vendored LangGraph store tests
     "pyyaml==6.0.3",
     "ruff==0.17.4",
     "types-pyyaml==6.0.12.20261103",
@@ -43,6 +48,8 @@ packages = ["src/baid"]
 line-length = 100
 target-version = "py310"
 src = ["src", "tests"]
+# Vendored from LangGraph and kept as published (see tests/langgraph_store/conftest.py).
+extend-exclude = ["tests/langgraph_store/test_store.py", "tests/langgraph_store/embed_test_utils.py"]
 
 [tool.ruff.lint]
 select = [
@@ -61,6 +68,10 @@ strict = true
 python_version = "3.10"
 files = ["src", "tests"]
 warn_unreachable = true
+# Module names as pytest sees them (`pythonpath = ["tests"]`).
+mypy_path = ["src", "tests"]
+explicit_package_bases = true
+exclude = ['^tests/langgraph_store/(test_store|embed_test_utils)\.py$']
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]
@@ -70,6 +81,15 @@ init_typed = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
-addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+# langsmith (installed with LangGraph) registers a pytest plugin this suite does not use, and
+# its import warns on newer Pythons, which filterwarnings turns into an error.
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+    "--import-mode=importlib",
+    "-p",
+    "no:langsmith_plugin",
+]
 xfail_strict = true
 filterwarnings = ["error"]

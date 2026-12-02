@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from baid import AsyncClient, Client, Fact, Retry, Session, StaleWriteError
-from baid.models import RecallResponse, RememberResponse, WhoAmI
+from baid.models import LedgerCheckResponse, RecallResponse, RememberResponse, WhoAmI
 
 URL = "http://baid.test"
 KEY = "sk-test-secret-key"
@@ -115,6 +115,15 @@ class SyncAsAsync:
 
     async def whoami(self) -> WhoAmI:
         return self.sync.whoami()
+
+    async def record_reads(self, *args: Any, **kwargs: Any) -> None:
+        self.sync.record_reads(*args, **kwargs)
+
+    async def check_write(self, *args: Any, **kwargs: Any) -> LedgerCheckResponse:
+        return self.sync.check_write(*args, **kwargs)
+
+    async def record_write(self, *args: Any, **kwargs: Any) -> None:
+        self.sync.record_write(*args, **kwargs)
 
 
 class SessionAsAsync:
