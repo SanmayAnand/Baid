@@ -1,4 +1,4 @@
-"""The async client for BAiD's HTTP API (ADR-015).
+"""The async client for BAiD's HTTP API (ADR-015). `baid.sync.Client` is the same, blocking.
 
 ```python
 async with AsyncClient() as baid:          # BAID_URL and BAID_API_KEY from the environment
@@ -10,6 +10,9 @@ Retries: only errors whose body says `retryable: true`, and no answer from BAiD
 (`BaidUnavailable`), with jittered exponential backoff bounded in attempts and total time.
 Every call here is safe to repeat: `remember` always sends an idempotency key. A refused write
 (`StaleWriteError`) is never retried, whatever its body says.
+
+The module-level helpers below are shared with `baid.sync`, so both clients build the same
+requests, read answers the same way and retry on the same errors.
 """
 
 from __future__ import annotations
@@ -81,12 +84,6 @@ class Retry:
         return random.uniform(0, min(self.max_delay, self.base_delay * 2 ** (retry - 1)))
 
 
-def _should_retry(error: BaidError) -> bool:
-    if isinstance(error, StaleWriteError):
-        return False  # ADR-015: a refused write is never retried silently.
-    return error.retryable
-
-
 class AsyncClient:
     """An async client for one BAiD tenant (the API key decides which).
 
@@ -105,24 +102,9 @@ class AsyncClient:
         retry: Retry | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        url = url or os.environ.get("BAID_URL")
-        api_key = api_key or os.environ.get("BAID_API_KEY")
-        if not url:
-            raise ValueError("BAiD URL not set: pass url= or set BAID_URL")
-        if not api_key:
-            raise ValueError("BAiD API key not set: pass api_key= or set BAID_API_KEY")
-        self.url = url.rstrip("/")
+        self.url, options = _http_options(url, api_key, timeout, connect_timeout)
         self.retry = retry or Retry()
-        self._http = httpx.AsyncClient(
-            base_url=self.url,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "User-Agent": f"baid-python/{__version__}",
-                "Accept": "application/json",
-            },
-            timeout=httpx.Timeout(timeout, connect=connect_timeout),
-            transport=transport,
-        )
+        self._http = httpx.AsyncClient(**options, transport=transport)
 
     def __repr__(self) -> str:
         return f"AsyncClient(url={self.url!r})"
@@ -166,14 +148,8 @@ class AsyncClient:
         max_staleness_ms: int | None = None,
     ) -> RecallResponse:
         """What is already known about `query`, as session `session_id` sees it."""
-        body = RecallRequest(
-            session_id=session_id,
-            query=query,
-            token_budget=token_budget,
-            entity_ids=_list(entity_ids),
-            labels=_list(labels),
-            since=since,
-            max_staleness_ms=max_staleness_ms,
+        body = _recall_body(
+            session_id, query, token_budget, entity_ids, labels, since, max_staleness_ms
         )
         return await self._call("POST", "/v1/recall", body, RecallResponse)
 
@@ -195,37 +171,14 @@ class AsyncClient:
         the findings come back on the result (`stale_writes`, `stale_reads`, `unchecked`)
         and are logged as a warning; they are never raised.
         """
-        body = RememberRequest(
-            session_id=session_id,
-            text=text,
-            entities=_list(entities),
-            labels=_list(labels),
-            as_of=as_of,
-            based_on=_list(based_on),
-            idempotency_key=idempotency_key or uuid.uuid4().hex,
-        )
+        body = _remember_body(session_id, text, entities, labels, as_of, based_on, idempotency_key)
         result = await self._call("POST", "/v1/remember", body, RememberResponse)
-        if result.stale_writes or result.stale_reads or result.unchecked:
-            log.warning(
-                "BAiD found %d stale write(s), %d stale read(s) and %d unchecked entit%s "
-                "on a remember by session %r: %s",
-                len(result.stale_writes),
-                len(result.stale_reads),
-                len(result.unchecked),
-                "y" if len(result.unchecked) == 1 else "ies",
-                session_id,
-                ", ".join(
-                    dict.fromkeys(
-                        [s.entity for s in [*result.stale_writes, *result.stale_reads]]
-                        + result.unchecked
-                    )
-                ),
-            )
+        _log_findings(session_id, result)
         return result
 
     async def end_session(self, session_id: str) -> None:
         """Forget session `session_id`. Idempotent."""
-        path = f"/v1/sessions/{quote(session_id, safe='')}"
+        path = _session_path(session_id)
         await _with_retries(
             self.retry, f"DELETE {path}", lambda: self._send("DELETE", path, None, None)
         )
@@ -240,10 +193,9 @@ class AsyncClient:
         self,
         method: str,
         path: str,
-        body: BaseModel | None,
+        payload: dict[str, Any] | None,
         model: type[_Model],
     ) -> _Model:
-        payload = None if body is None else body.model_dump(mode="json", exclude_none=True)
         result = await _with_retries(
             self.retry, f"{method} {path}", lambda: self._send(method, path, payload, model)
         )
@@ -259,29 +211,9 @@ class AsyncClient:
     ) -> _Model | None:
         try:
             response = await self._http.request(method, path, json=payload)
-        except httpx.TimeoutException as e:
-            raise BaidUnavailable(f"timed out calling BAiD at {self.url}") from e
         except httpx.TransportError as e:
-            raise BaidUnavailable(f"could not reach BAiD at {self.url}: {type(e).__name__}") from e
-        if response.is_success:
-            if model is None:
-                return None
-            try:
-                return model.model_validate_json(response.content)
-            except ValidationError as e:
-                raise BaidUnavailable(
-                    f"HTTP {response.status_code} answer to {method} {path} is not BAiD's",
-                    status=response.status_code,
-                ) from e
-        try:
-            error = ErrorBody.model_validate_json(response.content).error
-        except ValidationError as e:
-            raise BaidUnavailable(
-                f"HTTP {response.status_code} answer to {method} {path} is not BAiD's "
-                "(a proxy or load balancer in front of BAiD?)",
-                status=response.status_code,
-            ) from e
-        raise error_from_body(response.status_code, error)
+            raise _unreachable(self.url, e) from e
+        return _parse(response, method, path, model)
 
 
 async def _with_retries(policy: Retry, what: str, send: Callable[[], Awaitable[_T]]) -> _T:
@@ -290,14 +222,155 @@ async def _with_retries(policy: Retry, what: str, send: Callable[[], Awaitable[_
         try:
             return await send()
         except BaidError as e:
-            if not _should_retry(e) or attempt == policy.attempts:
+            wait = _retry_wait(policy, attempt, deadline, what, e)
+            if wait is None:
                 raise
-            wait = policy.delay(attempt)
-            if time.monotonic() + wait > deadline:
-                raise
-            log.debug("retrying %s in %.3f s after %r", what, wait, e)
             await anyio.sleep(wait)
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+# --- Shared with baid.sync ---------------------------------------------------------------------
+
+
+def _http_options(
+    url: str | None, api_key: str | None, timeout: float, connect_timeout: float
+) -> tuple[str, dict[str, Any]]:
+    """The BAiD URL, and the settings for an httpx client that talks to it."""
+    url = url or os.environ.get("BAID_URL")
+    api_key = api_key or os.environ.get("BAID_API_KEY")
+    if not url:
+        raise ValueError("BAiD URL not set: pass url= or set BAID_URL")
+    if not api_key:
+        raise ValueError("BAiD API key not set: pass api_key= or set BAID_API_KEY")
+    url = url.rstrip("/")
+    return url, {
+        "base_url": url,
+        "headers": {
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": f"baid-python/{__version__}",
+            "Accept": "application/json",
+        },
+        "timeout": httpx.Timeout(timeout, connect=connect_timeout),
+    }
+
+
+def _recall_body(
+    session_id: str,
+    query: str,
+    token_budget: int | None,
+    entity_ids: Sequence[str] | None,
+    labels: Sequence[str] | None,
+    since: datetime | None,
+    max_staleness_ms: int | None,
+) -> dict[str, Any]:
+    return _json(
+        RecallRequest(
+            session_id=session_id,
+            query=query,
+            token_budget=token_budget,
+            entity_ids=_list(entity_ids),
+            labels=_list(labels),
+            since=since,
+            max_staleness_ms=max_staleness_ms,
+        )
+    )
+
+
+def _remember_body(
+    session_id: str,
+    text: str,
+    entities: Sequence[str] | None,
+    labels: Sequence[str] | None,
+    as_of: datetime | None,
+    based_on: Sequence[str] | None,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    return _json(
+        RememberRequest(
+            session_id=session_id,
+            text=text,
+            entities=_list(entities),
+            labels=_list(labels),
+            as_of=as_of,
+            based_on=_list(based_on),
+            idempotency_key=idempotency_key or uuid.uuid4().hex,
+        )
+    )
+
+
+def _session_path(session_id: str) -> str:
+    return f"/v1/sessions/{quote(session_id, safe='')}"
+
+
+def _log_findings(session_id: str, result: RememberResponse) -> None:
+    """Log shadow-mode findings as a warning: returned to the caller, never raised."""
+    if not (result.stale_writes or result.stale_reads or result.unchecked):
+        return
+    log.warning(
+        "BAiD found %d stale write(s), %d stale read(s) and %d unchecked entit%s "
+        "on a remember by session %r: %s",
+        len(result.stale_writes),
+        len(result.stale_reads),
+        len(result.unchecked),
+        "y" if len(result.unchecked) == 1 else "ies",
+        session_id,
+        ", ".join(
+            dict.fromkeys(
+                [s.entity for s in [*result.stale_writes, *result.stale_reads]] + result.unchecked
+            )
+        ),
+    )
+
+
+def _unreachable(url: str, e: httpx.TransportError) -> BaidUnavailable:
+    if isinstance(e, httpx.TimeoutException):
+        return BaidUnavailable(f"timed out calling BAiD at {url}")
+    return BaidUnavailable(f"could not reach BAiD at {url}: {type(e).__name__}")
+
+
+def _parse(
+    response: httpx.Response, method: str, path: str, model: type[_Model] | None
+) -> _Model | None:
+    """The answer as `model` (`None` if no model is wanted), or the error it carries."""
+    if response.is_success:
+        if model is None:
+            return None
+        try:
+            return model.model_validate_json(response.content)
+        except ValidationError as e:
+            raise BaidUnavailable(
+                f"HTTP {response.status_code} answer to {method} {path} is not BAiD's",
+                status=response.status_code,
+            ) from e
+    try:
+        error = ErrorBody.model_validate_json(response.content).error
+    except ValidationError as e:
+        raise BaidUnavailable(
+            f"HTTP {response.status_code} answer to {method} {path} is not BAiD's "
+            "(a proxy or load balancer in front of BAiD?)",
+            status=response.status_code,
+        ) from e
+    raise error_from_body(response.status_code, error)
+
+
+def _retry_wait(
+    policy: Retry, attempt: int, deadline: float, what: str, error: BaidError
+) -> float | None:
+    """Seconds to wait before trying `what` again after try `attempt` failed, or `None` to
+    give up and raise `error`."""
+    if isinstance(error, StaleWriteError) or not error.retryable:
+        return None  # ADR-015: a refused write is never retried silently.
+    if attempt >= policy.attempts:
+        return None
+    wait = policy.delay(attempt)
+    if time.monotonic() + wait > deadline:
+        return None
+    log.debug("retrying %s in %.3f s after %r", what, wait, error)
+    return wait
+
+
+def _json(body: BaseModel) -> dict[str, Any]:
+    return body.model_dump(mode="json", exclude_none=True)
 
 
 def _list(values: Sequence[str] | None) -> list[str] | None:

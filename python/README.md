@@ -15,9 +15,9 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
 - A contract test against a pinned copy of `api/openapi.yaml`.
 
 So far: the package (S1), the request and response models with their contract test (S2,
-see [`contract/`](contract/README.md)), the async client with typed errors (S3), and sessions (S4).
-It follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`). The sync client
-and the protect helper come next.
+see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4)
+and the sync client (S5). It follows the behaviour set in ADR-015
+(`docs/adr/015-sdk-behaviour.md`). The protect helper comes next.
 
 ```python
 from baid import AsyncClient, StaleWriteError
@@ -31,6 +31,19 @@ async with AsyncClient() as baid, baid.session("planner") as planner:
         ...  # recall e.entities, rebuild the fact, write again
 # Leaving the block ends the session, also on error or cancellation.
 ```
+
+Without async, `Client` and `Session` have the same methods, results, errors and retries:
+
+```python
+from baid import Client
+
+with Client() as baid, baid.session("planner") as planner:
+    found = planner.recall("When does Acme renew?", entity_ids=["acme"])
+    planner.remember("Acme renews on 1 March 2027.", entities=["acme"])
+```
+
+It needs no event loop. Ending a session on leaving the block takes at most about 5 seconds,
+as in the async client.
 
 - One session per agent: never share a session between agents running at the same time, and
   keep the recall and the remember that depends on it in one session. An ended session

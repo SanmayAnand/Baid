@@ -1,4 +1,7 @@
-"""Sessions (ADR-015): generated ids, and ending on exit, on error and on cancellation."""
+"""Sessions (ADR-015): generated ids, and ending on exit, on error and on cancellation.
+
+Every test runs once per client (the `flavor` fixture): both must pass the same suite (S5).
+"""
 
 from __future__ import annotations
 
@@ -9,11 +12,11 @@ import anyio
 import httpx
 import pytest
 
-from baid import AsyncSession, Retry, StaleWriteError, Unauthorized
+from baid import Retry, StaleWriteError, Unauthorized
 from baid.session import MAX_SESSION_ID, new_session_id
-from fake_baid import FakeBaid, error, recalled, refuse_to_connect, remembered
+from fake_baid import FakeBaid, error, only_async, recalled, refuse_to_connect, remembered
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("flavor")]
 
 ENDED = httpx.Response(204)
 
@@ -123,6 +126,7 @@ async def test_a_failure_to_end_never_replaces_the_blocks_error() -> None:
                 raise KeyError("from the agent")
 
 
+@only_async  # a sync block cannot be cancelled
 async def test_a_cancelled_block_still_ends_the_session() -> None:
     fake = FakeBaid(ENDED)
     async with fake.client() as baid:
@@ -167,11 +171,11 @@ async def test_an_ended_session_refuses_further_calls() -> None:
     assert len(fake.requests) == 1
 
 
-async def test_repr_shows_the_id_and_state() -> None:
+async def test_repr_shows_the_id_and_state(flavor: str) -> None:
+    kind = {"async": "AsyncSession", "sync": "Session"}[flavor]
     fake = FakeBaid(ENDED)
     async with fake.client() as baid:
         planner = baid.session("planner", session_id="p-1")
-        assert repr(planner) == "AsyncSession(id='p-1')"
+        assert repr(planner) == f"{kind}(id='p-1')"
         await planner.end()
-        assert repr(planner) == "AsyncSession(id='p-1', ended)"
-    assert isinstance(planner, AsyncSession)
+        assert repr(planner) == f"{kind}(id='p-1', ended)"

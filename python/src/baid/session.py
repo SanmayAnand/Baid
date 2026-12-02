@@ -40,7 +40,7 @@ MAX_SESSION_ID = 128
 _SUFFIX_HEX = 12
 
 END_ON_EXIT_TIMEOUT = 5.0
-"""Most seconds spent ending a session when its `async with` block is left by cancellation."""
+"""Most seconds spent ending a session when its `with` or `async with` block is left."""
 
 
 def new_session_id(name: str) -> str:
@@ -55,7 +55,28 @@ def new_session_id(name: str) -> str:
     return f"{name}-{secrets.token_hex(_SUFFIX_HEX // 2)}"
 
 
-class AsyncSession:
+class _SessionState:
+    """What `AsyncSession` and the sync `Session` share: the id, and whether it has ended."""
+
+    def __init__(self, session_id: str) -> None:
+        self.id = session_id
+        self._ended = False
+
+    def __repr__(self) -> str:
+        state = ", ended" if self._ended else ""
+        return f"{type(self).__name__}(id={self.id!r}{state})"
+
+    @property
+    def ended(self) -> bool:
+        return self._ended
+
+    def _check_open(self) -> None:
+        if self._ended:
+            # Reusing the id would start a new, empty view in BAiD's ledger without saying so.
+            raise RuntimeError(f"BAiD session {self.id!r} has ended; start a new one")
+
+
+class AsyncSession(_SessionState):
     """One agent's session. Get one from `AsyncClient.session`.
 
     As an async context manager it ends the session on exit, whether the block succeeded or
@@ -65,17 +86,8 @@ class AsyncSession:
     """
 
     def __init__(self, client: AsyncClient, session_id: str) -> None:
+        super().__init__(session_id)
         self._client = client
-        self.id = session_id
-        self._ended = False
-
-    def __repr__(self) -> str:
-        state = ", ended" if self._ended else ""
-        return f"AsyncSession(id={self.id!r}{state})"
-
-    @property
-    def ended(self) -> bool:
-        return self._ended
 
     async def __aenter__(self) -> AsyncSession:
         return self
@@ -149,8 +161,3 @@ class AsyncSession:
             return
         await self._client.end_session(self.id)
         self._ended = True
-
-    def _check_open(self) -> None:
-        if self._ended:
-            # Reusing the id would start a new, empty view in BAiD's ledger without saying so.
-            raise RuntimeError(f"BAiD session {self.id!r} has ended; start a new one")

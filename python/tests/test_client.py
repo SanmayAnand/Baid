@@ -1,4 +1,7 @@
-"""`AsyncClient` against a scripted transport (no network)."""
+"""`AsyncClient` and the sync `Client` against a scripted transport (no network).
+
+Every test runs once per client (the `flavor` fixture): both must pass the same suite (S5).
+"""
 
 from __future__ import annotations
 
@@ -10,7 +13,6 @@ import httpx
 import pytest
 
 from baid import (
-    AsyncClient,
     BackendError,
     BackendUnavailable,
     BaidError,
@@ -32,7 +34,7 @@ from fake_baid import (
     time_out,
 )
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("flavor")]
 
 
 # --- Requests ---------------------------------------------------------------------------------
@@ -262,7 +264,7 @@ async def test_url_and_key_come_from_the_environment(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("BAID_URL", "http://from-env.test/")
     monkeypatch.setenv("BAID_API_KEY", KEY)
     fake = FakeBaid(httpx.Response(200, json={"tenant": "t"}))
-    async with AsyncClient(transport=httpx.MockTransport(fake)) as baid:
+    async with fake.client(url=None, api_key=None) as baid:
         await baid.whoami()
     assert str(fake.requests[0].url) == "http://from-env.test/v1/whoami"
     assert fake.requests[0].headers["authorization"] == f"Bearer {KEY}"
@@ -276,11 +278,11 @@ def test_a_missing_url_or_key_fails_at_construction(
     monkeypatch.setenv("BAID_API_KEY", KEY)
     monkeypatch.delenv(missing)
     with pytest.raises(ValueError, match=missing):
-        AsyncClient()
+        FakeBaid().client(url=None, api_key=None)
 
 
 async def test_default_timeouts_are_the_adrs() -> None:
-    async with AsyncClient("http://baid.test", KEY) as baid:
+    async with FakeBaid().client() as baid:
         t = baid._http.timeout
     assert (t.read, t.connect) == (DEFAULT_TIMEOUT, DEFAULT_CONNECT_TIMEOUT) == (10.0, 2.0)
 
