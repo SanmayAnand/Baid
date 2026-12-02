@@ -257,6 +257,69 @@ async def test_a_success_that_is_not_baids_answer_is_baid_unavailable() -> None:
     assert len(fake.requests) == 2
 
 
+# --- Ledger API (store wrappers) ----------------------------------------------------------------
+
+
+async def test_ledger_calls_send_what_they_are_given() -> None:
+    fake = FakeBaid(httpx.Response(204), httpx.Response(200, json={}), httpx.Response(204))
+    async with fake.client() as baid:
+        await baid.record_reads("s", ("a", "b"))
+        found = await baid.check_write("s", ["a"], based_on=["b"])
+        await baid.record_write("s", ["a"])
+    assert (found.stale_writes, found.stale_reads, found.unchecked) == ([], [], [])
+    assert [r.url.path for r in fake.requests] == [
+        "/v1/ledger/reads",
+        "/v1/ledger/check",
+        "/v1/ledger/writes",
+    ]
+    assert fake.bodies() == [
+        {"session_id": "s", "entities": ["a", "b"]},
+        {"session_id": "s", "entities": ["a"], "based_on": ["b"]},
+        {"session_id": "s", "entities": ["a"]},
+    ]
+
+
+async def test_a_checks_shadow_findings_come_back_and_are_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stale = {"entity": "a", "seen": 1, "latest": 2, "by": "writer-2"}
+    fake = FakeBaid(httpx.Response(200, json={"stale_writes": [stale], "unchecked": ["b"]}))
+    async with fake.client() as baid:
+        with caplog.at_level(logging.WARNING, logger="baid"):
+            found = await baid.check_write("s", ["a", "b"])
+    assert [s.entity for s in found.stale_writes] == ["a"]
+    assert found.unchecked == ["b"]
+    (record,) = caplog.records
+    assert "on a check by session 's'" in record.getMessage()
+
+
+async def test_a_refused_check_is_raised_and_sent_once() -> None:
+    stale = {"entity": "a", "seen": 1, "latest": 2, "by": "writer-2"}
+    fake = FakeBaid(error(409, "stale_write", True, stale_writes=[stale]))
+    async with fake.client() as baid:
+        with pytest.raises(StaleWriteError) as caught:
+            await baid.check_write("s", ["a"])
+    assert caught.value.entities == ["a"]
+    assert len(fake.requests) == 1
+
+
+async def test_ledger_reports_are_retried_when_baid_does_not_answer() -> None:
+    fake = FakeBaid(refuse_to_connect, httpx.Response(204))
+    async with fake.client() as baid:
+        await baid.record_write("s", ["a"])
+    assert len(fake.requests) == 2
+
+
+async def test_a_single_string_of_entities_is_refused_for_ledger_calls() -> None:
+    fake = FakeBaid()
+    async with fake.client() as baid:
+        with pytest.raises(TypeError, match="'acme'"):
+            await baid.record_reads("s", "acme")
+        with pytest.raises(TypeError, match="'acme'"):
+            await baid.check_write("s", "acme")
+    assert fake.requests == []
+
+
 # --- Configuration ---------------------------------------------------------------------------
 
 
