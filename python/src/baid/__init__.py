@@ -1,6 +1,7 @@
 """Python SDK for BAiD: fast, safe shared memory for teams of AI agents.
 
-The client, sessions and typed errors follow ADR-015 (`docs/adr/015-sdk-behaviour.md`).
+The clients (`AsyncClient`, and `Client` without async), sessions and typed errors follow
+ADR-015 (`docs/adr/015-sdk-behaviour.md`).
 """
 
 import logging
@@ -22,6 +23,7 @@ from .errors import (
 )
 from .models import MemoryItem, RecallResponse, RememberResponse, StaleWrite, WhoAmI
 from .session import AsyncSession
+from .sync import Client, Session
 
 __all__ = [
     "AsyncClient",
@@ -31,6 +33,7 @@ __all__ = [
     "BaidError",
     "BaidUnavailable",
     "BudgetTooSmall",
+    "Client",
     "InternalError",
     "InvalidArgument",
     "MemoryItem",
@@ -39,6 +42,7 @@ __all__ = [
     "RecallResponse",
     "RememberResponse",
     "Retry",
+    "Session",
     "StaleWrite",
     "StaleWriteError",
     "Unauthorized",
