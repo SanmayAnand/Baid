@@ -75,9 +75,24 @@ found", and never puts a tenant into cache bypass.
   about the same entity can both pass when both checks run before either write is recorded
   (within one backend round trip); that is the remainder the demo measures above. A store
   wrapper (ADR-014) widens this window to include its own write and its report back.
-- Next: the ledger-only API for store wrappers (ADR-014; the TG5 Postgres adapter is
-  deferred), and the audit report (TG6), whose events go in an append-only per-tenant log on
-  the BAiD host (decided; to be written up as ADR-016).
+- Wrapper mode (ADR-014, the `/v1/ledger/*` endpoints, C5): a store wrapper reports reads,
+  checks each write and reports it once applied, with the rules above and the same ledger
+  as the proxy path, so the two can share a tenant. Its limits, beyond the proxy's:
+  - A reported read counts as seen at BAiD's write number when the *report* arrives, not
+    when the store was read. A write another session reports in between counts as seen,
+    and a later write on the older view passes unreported. Reporting a read before reading
+    the store closes this (it can then only over-report); a wrapper can do that when it
+    knows the entities in advance (a key lookup), not for search results.
+  - The check-to-write window covers the wrapper's own store write and its report back,
+    not one backend round trip (ADR-014).
+  - BAiD sees only what the wrapper reports: a write applied but never reported (BAiD
+    unreachable, or a client that bypasses the wrapper) is invisible to every check; the
+    SDK counts such writes as unguarded (ADR-015). Detection is also only as precise as the
+    entity ids the wrapper derives (for LangGraph, from namespace and key).
+  - Unchecked entities (C2) are counted when the write is reported applied, as the proxy
+    counts them once the backend acknowledges.
+- Next: the audit report (TG6), whose events go in an append-only per-tenant log on the
+  BAiD host (decided; to be written up as ADR-016). The TG5 Postgres adapter is deferred.
 
 ## Status
 

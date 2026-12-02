@@ -120,6 +120,56 @@ pub struct StaleWriteJson {
     pub by: SessionId,
 }
 
+/// `POST /v1/ledger/reads` (ADR-014): what a store wrapper's session read from the store.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerReadBody {
+    /// The agent session.
+    pub session_id: SessionId,
+    /// The entities it read.
+    pub entities: Vec<EntityId>,
+}
+
+/// `POST /v1/ledger/check` and `POST /v1/ledger/writes` (ADR-014): a write a store wrapper
+/// is about to make, or has made.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerWriteBody {
+    /// The agent session.
+    pub session_id: SessionId,
+    /// Entities the write is about.
+    pub entities: Vec<EntityId>,
+    /// Entities the write relied on without being about them.
+    #[serde(default)]
+    pub based_on: Vec<EntityId>,
+}
+
+/// Response to `POST /v1/ledger/check`: the same findings a `remember` reports, each
+/// omitted when empty.
+#[derive(Debug, Serialize)]
+pub struct LedgerCheckResponse {
+    /// Entities another session wrote after this session last saw them (shadow mode).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_writes: Vec<StaleWriteJson>,
+    /// `based_on` entities another session wrote after this session last saw them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_reads: Vec<StaleWriteJson>,
+    /// Entities the check could not cover. Reported, never refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<EntityId>,
+}
+
+fn stale_json(ws: Vec<session::StaleWrite>) -> Vec<StaleWriteJson> {
+    ws.into_iter()
+        .map(|w| StaleWriteJson {
+            entity: w.entity,
+            seen: w.seen,
+            latest: w.latest,
+            by: w.by,
+        })
+        .collect()
+}
+
 fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     b.map(|Json(v)| v)
         .map_err(|e| ApiError::InvalidArgument(e.body_text()))
@@ -177,25 +227,59 @@ pub async fn remember(
         .engine
         .remember_based_on(&tenant, &b.session_id, fact, &b.based_on)
         .await?;
-    let json = |ws: Vec<session::StaleWrite>| -> Vec<StaleWriteJson> {
-        ws.into_iter()
-            .map(|w| StaleWriteJson {
-                entity: w.entity,
-                seen: w.seen,
-                latest: w.latest,
-                by: w.by,
-            })
-            .collect()
-    };
     Ok(Json(RememberResponse {
         id: r.node,
         entities: r.entities,
         version: r.version,
         replayed: r.replayed,
-        stale_writes: json(r.stale_writes),
-        stale_reads: json(r.stale_reads),
+        stale_writes: stale_json(r.stale_writes),
+        stale_reads: stale_json(r.stale_reads),
         unchecked: r.unchecked,
     }))
+}
+
+/// `POST /v1/ledger/reads`: record what a store wrapper's session read. Always 204.
+pub async fn ledger_reads(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    b: Result<Json<LedgerReadBody>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let b = body(b)?;
+    state
+        .engine
+        .ledger_read(&tenant, &b.session_id, &b.entities)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/ledger/check`: the stale check before a store wrapper's write.
+pub async fn ledger_check(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    b: Result<Json<LedgerWriteBody>, JsonRejection>,
+) -> Result<Json<LedgerCheckResponse>, ApiError> {
+    let b = body(b)?;
+    let c = state
+        .engine
+        .ledger_check(&tenant, &b.session_id, &b.entities, &b.based_on)?;
+    Ok(Json(LedgerCheckResponse {
+        stale_writes: stale_json(c.stale_writes),
+        stale_reads: stale_json(c.stale_reads),
+        unchecked: c.unchecked,
+    }))
+}
+
+/// `POST /v1/ledger/writes`: record a write a store wrapper applied. Always 204.
+pub async fn ledger_writes(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    b: Result<Json<LedgerWriteBody>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let b = body(b)?;
+    state
+        .engine
+        .ledger_written(&tenant, &b.session_id, &b.entities, &b.based_on)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /v1/sessions/{id}`: forget a session. Idempotent; always 204.
