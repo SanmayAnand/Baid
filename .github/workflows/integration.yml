@@ -1,0 +1,67 @@
+name: SDK against BAiD
+
+# The Python SDK's integration tests (python/tests/integration/) against a real `baid`
+# server built from this commit, on the memory backend. Runs when the SDK, the server or the
+# API contract changes, since a change on either side can break the other.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/**"
+      - "crates/**"
+      - "api/openapi.yaml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/integration.yml"
+  pull_request:
+    paths:
+      - "python/**"
+      - "crates/**"
+      - "api/openapi.yaml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/integration.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  integration:
+    name: sdk against baid
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build baid
+        run: cargo build -p server --bin baid
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - name: Install the SDK, LangGraph and the dev tools
+        working-directory: python
+        run: |
+          python -m pip install --upgrade "pip>=25.1"
+          python -m pip install -e ".[langgraph]" --group dev langgraph-checkpoint==4.3.2 langgraph==1.2.25
+
+      - name: Integration tests
+        working-directory: python
+        env:
+          # Set, so a missing binary fails the job instead of skipping the tests.
+          BAID_BIN: ${{ github.workspace }}/target/debug/baid
+        run: pytest tests/integration --basetemp="$RUNNER_TEMP/pytest"
+
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP"/pytest/baid*/baid.log || true

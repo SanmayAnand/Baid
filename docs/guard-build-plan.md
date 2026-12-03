@@ -124,7 +124,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | S4 | Sessions: `client.session("planner")`, generated id if none, `async with` ends it | `session.py` | S3 | tests for generated id, close on exit and on error | S | [x] |
 | S5 | Sync wrapper | `sync.py` | S4 | same suite passes on both | S | [x] |
 | S6 | Protect helper: `remember_or_rebuild(fact, rebuild)`, bounded attempts | `guard.py` | S3 | succeeds after one rebuild; gives up after N with the last error | S | [x] |
-| S7 | Integration tests against a real `baid` (memory adapter) in CI | `python/tests/integration/`, workflow | S4, C4 | 409 in protect and `stale_writes` in shadow, end to end | M | [ ] |
+| S7 | Integration tests against a real `baid` (memory adapter) in CI | `python/tests/integration/`, workflow | S4, C4 | 409 in protect and `stale_writes` in shadow, end to end | M | [[x] |
 | S8 | Package readiness: version, README quick start, sdist and wheel (publishing is the owner's) | `python/` | S5 | `python -m build` works; quick start runs | S | [ ] |
 
 ### I: integrations
