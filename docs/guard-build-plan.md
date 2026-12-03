@@ -137,7 +137,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | I1 | LangGraph `BaseStore` wrapper (`baid[langgraph]` extra): wraps the team's store, entity ids from namespace and key, reports reads and writes through C5, falls back and counts unguarded writes when BAiD is unreachable | `python/src/baid/langgraph.py`, tests | C5, S4, S0 | LangGraph's store tests pass on the wrapper; a stale write shows in shadow | L | [x] |
 | I2 | TG5 Postgres adapter for the proxy path | `adapters/src/postgres.rs`, compose, `contract.yml` | a team asks | deferred | L | deferred |
 | I3 | Example: five LangGraph agents on one store, stale writes shown | `python/examples/` | I1 | runs in under a minute | M | [[x] |
-| I4 | Fallback test: BAiD stopped, the wrapper keeps writing, unguarded count rises | `python/tests/integration/` | I1, S7 | test stops the server mid-run | S | [ ] |
+| I4 | Fallback test: BAiD stopped, the wrapper keeps writing, unguarded count rises | `python/tests/integration/` | I1, S7 | test stops the server mid-run | S | [[x] |
 
 ### P: product
 
