@@ -41,6 +41,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 10 | **BAiD down:** the plain SDK client raises `BaidUnavailable`; store wrappers fall back to the wrapped store and count unguarded writes (ADR-015). |
 | 11 | **Name:** just BAiD. Not "BAiD Guard" (owner, 2026-11-28). |
 | 12 | **Acceleration is kept** (owner, 2026-11-28): the cache stays, and prefetch, packing and their benchmark (T19-T31) remain planned as track A, after the memory-safety work. ADR-003 stands. |
+| 13 | **ADR-017, record the write on check** (owner, 2026-12-03): the wrapper-mode window between a passing check and the write's report is the main gap left in protect mode (I3: 19-32 of 100 updates lost at 0-40 ms think times, 2-7 at 400 ms). An ADR decides how to close it (an opt-in reservation on check, or version tokens checked at report time); it is written after S7 and built later, tested against a real BAiD in CI. |
 
 ## Where things stand (2026-11-29)
 
@@ -110,6 +111,7 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 | C3 | Export counters on the admin listener's `/metrics` (slice of T21) | `server` admin router, `failopen.rs`, `deploy/` | none | `GET :7071/metrics` serves every counter in Prometheus text format; `crates/server/tests/metrics.rs` drives stale and unchecked writes through the API and scrapes it | M | [x] |
 | C4 | Stale writes over real HTTP: 409 body, `stale_writes`, `stale_reads` through the router | `server/tests/api.rs` | C1 | protect-mode tests drive two sessions through axum: 409 with `retryable: false`, nothing written, retry succeeds after a recall; `based_on` refusal | S | [x] |
 | C5 | Ledger-only endpoints (ADR-014): record reads, check a write, record an applied write | `api/openapi.yaml`, `server/src/http/api.rs`, `engine.rs`, `session`, tests | C1, C2 | contract test plus engine tests; ADR-012 limits restated for wrapper mode | M | [x] |
+| C6 | ADR-017: close the wrapper-mode check-to-report window (opt-in reservation on check vs. version tokens; phantom writes; ADR-014 amended or superseded; before/after measurement with `langgraph_team.py` at 0-40 ms). Design only | `docs/adr/017-*`, ADR-014 | S7 | owner accepts; build is a separate task | M | [ ] |
 
 C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 
@@ -206,7 +208,7 @@ SDK builds on is fixed: `stale_write` 409 with `retryable: false`, `stale_writes
 installable `baid` package with sessions, typed errors and the protect helper, tested against
 a mock.
 
-After that: C5, then I1, I3, I4, then P1.
+After that: C5, then I1, I3, I4, then P1. Since 2026-12-03: I3, then S7, C6 (ADR only), I4.
 
 ## Appendix: splitting `fa5469f`
 

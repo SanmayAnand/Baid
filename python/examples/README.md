@@ -48,6 +48,17 @@ The think times are seeded, but which agent's write lands first varies from run 
 | shadow | 100 | 55 to 57 | reported 56 to 58 stale writes, all written | 7 to 9 s |
 | protect | 100 | 2 to 7 | refused 58 to 76; the agents read again and retried | 10 to 12 s |
 
+Fast agents, `--think-ms 40` (0 to 40 ms between read and write); six protect runs and two
+without BAiD:
+
+| Run | Writes applied | Updates lost | BAiD | Time |
+| --- | --- | --- | --- | --- |
+| `--without-baid` | 100 | 44 to 47 | nobody noticed | 0.6 s |
+| protect | 100 | 19 to 32 | refused 27 to 43 | 4.5 s |
+
+At millisecond think times protect stops only about half the lost updates; the rest slip
+through the window described under "Why the counts are not exact".
+
 "Updates lost" is the example's own count, not BAiD's: each applied write adds one line, so
 every line missing from the final notes was overwritten.
 
@@ -61,12 +72,13 @@ task first:
 
 ### Why the counts are not exact
 
-- **Protect still loses a few.** The wrapper checks with BAiD, writes to the store, then
+- **Protect still loses some.** The wrapper checks with BAiD, writes to the store, then
   reports the write: three steps, not one. Two agents whose checks reach BAiD before either
   write is reported both pass, and the second write overwrites the first (ADR-014, "the
-  window between check and write is wider"). The window is a few milliseconds, so it matters
-  little when agents think for seconds and a lot when they don't: with `--think-ms 40`, the
-  same run loses 15 to 35 updates in protect mode.
+  window between check and write is wider"). The window is a few milliseconds, so the faster
+  the agents, the more it lets through (see below). The 2 to 7 lost at 400 ms are the same
+  race. It is the main gap left in protect mode; closing it is planned as ADR-017 (task C6 in
+  `docs/guard-build-plan.md`).
 - **Shadow's count is close, not exact.** The same window hides a few lost updates from it.
   And it flags a few writes that lost nothing: BAiD notes a read when the wrapper reports it,
   just before reading the store, so an agent that reads a teammate's write before the
