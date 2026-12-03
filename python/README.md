@@ -18,7 +18,7 @@ So far: the package (S1), the request and response models with their contract te
 see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4),
 the sync client (S5), the protect helper (S6) and the LangGraph store wrapper (I1), with an
 example of five LangGraph agents on one store in [`examples/`](examples/README.md) (I3), and
-integration tests against a real `baid` (S7). It
+integration tests against a real `baid` (S7), including stopping it mid-run (I4). It
 follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
 
 ```python
