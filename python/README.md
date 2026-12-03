@@ -16,7 +16,8 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
 
 So far: the package (S1), the request and response models with their contract test (S2,
 see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4),
-the sync client (S5), the protect helper (S6) and the LangGraph store wrapper (I1). It
+the sync client (S5), the protect helper (S6) and the LangGraph store wrapper (I1), with an
+example of five LangGraph agents on one store in [`examples/`](examples/README.md) (I3). It
 follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
 
 ```python

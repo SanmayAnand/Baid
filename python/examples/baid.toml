@@ -1,0 +1,24 @@
+# A local BAiD for the examples: two tenants on the in-process memory backend, one per
+# stale-write mode. Each tenant's API key comes from the environment variable named here.
+# Start it from the repository root:
+#
+#   BAID_KEY_SHADOW=sk-example-shadow-key BAID_KEY_PROTECT=sk-example-protect-key \
+#     cargo run -p server --release -- -c python/examples/baid.toml
+
+[server]
+listen = "127.0.0.1:7070"
+admin_listen = "127.0.0.1:7071"
+
+[[tenants]]
+id = "team-shadow"
+api_key_env = "BAID_KEY_SHADOW"
+adapter = "memory"
+adapter_url = "memory://"
+guard = "shadow"
+
+[[tenants]]
+id = "team-protect"
+api_key_env = "BAID_KEY_PROTECT"
+adapter = "memory"
+adapter_url = "memory://"
+guard = "protect"
