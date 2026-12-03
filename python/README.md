@@ -17,7 +17,8 @@ Planned (see the S and I tracks in `docs/guard-build-plan.md`):
 So far: the package (S1), the request and response models with their contract test (S2,
 see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4),
 the sync client (S5), the protect helper (S6) and the LangGraph store wrapper (I1), with an
-example of five LangGraph agents on one store in [`examples/`](examples/README.md) (I3). It
+example of five LangGraph agents on one store in [`examples/`](examples/README.md) (I3), and
+integration tests against a real `baid` (S7). It
 follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
 
 ```python
@@ -115,3 +116,15 @@ ruff check . && ruff format --check . && mypy && pytest
 From the repository root, `just py-check` runs the same four checks. CI runs them in
 `.github/workflows/python.yml` on Python 3.10 and the newest release, only when `python/`
 changes. The dev tools are pinned in `pyproject.toml` so results do not drift.
+
+The integration tests in `tests/integration/` run the SDK against a real `baid` (memory
+backend, one shadow and one protect tenant, free loopback ports). They are skipped unless
+`BAID_BIN` names the binary:
+
+```sh
+cargo build -p server --bin baid                         # from the repository root
+BAID_BIN=../target/debug/baid pytest tests/integration  # from python/
+```
+
+CI runs them in `.github/workflows/integration.yml` whenever the SDK, the server or the API
+contract changes.
