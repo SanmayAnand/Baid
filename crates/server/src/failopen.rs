@@ -241,6 +241,8 @@ pub struct Counters {
     reservations_skipped: AtomicU64,
     reservations_ended: [AtomicU64; 3],
     late_reports: AtomicU64,
+    duplicate_reports: AtomicU64,
+    reservation_evictions: AtomicU64,
 }
 
 /// The ways a reservation ends, in [`Counters::reservations_ended`]'s label order.
@@ -348,9 +350,32 @@ impl Counters {
     }
 
     /// `baid_late_reports_total`: write reports naming a reservation BAiD no longer held
-    /// (it had ended, or was never known, for instance after a restart).
+    /// (it had ended without a report, or was never known, for instance after a restart).
+    /// A retry of a report already recorded is a duplicate instead.
     pub fn late_reports(&self) -> u64 {
         self.late_reports.load(Ordering::Relaxed)
+    }
+
+    /// `baid_duplicate_reports_total`: write reports naming a reservation this session had
+    /// already reported (a retry after a lost answer). Recorded once, not again.
+    pub fn duplicate_reports(&self) -> u64 {
+        self.duplicate_reports.load(Ordering::Relaxed)
+    }
+
+    /// `baid_reservation_evictions_total`: cached recall results evicted because a
+    /// reservation took a write number for an entity they depend on. Each is reloaded from
+    /// the backend on its next recall.
+    pub fn reservation_evictions(&self) -> u64 {
+        self.reservation_evictions.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_duplicate_report(&self) {
+        self.duplicate_reports.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_reservation_evictions(&self, keys: usize) {
+        let n = u64::try_from(keys).unwrap_or(u64::MAX);
+        self.reservation_evictions.fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn count_reservation(&self, made: bool) {
@@ -415,7 +440,7 @@ impl Counters {
                 self.reservations_ended(e)
             );
         }
-        let plain: [(&str, &str, u64); 12] = [
+        let plain: [(&str, &str, u64); 14] = [
             (
                 "baid_stale_served_total",
                 "Recalls answered from an expired entry while the backend failed.",
@@ -475,6 +500,16 @@ impl Counters {
                 "baid_late_reports_total",
                 "Write reports naming a reservation BAiD no longer held.",
                 self.late_reports(),
+            ),
+            (
+                "baid_duplicate_reports_total",
+                "Write reports naming a reservation the session had already reported.",
+                self.duplicate_reports(),
+            ),
+            (
+                "baid_reservation_evictions_total",
+                "Cached recall results evicted by a reservation; each reloads on its next recall.",
+                self.reservation_evictions(),
             ),
         ];
         for (name, help, value) in plain {

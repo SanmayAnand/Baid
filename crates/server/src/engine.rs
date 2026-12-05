@@ -57,7 +57,7 @@ use dashmap::DashMap;
 use exec::{Role, SingleFlight};
 use futures::FutureExt;
 use invalidate::EntityIndex;
-use session::{Ending, ReservationId, Sessions, StaleWrite};
+use session::{Ending, Report, ReservationId, Sessions, StaleWrite};
 use tracing::{debug, error, warn};
 
 use crate::auth::Tenant;
@@ -883,10 +883,29 @@ impl Engine {
         self.fo.run(Component::Sessions, || {
             self.sessions.touch(&t.id, session, now);
         });
-        let basis = basis(entities, based_on);
         let reserve = reserve && t.config.guard != GuardMode::Off;
-        // A reserving check holds the tenant's lock from the check to the reservation, so of
-        // two reserving checks on one entity only the first passes.
+        let checked = self.check_and_reserve(t, session, entities, based_on, reserve, now)?;
+        if checked.reservation.is_some() {
+            // After the lock: eviction only frees memory and counts the reloads; the write
+            // number already keeps every dependent entry from being served.
+            self.evict_reserved(t, entities);
+        }
+        Ok(checked)
+    }
+
+    /// [`Engine::ledger_check`]'s check and reservation. A reserving check holds the
+    /// tenant's lock from the check to the reservation, so of two reserving checks on one
+    /// entity only the first passes.
+    fn check_and_reserve(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        based_on: &[EntityId],
+        reserve: bool,
+        now: Instant,
+    ) -> Result<Checked, ApiError> {
+        let basis = basis(entities, based_on);
         let lock = reserve.then(|| self.ledger_lock(&t.id));
         let _held = lock
             .as_ref()
@@ -913,8 +932,9 @@ impl Engine {
     }
 
     /// Reserves a write the check let through: takes a write number for its entities (which
-    /// stamps them in the cache: only extra misses) and records the reservation. `None` if
-    /// either fails or the tenant's pending limit is reached; never a reason for bypass.
+    /// stamps them in the cache: only extra misses, see [`Engine::evict_reserved`]) and
+    /// records the reservation. `None` if either fails or the tenant's pending limit is
+    /// reached; never a reason for bypass.
     fn reserve(
         &self,
         t: &Tenant,
@@ -950,17 +970,36 @@ impl Engine {
         }
     }
 
+    /// Evicts the cached recall results that depend on a reservation's entities, as a
+    /// reported write does, and counts them: each is reloaded from the backend on its next
+    /// recall (`baid_reservation_evictions_total`). Results loaded while the reservation is
+    /// pending are evicted again by the report. Best effort.
+    fn evict_reserved(&self, t: &Tenant, entities: &[EntityId]) {
+        if let Some(r) = self
+            .fo
+            .run(Component::Index, || self.index.evict(&t.id, entities))
+        {
+            self.fo
+                .counters()
+                .count_reservation_evictions(r.keys_evicted);
+            debug!(tenant = %t.id, entities = r.entities, keys_evicted = r.keys_evicted, "reservation invalidated");
+        }
+    }
+
     /// Ledger API (ADR-014): records a write a store wrapper applied to the team's store,
     /// exactly as an acknowledged `remember` is recorded: the entities get a write number
     /// with `session` as their newest writer, BAiD's cached results that depend on them are
     /// invalidated, and the session's read-your-writes floor rises. Entities the stale check
     /// could not cover are counted here, once the write is known to be applied (C2).
-    /// Reporting the same write twice only gives it a newer write number.
+    /// Reporting the same write twice without a reservation only gives it a newer write
+    /// number.
     ///
     /// With `reservation` (ADR-017), the report also ends that reservation, as confirmed;
     /// reserved entities the report leaves out become assumed writes. A reservation the
     /// session no longer holds changes nothing about the write; it is counted as a late
-    /// report.
+    /// report. A reservation this session already reported (a retry after a lost answer,
+    /// within twice the tenant's `reservation_ttl`) is a duplicate: counted, and nothing is
+    /// recorded again.
     pub async fn ledger_written(
         &self,
         t: &Tenant,
@@ -971,6 +1010,18 @@ impl Engine {
     ) -> Result<(), ApiError> {
         validate_ledger_write(entities, based_on)?;
         let now = clock_now();
+        if let Some(id) = reservation {
+            let retried = self
+                .fo
+                .run(Component::Sessions, || {
+                    self.sessions.already_reported(&t.id, session, id, now)
+                })
+                .unwrap_or(false);
+            if retried {
+                self.duplicate_report(t, id);
+                return Ok(());
+            }
+        }
         let basis = basis(entities, based_on);
         // Before the write is recorded: after it, this session is the newest writer.
         let unchecked = match t.config.guard {
@@ -988,23 +1039,24 @@ impl Engine {
         }
         if let Some(id) = reservation {
             // After the write is recorded, so its entities never look unwritten in between.
-            let ended = self
-                .fo
-                .run(Component::Sessions, || {
-                    self.sessions
-                        .confirm_reservation(&t.id, session, id, clock_now())
-                })
-                .flatten();
-            match ended {
-                Some(Ending::Confirmed) => {
+            let report = self.fo.run(Component::Sessions, || {
+                self.sessions
+                    .confirm_reservation(&t.id, session, id, clock_now())
+            });
+            match report {
+                Some(Report::Confirmed) => {
                     self.fo
                         .counters()
                         .count_reservations_ended(Ending::Confirmed, 1);
                 }
-                Some(how) => {
-                    self.fo.counters().count_reservations_ended(how, 1);
+                Some(Report::Late { ended }) => {
+                    if let Some(how) = ended {
+                        self.fo.counters().count_reservations_ended(how, 1);
+                    }
                     self.late_report(t, id);
                 }
+                // The same report raced its retry past the check above: both recorded.
+                Some(Report::Duplicate) => self.duplicate_report(t, id),
                 None => self.late_report(t, id),
             }
         }
@@ -1014,6 +1066,11 @@ impl Engine {
     fn late_report(&self, t: &Tenant, id: &ReservationId) {
         self.fo.counters().count_late_report();
         debug!(tenant = %t.id, reservation = %id, "write reported after its reservation ended");
+    }
+
+    fn duplicate_report(&self, t: &Tenant, id: &ReservationId) {
+        self.fo.counters().count_duplicate_report();
+        debug!(tenant = %t.id, reservation = %id, "write report repeated; already recorded");
     }
 
     /// Ledger API (ADR-017): ends `session`'s reservation because the wrapper's store call
