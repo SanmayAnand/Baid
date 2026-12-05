@@ -213,6 +213,7 @@ adapter_password_env = "NEO4J_PASSWORD"
 guard = "shadow"        # stale writes: off | shadow | protect
 ttl = "5m"              # hard upper bound on cache staleness
 stale_if_error = "30s"  # serve expired entries this long while the store fails (max 120s)
+reservation_ttl = "30s" # store wrappers: an unreported reserved write expires after this (1s-10m)
 
 [tenants.prefetch]      # parsed and validated today; used once prefetch is built
 enabled = true

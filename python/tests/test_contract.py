@@ -55,7 +55,10 @@ MODELS: dict[type[BaseModel], tuple[str, ...]] = {
     models.RememberResponse: ("components", "schemas", "RememberResponse"),
     models.StaleWrite: ("components", "schemas", "StaleWrite"),
     models.LedgerReadRequest: ("components", "schemas", "LedgerReadRequest"),
+    models.LedgerCheckRequest: ("components", "schemas", "LedgerCheckRequest"),
     models.LedgerWriteRequest: ("components", "schemas", "LedgerWriteRequest"),
+    models.LedgerReleaseRequest: ("components", "schemas", "LedgerReleaseRequest"),
+    models.Reservation: ("components", "schemas", "Reservation"),
     models.LedgerCheckResponse: ("components", "schemas", "LedgerCheckResponse"),
     models.ErrorBody: ("components", "schemas", "Error"),
     models.ErrorDetail: ("components", "schemas", "Error", "properties", "error"),
@@ -76,7 +79,9 @@ REQUESTS = (
     models.RecallRequest,
     models.RememberRequest,
     models.LedgerReadRequest,
+    models.LedgerCheckRequest,
     models.LedgerWriteRequest,
+    models.LedgerReleaseRequest,
 )
 
 # Schemas named in a `$ref`, by the model that stands for them.
@@ -99,7 +104,7 @@ def test_pinned_contract_matches_the_server_copy() -> None:
 
 
 def test_every_component_schema_is_covered_or_known_to_be_primitive(spec: Spec) -> None:
-    primitive = {"TenantId", "SessionId", "EntityId"}
+    primitive = {"TenantId", "SessionId", "EntityId", "ReservationId"}
     covered = set(MODEL_FOR_REF)
     assert set(spec["components"]["schemas"]) == covered | primitive
 
@@ -232,10 +237,18 @@ def test_known_values_match_the_contract_enumeration(
         (models.RecallRequest, "/v1/recall"),
         (models.RememberRequest, "/v1/remember"),
         (models.LedgerReadRequest, "/v1/ledger/reads"),
-        (models.LedgerWriteRequest, "/v1/ledger/check"),
+        (models.LedgerCheckRequest, "/v1/ledger/check"),
         (models.LedgerWriteRequest, "/v1/ledger/writes"),
+        (models.LedgerReleaseRequest, "/v1/ledger/release"),
     ],
-    ids=["recall", "remember", "ledger reads", "ledger check", "ledger writes"],
+    ids=[
+        "recall",
+        "remember",
+        "ledger reads",
+        "ledger check",
+        "ledger writes",
+        "ledger release",
+    ],
 )
 def test_request_examples_in_the_contract_are_valid(
     spec: Spec, model: type[BaseModel], path: str

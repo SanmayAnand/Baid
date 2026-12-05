@@ -103,13 +103,33 @@ class LedgerReadRequest(_Request):
     entities: list[str]
 
 
-class LedgerWriteRequest(_Request):
-    """Body of `POST /v1/ledger/check` and `POST /v1/ledger/writes`: a write a store wrapper
-    is about to make, or has made (ADR-014). `based_on` left as `None` is not sent."""
+class LedgerCheckRequest(_Request):
+    """Body of `POST /v1/ledger/check`: a write a store wrapper is about to make (ADR-014),
+    and whether to reserve it if it may go ahead (ADR-017). Fields left as `None` are not
+    sent."""
 
     session_id: str
     entities: list[str]
     based_on: list[str] | None = None
+    reserve: bool | None = None
+
+
+class LedgerWriteRequest(_Request):
+    """Body of `POST /v1/ledger/writes`: a write a store wrapper has made (ADR-014), with the
+    reservation it confirms, if any (ADR-017). Fields left as `None` are not sent. The SDK
+    also sends this shape to `/v1/ledger/check` (a subset of `LedgerCheckRequest`)."""
+
+    session_id: str
+    entities: list[str]
+    based_on: list[str] | None = None
+    reservation: str | None = None
+
+
+class LedgerReleaseRequest(_Request):
+    """Body of `POST /v1/ledger/release`: a reservation whose store write failed (ADR-017)."""
+
+    session_id: str
+    reservation: str
 
 
 # --- Responses ----------------------------------------------------------------------------
@@ -125,6 +145,20 @@ class StaleWrite(_Response):
     """Write number of the entity's newest write."""
     by: str
     """The session that made that newest write."""
+    pending: bool = False
+    """That write is a reservation not yet confirmed: it may not be in the store yet."""
+    expires_in_ms: int | None = None
+    """With `pending`, the time left before that reservation expires."""
+    assumed: bool = False
+    """That write is a reservation that ended without a report; BAiD assumes it landed."""
+
+
+class Reservation(_Response):
+    """A write reserved by a ledger check (ADR-017)."""
+
+    id: str
+    expires_in_ms: int
+    """Time left before it expires if the write is neither reported nor released."""
 
 
 class MemoryItem(_Response):
@@ -163,9 +197,10 @@ class RememberResponse(_Response):
 
 
 class LedgerCheckResponse(_Response):
-    """Body of a successful ledger check: `remember`'s findings without the write. The three
-    lists are empty when absent."""
+    """Body of a successful ledger check: `remember`'s findings without the write, and the
+    reservation if one was asked for and made. The three lists are empty when absent."""
 
+    reservation: Reservation | None = None
     stale_writes: list[StaleWrite] = []
     stale_reads: list[StaleWrite] = []
     unchecked: list[str] = []

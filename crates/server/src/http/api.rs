@@ -12,7 +12,10 @@ use baid_core::{
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use session::{ReservationId, StaleWrite, WriteState};
+
 use crate::auth::Tenant;
+use crate::engine::Reservation;
 use crate::http::error::ApiError;
 use crate::state::AppState;
 
@@ -107,7 +110,8 @@ pub struct RememberResponse {
     pub unchecked: Vec<EntityId>,
 }
 
-/// One entity a `remember` was stale for.
+/// One entity a write was stale for: in a `remember` answer, a check answer, or the body
+/// of a `409 stale_write`.
 #[derive(Debug, Serialize)]
 pub struct StaleWriteJson {
     /// The entity.
@@ -118,6 +122,38 @@ pub struct StaleWriteJson {
     pub latest: u64,
     /// The session that made that write.
     pub by: SessionId,
+    /// True when that write is a reservation not yet confirmed (ADR-017).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
+    /// With `pending`, the time left before that reservation expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_ms: Option<u64>,
+    /// True when that write is a reservation that ended without a report.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub assumed: bool,
+}
+
+impl From<&StaleWrite> for StaleWriteJson {
+    fn from(w: &StaleWrite) -> Self {
+        let (pending, expires_in_ms, assumed) = match w.state {
+            WriteState::Confirmed => (false, None, false),
+            WriteState::Pending { expires_in } => (true, Some(millis(expires_in)), false),
+            WriteState::Assumed => (false, None, true),
+        };
+        StaleWriteJson {
+            entity: w.entity.clone(),
+            seen: w.seen,
+            latest: w.latest,
+            by: w.by.clone(),
+            pending,
+            expires_in_ms,
+            assumed,
+        }
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// `POST /v1/ledger/reads` (ADR-014): what a store wrapper's session read from the store.
@@ -130,8 +166,23 @@ pub struct LedgerReadBody {
     pub entities: Vec<EntityId>,
 }
 
-/// `POST /v1/ledger/check` and `POST /v1/ledger/writes` (ADR-014): a write a store wrapper
-/// is about to make, or has made.
+/// `POST /v1/ledger/check` (ADR-014): a write a store wrapper is about to make.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerCheckBody {
+    /// The agent session.
+    pub session_id: SessionId,
+    /// Entities the write is about.
+    pub entities: Vec<EntityId>,
+    /// Entities the write relied on without being about them.
+    #[serde(default)]
+    pub based_on: Vec<EntityId>,
+    /// Reserve the write if the check lets it through (ADR-017).
+    #[serde(default)]
+    pub reserve: bool,
+}
+
+/// `POST /v1/ledger/writes` (ADR-014): a write a store wrapper has made.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerWriteBody {
@@ -142,12 +193,46 @@ pub struct LedgerWriteBody {
     /// Entities the write relied on without being about them.
     #[serde(default)]
     pub based_on: Vec<EntityId>,
+    /// The reservation this write confirms (ADR-017).
+    #[serde(default)]
+    pub reservation: Option<String>,
+}
+
+/// `POST /v1/ledger/release` (ADR-017): a reservation whose store write failed.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerReleaseBody {
+    /// The agent session.
+    pub session_id: SessionId,
+    /// The reservation.
+    pub reservation: String,
+}
+
+/// A reservation in a check's answer.
+#[derive(Debug, Serialize)]
+pub struct ReservationJson {
+    /// Its id.
+    pub id: String,
+    /// Time left before it expires if the write is neither reported nor released.
+    pub expires_in_ms: u64,
+}
+
+impl From<Reservation> for ReservationJson {
+    fn from(r: Reservation) -> Self {
+        ReservationJson {
+            id: r.id.to_string(),
+            expires_in_ms: millis(r.expires_in),
+        }
+    }
 }
 
 /// Response to `POST /v1/ledger/check`: the same findings a `remember` reports, each
-/// omitted when empty.
+/// omitted when empty, and the reservation if one was made.
 #[derive(Debug, Serialize)]
 pub struct LedgerCheckResponse {
+    /// The write's reservation (ADR-017). Omitted when none was asked for or made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<ReservationJson>,
     /// Entities another session wrote after this session last saw them (shadow mode).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_writes: Vec<StaleWriteJson>,
@@ -159,15 +244,13 @@ pub struct LedgerCheckResponse {
     pub unchecked: Vec<EntityId>,
 }
 
-fn stale_json(ws: Vec<session::StaleWrite>) -> Vec<StaleWriteJson> {
-    ws.into_iter()
-        .map(|w| StaleWriteJson {
-            entity: w.entity,
-            seen: w.seen,
-            latest: w.latest,
-            by: w.by,
-        })
-        .collect()
+/// Findings as they appear in a response body.
+pub fn stale_json(ws: &[StaleWrite]) -> Vec<StaleWriteJson> {
+    ws.iter().map(StaleWriteJson::from).collect()
+}
+
+fn reservation_id(s: String) -> Result<ReservationId, ApiError> {
+    ReservationId::new(s).map_err(|e| ApiError::InvalidArgument(e.to_string()))
 }
 
 fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -232,8 +315,8 @@ pub async fn remember(
         entities: r.entities,
         version: r.version,
         replayed: r.replayed,
-        stale_writes: stale_json(r.stale_writes),
-        stale_reads: stale_json(r.stale_reads),
+        stale_writes: stale_json(&r.stale_writes),
+        stale_reads: stale_json(&r.stale_reads),
         unchecked: r.unchecked,
     }))
 }
@@ -255,15 +338,17 @@ pub async fn ledger_reads(
 pub async fn ledger_check(
     State(state): State<AppState>,
     tenant: Tenant,
-    b: Result<Json<LedgerWriteBody>, JsonRejection>,
+    b: Result<Json<LedgerCheckBody>, JsonRejection>,
 ) -> Result<Json<LedgerCheckResponse>, ApiError> {
     let b = body(b)?;
-    let c = state
-        .engine
-        .ledger_check(&tenant, &b.session_id, &b.entities, &b.based_on)?;
+    let c =
+        state
+            .engine
+            .ledger_check(&tenant, &b.session_id, &b.entities, &b.based_on, b.reserve)?;
     Ok(Json(LedgerCheckResponse {
-        stale_writes: stale_json(c.stale_writes),
-        stale_reads: stale_json(c.stale_reads),
+        reservation: c.reservation.map(ReservationJson::from),
+        stale_writes: stale_json(&c.stale_writes),
+        stale_reads: stale_json(&c.stale_reads),
         unchecked: c.unchecked,
     }))
 }
@@ -275,10 +360,29 @@ pub async fn ledger_writes(
     b: Result<Json<LedgerWriteBody>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let b = body(b)?;
+    let reservation = b.reservation.map(reservation_id).transpose()?;
     state
         .engine
-        .ledger_written(&tenant, &b.session_id, &b.entities, &b.based_on)
+        .ledger_written(
+            &tenant,
+            &b.session_id,
+            &b.entities,
+            &b.based_on,
+            reservation.as_ref(),
+        )
         .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/ledger/release`: end a reservation whose store write failed. Always 204.
+pub async fn ledger_release(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    b: Result<Json<LedgerReleaseBody>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let b = body(b)?;
+    let id = reservation_id(b.reservation)?;
+    state.engine.ledger_release(&tenant, &b.session_id, &id);
     Ok(StatusCode::NO_CONTENT)
 }
 

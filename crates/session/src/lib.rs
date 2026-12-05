@@ -1,8 +1,8 @@
 //! Session tracking.
 //!
 //! So far: the last write each session made (for read-your-writes), when it was last seen
-//! (for idle expiry), and what it has seen of each entity (for stale-write detection,
-//! [`guard`]). The recall window and think-time estimate come with plan T22.
+//! (for idle expiry), what it has seen of each entity (for stale-write detection,
+//! [`guard`]), and store wrappers' reservations (ADR-017). The recall window and think-time estimate come with plan T22.
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,10 @@ use dashmap::DashMap;
 
 pub mod guard;
 
-pub use guard::{Ledger, StaleWrite, MAX_SEEN_PER_SESSION};
+pub use guard::{
+    Ending, Ledger, ReservationId, Reserved, StaleWrite, WriteState, MAX_PENDING_PER_TENANT,
+    MAX_RESERVATION_ID, MAX_SEEN_PER_SESSION,
+};
 
 #[derive(Clone, Copy, Debug)]
 struct State {
@@ -73,8 +76,9 @@ impl Sessions {
         session: &SessionId,
         entities: impl IntoIterator<Item = &'a EntityId>,
         at: WriteSeq,
+        now: Instant,
     ) {
-        self.guard.note_read(tenant, session, entities, at);
+        self.guard.note_read(tenant, session, entities, at, now);
     }
 
     /// Records which entities a write by the session touched (see [`Ledger::note_write`]).
@@ -84,8 +88,9 @@ impl Sessions {
         session: &SessionId,
         entities: &[EntityId],
         seq: WriteSeq,
+        now: Instant,
     ) {
-        self.guard.note_write(tenant, session, entities, seq);
+        self.guard.note_write(tenant, session, entities, seq, now);
     }
 
     /// The entities a write by the session about `entities` would be stale for (see
@@ -95,8 +100,9 @@ impl Sessions {
         tenant: &TenantId,
         session: &SessionId,
         entities: &[EntityId],
+        now: Instant,
     ) -> Vec<StaleWrite> {
-        self.guard.stale_writes(tenant, session, entities)
+        self.guard.stale_writes(tenant, session, entities, now)
     }
 
     /// The entities of a write by `session` that the stale check cannot cover: written by
@@ -110,7 +116,50 @@ impl Sessions {
         self.guard.unchecked(tenant, session, entities)
     }
 
-    /// Ends a session. Returns true if it existed.
+    /// Reserves a write by the session (see [`Ledger::reserve`]).
+    pub fn reserve(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+        now: Instant,
+        ttl: Duration,
+        alloc: impl FnOnce() -> Option<WriteSeq>,
+    ) -> Option<Reserved> {
+        self.guard
+            .reserve(tenant, session, entities, now, ttl, alloc)
+    }
+
+    /// Ends the session's reservation because its write was reported (see
+    /// [`Ledger::confirm`]).
+    pub fn confirm_reservation(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        now: Instant,
+    ) -> Option<Ending> {
+        self.guard.confirm(tenant, session, id, now)
+    }
+
+    /// Ends the session's reservation because its store write failed (see
+    /// [`Ledger::release`]).
+    pub fn release_reservation(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        now: Instant,
+    ) -> Option<Ending> {
+        self.guard.release(tenant, session, id, now)
+    }
+
+    /// Removes reservations that expired by `now` (see [`Ledger::expire`]).
+    pub fn expire_reservations(&self, now: Instant) -> usize {
+        self.guard.expire(now)
+    }
+
+    /// Ends a session. Returns true if it existed. Its reservations run to their expiry.
     pub fn end(&self, tenant: &TenantId, session: &SessionId) -> bool {
         self.guard.forget(tenant, session);
         self.map
@@ -197,21 +246,21 @@ mod tests {
         let x = EntityId::new("x").unwrap();
         for who in ["ended", "idle"] {
             ss.touch(&t("a"), &s(who), t0);
-            ss.note_read(&t("a"), &s(who), [&x], 0);
+            ss.note_read(&t("a"), &s(who), [&x], 0, t0);
         }
-        ss.note_entities_written(&t("a"), &s("other"), std::slice::from_ref(&x), 1);
+        ss.note_entities_written(&t("a"), &s("other"), std::slice::from_ref(&x), 1, t0);
         assert_eq!(
-            ss.stale_writes(&t("a"), &s("ended"), std::slice::from_ref(&x))
+            ss.stale_writes(&t("a"), &s("ended"), std::slice::from_ref(&x), t0)
                 .len(),
             1
         );
         ss.end(&t("a"), &s("ended"));
         assert!(ss
-            .stale_writes(&t("a"), &s("ended"), std::slice::from_ref(&x))
+            .stale_writes(&t("a"), &s("ended"), std::slice::from_ref(&x), t0)
             .is_empty());
         ss.expire_idle(t0 + Duration::from_secs(70), Duration::from_secs(60));
         assert!(ss
-            .stale_writes(&t("a"), &s("idle"), std::slice::from_ref(&x))
+            .stale_writes(&t("a"), &s("idle"), std::slice::from_ref(&x), t0)
             .is_empty());
     }
 }

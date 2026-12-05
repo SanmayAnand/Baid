@@ -33,6 +33,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/ledger/reads"),
     ("POST", "/v1/ledger/check"),
     ("POST", "/v1/ledger/writes"),
+    ("POST", "/v1/ledger/release"),
 ];
 
 /// Public API: health probes (no auth) and `/v1/*` (API key required).
@@ -47,6 +48,7 @@ pub fn public_router(state: AppState) -> Router {
         .route("/v1/ledger/reads", post(api::ledger_reads))
         .route("/v1/ledger/check", post(api::ledger_check))
         .route("/v1/ledger/writes", post(api::ledger_writes))
+        .route("/v1/ledger/release", post(api::ledger_release))
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
         .layer(TraceLayer::new_for_http())

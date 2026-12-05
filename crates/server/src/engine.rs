@@ -30,6 +30,13 @@
 //!   reports to BAiD: what a session read, the check before a write (the same rules as
 //!   `remember`), and the write once applied. An applied write is recorded exactly like a
 //!   `remember`'s, so it also invalidates BAiD's own cache for those entities.
+//! - **Reservations** (ADR-017, [`Engine::ledger_check`] with `reserve`). A check that lets
+//!   a wrapper's write through can reserve it: its entities get a write number at once, so
+//!   other sessions' checks find the write before it is reported. One lock per tenant
+//!   makes the check and the reservation one step, and covers a read report's write
+//!   number, so a read never gets a reservation's number without seeing the reservation.
+//!   A reservation ends when the write is reported, released ([`Engine::ledger_release`])
+//!   or when the tenant's `reservation_ttl` runs out; unreported, its write is assumed.
 //! - **Stale-if-error** (G23). When the backend times out, is unavailable or its breaker is
 //!   open, an entry that expired less than the tenant's `stale_if_error` ago may be served,
 //!   marked `stale`. Only the TTL is relaxed: write invalidation, read-your-writes and the
@@ -37,7 +44,7 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use adapters::{BreakerState, Registry};
@@ -50,8 +57,7 @@ use dashmap::DashMap;
 use exec::{Role, SingleFlight};
 use futures::FutureExt;
 use invalidate::EntityIndex;
-use session::Sessions;
-use session::StaleWrite;
+use session::{Ending, ReservationId, Sessions, StaleWrite};
 use tracing::{debug, error, warn};
 
 use crate::auth::Tenant;
@@ -116,6 +122,8 @@ pub struct Housekeeping {
     pub idempotency_keys_expired: usize,
     /// Index references to keys the cache no longer holds.
     pub index_refs_pruned: usize,
+    /// Store wrappers' reservations removed after expiring (ADR-017).
+    pub reservations_expired: usize,
 }
 
 impl Housekeeping {
@@ -160,6 +168,17 @@ pub struct Checked {
     /// Entities the check could not cover: another session wrote them, this one never saw
     /// them. Reported, never refused; counted when the write is reported applied.
     pub unchecked: Vec<EntityId>,
+    /// The write's reservation (ADR-017), when the check was asked to reserve and could.
+    pub reservation: Option<Reservation>,
+}
+
+/// A reservation a ledger check made (ADR-017).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    /// Its id, for the write report or the release.
+    pub id: ReservationId,
+    /// Time left before it expires if the write is neither reported nor released.
+    pub expires_in: Duration,
 }
 
 /// Most entities one ledger read report may name (a store search can return many).
@@ -400,6 +419,8 @@ pub struct Engine {
     flights: SingleFlight<LoadResult>,
     index: Arc<EntityIndex>,
     fo: Arc<FailOpen>,
+    /// One per tenant, around a reserving check and around a read report (ADR-017).
+    ledger_locks: DashMap<TenantId, Arc<Mutex<()>>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -429,6 +450,7 @@ impl Engine {
             flights: SingleFlight::new(),
             index,
             fo: Arc::new(FailOpen::default()),
+            ledger_locks: DashMap::new(),
         }
     }
 
@@ -447,6 +469,12 @@ impl Engine {
     /// The session tracker.
     pub fn sessions(&self) -> &Sessions {
         &self.sessions
+    }
+
+    /// The tenant's ledger lock (ADR-017). Held only around synchronous ledger and cache
+    /// calls, never across an await.
+    fn ledger_lock(&self, tenant: &TenantId) -> Arc<Mutex<()>> {
+        Arc::clone(self.ledger_locks.entry(tenant.clone()).or_default().value())
     }
 
     fn backend(&self, t: &Tenant) -> Result<Arc<dyn Backend>, ApiError> {
@@ -636,9 +664,10 @@ impl Engine {
         if let Some(at) = seen_at {
             let shown = packed.items.iter().flat_map(|i| i.entities.iter());
             let asked = req.filters.entity_ids.iter();
+            let now = clock_now();
             self.fo.run(Component::Sessions, || {
                 self.sessions
-                    .note_read(&t.id, &req.session, asked.chain(shown), at);
+                    .note_read(&t.id, &req.session, asked.chain(shown), at, now);
             });
         }
         Recall {
@@ -719,7 +748,8 @@ impl Engine {
         let backend = self.backend(t)?;
         let basis = basis(&fact.entities, based_on);
         // Refused before the backend sees it: nothing to record or invalidate.
-        let (stale_writes, stale_reads) = self.check_write(t, session, &fact.entities, &basis)?;
+        let (stale_writes, stale_reads) =
+            self.check_write(t, session, &fact.entities, &basis, now)?;
         // Before the write is recorded (after it, this session is the newest writer); counted
         // only once the backend acknowledges it.
         let unchecked = match t.config.guard {
@@ -776,12 +806,13 @@ impl Engine {
         session: &SessionId,
         entities: &[EntityId],
         basis: &[EntityId],
+        now: Instant,
     ) -> Result<(Vec<StaleWrite>, Vec<StaleWrite>), ApiError> {
         let (stale_writes, stale_reads) = match t.config.guard {
             GuardMode::Off => return Ok((Vec::new(), Vec::new())),
             GuardMode::Shadow | GuardMode::Protect => (
-                self.stale_writes(t, session, entities),
-                self.stale_reads(t, session, basis),
+                self.stale_writes(t, session, entities, now),
+                self.stale_reads(t, session, basis, now),
             ),
         };
         if t.config.guard == GuardMode::Protect
@@ -800,6 +831,7 @@ impl Engine {
     /// the team's store, as of BAiD's current write number. Report a read *before* reading
     /// the store when its entities are known (a key lookup): a write another session
     /// reports between the store read and this report would otherwise count as seen.
+    /// Another session's pending reservation holds the read below its number (ADR-017).
     /// Best effort: a tracker failure records nothing.
     pub fn ledger_read(
         &self,
@@ -813,13 +845,17 @@ impl Engine {
             )));
         }
         let now = clock_now();
+        // Under the lock: a reservation takes its number and records itself in one step,
+        // so this read either sees the reservation or gets a number below it.
+        let lock = self.ledger_lock(&t.id);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let at = self
             .fo
             .run(Component::Cache, || self.cache.write_seq(&t.id));
         self.fo.run(Component::Sessions, || {
             self.sessions.touch(&t.id, session, now);
             if let Some(at) = at {
-                self.sessions.note_read(&t.id, session, entities, at);
+                self.sessions.note_read(&t.id, session, entities, at, now);
             }
         });
         Ok(())
@@ -828,14 +864,19 @@ impl Engine {
     /// Ledger API (ADR-014): the stale check for a write a store wrapper is about to make,
     /// by the same rules as [`Engine::remember_based_on`]. Shadow: the findings, logged and
     /// counted. Protect: [`ApiError::StaleWrite`] if any entity changed, and the wrapper
-    /// must not write. Nothing is recorded as written; report the write with
-    /// [`Engine::ledger_written`] once applied.
+    /// must not write. Report the write with [`Engine::ledger_written`] once applied.
+    ///
+    /// Without `reserve`, nothing is recorded. With it (ADR-017), a check that lets the
+    /// write through also reserves it ([`Checked::reservation`]), unless the guard is off,
+    /// the tenant's pending limit is reached or the ledger fails: then the write is reported
+    /// plainly, as without `reserve`.
     pub fn ledger_check(
         &self,
         t: &Tenant,
         session: &SessionId,
         entities: &[EntityId],
         based_on: &[EntityId],
+        reserve: bool,
     ) -> Result<Checked, ApiError> {
         validate_ledger_write(entities, based_on)?;
         let now = clock_now();
@@ -843,18 +884,70 @@ impl Engine {
             self.sessions.touch(&t.id, session, now);
         });
         let basis = basis(entities, based_on);
-        let (stale_writes, stale_reads) = self.check_write(t, session, entities, &basis)?;
+        let reserve = reserve && t.config.guard != GuardMode::Off;
+        // A reserving check holds the tenant's lock from the check to the reservation, so of
+        // two reserving checks on one entity only the first passes.
+        let lock = reserve.then(|| self.ledger_lock(&t.id));
+        let _held = lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
+        let (stale_writes, stale_reads) = self.check_write(t, session, entities, &basis, now)?;
         let unchecked = match t.config.guard {
             GuardMode::Off => Vec::new(),
+            // Before reserving: after it, this session is the entities' newest writer.
             GuardMode::Shadow | GuardMode::Protect => {
                 self.unchecked(t, session, entities, &basis).entities
             }
+        };
+        let reservation = if reserve {
+            self.reserve(t, session, entities, now)
+        } else {
+            None
         };
         Ok(Checked {
             stale_writes,
             stale_reads,
             unchecked,
+            reservation,
         })
+    }
+
+    /// Reserves a write the check let through: takes a write number for its entities (which
+    /// stamps them in the cache: only extra misses) and records the reservation. `None` if
+    /// either fails or the tenant's pending limit is reached; never a reason for bypass.
+    fn reserve(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        now: Instant,
+    ) -> Option<Reservation> {
+        let ttl = t.config.reservation_ttl.get();
+        let made = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions
+                    .reserve(&t.id, session, entities, now, ttl, || {
+                        self.fo.run(Component::Cache, || {
+                            self.cache.mark_written(&t.id, entities)
+                        })
+                    })
+            })
+            .flatten();
+        self.fo.counters().count_reservation(made.is_some());
+        match made {
+            Some(r) => {
+                debug!(tenant = %t.id, reservation = %r.id, seq = r.seq, "write reserved");
+                Some(Reservation {
+                    id: r.id,
+                    expires_in: r.expires.saturating_duration_since(now),
+                })
+            }
+            None => {
+                warn!(tenant = %t.id, "check could not reserve the write; it goes ahead unreserved");
+                None
+            }
+        }
     }
 
     /// Ledger API (ADR-014): records a write a store wrapper applied to the team's store,
@@ -863,12 +956,18 @@ impl Engine {
     /// invalidated, and the session's read-your-writes floor rises. Entities the stale check
     /// could not cover are counted here, once the write is known to be applied (C2).
     /// Reporting the same write twice only gives it a newer write number.
+    ///
+    /// With `reservation` (ADR-017), the report also ends that reservation, as confirmed;
+    /// reserved entities the report leaves out become assumed writes. A reservation the
+    /// session no longer holds changes nothing about the write; it is counted as a late
+    /// report.
     pub async fn ledger_written(
         &self,
         t: &Tenant,
         session: &SessionId,
         entities: &[EntityId],
         based_on: &[EntityId],
+        reservation: Option<&ReservationId>,
     ) -> Result<(), ApiError> {
         validate_ledger_write(entities, based_on)?;
         let now = clock_now();
@@ -887,7 +986,53 @@ impl Engine {
         if let Some(u) = unchecked {
             self.count_unchecked(t, u);
         }
+        if let Some(id) = reservation {
+            // After the write is recorded, so its entities never look unwritten in between.
+            let ended = self
+                .fo
+                .run(Component::Sessions, || {
+                    self.sessions
+                        .confirm_reservation(&t.id, session, id, clock_now())
+                })
+                .flatten();
+            match ended {
+                Some(Ending::Confirmed) => {
+                    self.fo
+                        .counters()
+                        .count_reservations_ended(Ending::Confirmed, 1);
+                }
+                Some(how) => {
+                    self.fo.counters().count_reservations_ended(how, 1);
+                    self.late_report(t, id);
+                }
+                None => self.late_report(t, id),
+            }
+        }
         Ok(())
+    }
+
+    fn late_report(&self, t: &Tenant, id: &ReservationId) {
+        self.fo.counters().count_late_report();
+        debug!(tenant = %t.id, reservation = %id, "write reported after its reservation ended");
+    }
+
+    /// Ledger API (ADR-017): ends `session`'s reservation because the wrapper's store call
+    /// failed. Its entities keep the reserved number as an assumed write, and other
+    /// sessions' reads of them are no longer held back. A reservation the session does not
+    /// hold (ended, never known) is ignored, so a release can be retried.
+    pub fn ledger_release(&self, t: &Tenant, session: &SessionId, id: &ReservationId) {
+        let now = clock_now();
+        let ended = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions.touch(&t.id, session, now);
+                self.sessions.release_reservation(&t.id, session, id, now)
+            })
+            .flatten();
+        if let Some(how) = ended {
+            self.fo.counters().count_reservations_ended(how, 1);
+            debug!(tenant = %t.id, reservation = %id, ending = crate::failopen::ending_label(how), "reservation released");
+        }
     }
 
     /// Shadow mode (ADR-012): the entities this write is stale for. Logged and counted;
@@ -897,11 +1042,12 @@ impl Engine {
         t: &Tenant,
         session: &SessionId,
         entities: &[EntityId],
+        now: Instant,
     ) -> Vec<StaleWrite> {
         let stale = self
             .fo
             .run(Component::Sessions, || {
-                self.sessions.stale_writes(&t.id, session, entities)
+                self.sessions.stale_writes(&t.id, session, entities, now)
             })
             .unwrap_or_default();
         if !stale.is_empty() {
@@ -945,14 +1091,20 @@ impl Engine {
 
     /// TG4: the `based_on` entities another session wrote after this session last saw
     /// them. Logged and counted like stale writes; a tracker failure means "none found".
-    fn stale_reads(&self, t: &Tenant, session: &SessionId, basis: &[EntityId]) -> Vec<StaleWrite> {
+    fn stale_reads(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        basis: &[EntityId],
+        now: Instant,
+    ) -> Vec<StaleWrite> {
         if basis.is_empty() {
             return Vec::new();
         }
         let stale = self
             .fo
             .run(Component::Sessions, || {
-                self.sessions.stale_writes(&t.id, session, basis)
+                self.sessions.stale_writes(&t.id, session, basis, now)
             })
             .unwrap_or_default();
         if !stale.is_empty() {
@@ -990,7 +1142,7 @@ impl Engine {
             // Stale-write detection only: best effort, never a reason for cache bypass.
             self.fo.run(Component::Sessions, || {
                 self.sessions
-                    .note_entities_written(&t.id, session, entities, seq);
+                    .note_entities_written(&t.id, session, entities, seq, now);
             });
         }
         if recorded.is_none() {
@@ -1068,16 +1220,27 @@ impl Engine {
         }
     }
 
-    /// Forgets a session. Returns true if it existed.
+    /// Forgets a session. Returns true if it existed. Its reservations are not ended: each
+    /// runs to its expiry, since the write it covers may still land (ADR-017).
     pub fn end_session(&self, t: &Tenant, session: &SessionId) -> bool {
         self.fo
             .run(Component::Sessions, || self.sessions.end(&t.id, session))
             .unwrap_or(false)
     }
 
-    /// Periodic cleanup: idle sessions and old idempotency keys.
+    /// Periodic cleanup: idle sessions, old idempotency keys, expired reservations.
     pub fn housekeeping(&self, now: Instant, session_idle: Duration) -> Housekeeping {
+        let reservations_expired = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions.expire_reservations(now)
+            })
+            .unwrap_or(0);
+        self.fo
+            .counters()
+            .count_reservations_ended(Ending::Expired, reservations_expired);
         Housekeeping {
+            reservations_expired,
             sessions_expired: self
                 .fo
                 .run(Component::Sessions, || {
