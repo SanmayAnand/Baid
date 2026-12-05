@@ -13,6 +13,8 @@ info:
     write (the same stale-write rules as `remember`), and the write once applied. No memory
     content passes through BAiD on these calls; a reported write still invalidates BAiD's
     cached recall results for its entities, so the two paths can share a tenant.
+    A check can also reserve the write it lets through (ADR-017): from then on other
+    sessions' checks find the write, before it reaches the store and is reported.
 
     **Authentication.** Every `/v1` call needs `Authorization: Bearer <api key>`. The key
     alone decides the tenant; there is no tenant field anywhere in a request.
@@ -200,6 +202,9 @@ paths:
     delete:
       operationId: endSession
       summary: Forget a session. Idempotent.
+      description: |
+        The session's pending reservations (`/v1/ledger/check` with `reserve`) are not
+        ended: each runs to its expiry, since the write it covers may still land.
       parameters:
         - name: session_id
           in: path
@@ -225,6 +230,11 @@ paths:
         entities are known (a key lookup): a write another session reports between the
         store read and this report would otherwise count as seen, and could later pass the
         check unreported. Reporting first can only over-report.
+
+        An entity with another session's pending reservation is recorded as seen only up to
+        just below the reservation's write number, however late the read is reported: the
+        reserved write may not be in the store yet. The session's write to it stays stale
+        until it reads the entity again after the reservation has ended.
       requestBody:
         required: true
         content:
@@ -253,22 +263,40 @@ paths:
       description: |
         The stale check `remember` runs, without the write. With guard = shadow the
         findings come back and the wrapper writes anyway; with guard = protect a stale
-        write is refused with `409 stale_write` and the wrapper must not write. Nothing is
-        recorded as written: report the write to `/v1/ledger/writes` once applied. Another
-        session's write reported between this check and that report is not seen by it.
+        write is refused with `409 stale_write` and the wrapper must not write.
+
+        Without `reserve`, nothing is recorded: report the write to `/v1/ledger/writes`
+        once applied. Another session's check made before that report does not see the
+        write, so two writes checked at about the same time can both pass.
+
+        With `reserve: true` (ADR-017), a check that lets the write through also reserves
+        it: its entities get a write number now, with this session as their newest writer,
+        and other sessions' checks find it, marked `pending`. The check and the reservation
+        are one step, so of two checks on one entity only one can pass. The answer carries
+        the `reservation`. End it in one of three ways:
+        - report the write to `/v1/ledger/writes` with the `reservation`;
+        - release it with `/v1/ledger/release` if the store write failed;
+        - let it expire after the tenant's `reservation_ttl` (default 30 s).
+
+        A released or expired reservation keeps its write number; the write is then
+        *assumed* (findings against it say `assumed: true`), since it may have reached the
+        store. A refused check reserves nothing.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/LedgerWriteRequest"
+              $ref: "#/components/schemas/LedgerCheckRequest"
             example:
               session_id: "planner-3f9a1c2e7b4d"
               entities: ["memories/acme/renewal"]
               based_on: ["memories/acme/contract"]
+              reserve: true
       responses:
         "200":
-          description: The write may go ahead; any findings are listed (shadow mode).
+          description: |
+            The write may go ahead; any findings are listed (shadow mode). With `reserve`,
+            the `reservation` is included unless BAiD could not reserve.
           content:
             application/json:
               schema:
@@ -282,7 +310,10 @@ paths:
             `stale_write` (guard = protect only), as for `remember`: another session changed
             one or more of the entities after this session last read them. Do not write.
             Not retryable as is: read the entities in `error.stale_writes` and
-            `error.stale_reads` again, rebuild the write, then check again.
+            `error.stale_reads` again, rebuild the write, then check again. A `pending`
+            finding means the teammate's write may not have reached the store yet: read
+            that entity at once and the write is refused again, so wait first, at most
+            until its `expires_in_ms` has passed. A refused check reserves nothing.
           content:
             application/json:
               schema:
@@ -301,8 +332,15 @@ paths:
         write number with this session as their newest writer, and BAiD's cached recall
         results that depend on them are invalidated. Entities the check could not cover
         (`unchecked`) are counted now that the write is applied. Send it after every
-        applied write, checked or not; a write that is never reported is invisible to every
-        other session's check. Safe to repeat: a repeat only gives the write a newer number.
+        applied write, checked or not; a write that is neither reserved nor reported is
+        invisible to every other session's check. Safe to repeat: a repeat only gives the
+        write a newer number.
+
+        Send the `reservation` the check returned, if any, with the same entities. The
+        report confirms and ends it. Reserved entities left out of the report end as
+        assumed writes. A reservation this session no longer holds (released, expired,
+        lost in a BAiD restart, or never known) does not change how the write is recorded:
+        it is counted as a late report, and an assumed write becomes a confirmed one.
       requestBody:
         required: true
         content:
@@ -313,9 +351,43 @@ paths:
               session_id: "planner-3f9a1c2e7b4d"
               entities: ["memories/acme/renewal"]
               based_on: ["memories/acme/contract"]
+              reservation: "r-6c1f0a9e5b2d4e87"
       responses:
         "204":
           description: Recorded.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/Internal"
+
+  /v1/ledger/release:
+    post:
+      operationId: releaseReservation
+      summary: "Ledger API: end a reservation whose store write failed."
+      description: |
+        For a wrapper whose store call returned an error after a check with `reserve`
+        (ADR-017). The reservation ends; its entities keep the reserved write number as an
+        assumed write, since a failed call may still have written, and other sessions'
+        reads of them are no longer held back. Do not release after a store call that timed
+        out: the write may still land, and the reservation should run to its expiry.
+        Releasing a reservation this session does not hold (already ended, or never known)
+        changes nothing and is not an error, so a release can be retried.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LedgerReleaseRequest"
+            example:
+              session_id: "planner-3f9a1c2e7b4d"
+              reservation: "r-6c1f0a9e5b2d4e87"
+      responses:
+        "204":
+          description: Released, or nothing to release.
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -388,6 +460,12 @@ components:
       description: A domain entity such as a customer or project. No control characters.
       minLength: 1
       maxLength: 512
+
+    ReservationId:
+      type: string
+      description: Chosen by BAiD when a check reserves a write. Opaque; send it back as given.
+      minLength: 1
+      maxLength: 64
 
     Status:
       type: object
@@ -620,6 +698,33 @@ components:
             $ref: "#/components/schemas/EntityId"
           description: The entities the session read (asked for, or shown).
 
+    LedgerCheckRequest:
+      type: object
+      additionalProperties: false
+      required: [session_id, entities]
+      properties:
+        session_id:
+          $ref: "#/components/schemas/SessionId"
+        entities:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/EntityId"
+          description: The entities the write is about.
+        based_on:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/EntityId"
+          description: Entities the write relied on without being about them, as for `remember`.
+        reserve:
+          type: boolean
+          default: false
+          description: |
+            Reserve the write if the check lets it through (ADR-017). Ignored with
+            guard = off.
+
     LedgerWriteRequest:
       type: object
       additionalProperties: false
@@ -640,10 +745,43 @@ components:
           items:
             $ref: "#/components/schemas/EntityId"
           description: Entities the write relied on without being about them, as for `remember`.
+        reservation:
+          $ref: "#/components/schemas/ReservationId"
+          description: The reservation this write confirms, from the check's answer.
+
+    LedgerReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [session_id, reservation]
+      properties:
+        session_id:
+          $ref: "#/components/schemas/SessionId"
+        reservation:
+          $ref: "#/components/schemas/ReservationId"
+
+    Reservation:
+      type: object
+      required: [id, expires_in_ms]
+      properties:
+        id:
+          $ref: "#/components/schemas/ReservationId"
+        expires_in_ms:
+          type: integer
+          minimum: 0
+          description: |
+            Time left before the reservation expires if the write is not reported or
+            released. Bound the store write well within it.
 
     LedgerCheckResponse:
       type: object
       properties:
+        reservation:
+          $ref: "#/components/schemas/Reservation"
+          description: |
+            The write's reservation, when `reserve` was sent. Omitted when the check could
+            not reserve (guard = off, the tenant's limit of pending reserved entities
+            reached, or a ledger failure): report the write without one, as without
+            `reserve`.
         stale_writes:
           type: array
           description: |
@@ -683,3 +821,17 @@ components:
         by:
           type: string
           description: The session that made that newest write.
+        pending:
+          type: boolean
+          description: |
+            True when that newest write is another session's reservation not yet confirmed
+            (ADR-017): the write may not be in the store yet. Omitted otherwise.
+        expires_in_ms:
+          type: integer
+          minimum: 0
+          description: With `pending`, the time left before that reservation expires.
+        assumed:
+          type: boolean
+          description: |
+            True when that newest write is a reservation that ended without a report
+            (released or expired): BAiD assumes it was written. Omitted otherwise.
