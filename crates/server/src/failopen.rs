@@ -57,6 +57,7 @@ use std::time::{Duration, Instant};
 use baid_core::{MemoryItem, PackedContext, TenantId, TokenBudget};
 use dashmap::DashMap;
 use futures::FutureExt;
+use session::Ending;
 use tracing::{error, warn};
 
 /// A part of BAiD whose failures are caught and counted.
@@ -236,6 +237,30 @@ pub struct Counters {
     stale_reads: AtomicU64,
     unchecked_writes: AtomicU64,
     unchecked_entities: AtomicU64,
+    reservations_made: AtomicU64,
+    reservations_skipped: AtomicU64,
+    reservations_ended: [AtomicU64; 3],
+    late_reports: AtomicU64,
+}
+
+/// The ways a reservation ends, in [`Counters::reservations_ended`]'s label order.
+const ENDINGS: [Ending; 3] = [Ending::Confirmed, Ending::Released, Ending::Expired];
+
+fn ending_idx(e: Ending) -> usize {
+    match e {
+        Ending::Confirmed => 0,
+        Ending::Released => 1,
+        Ending::Expired => 2,
+    }
+}
+
+/// The `ending` label of `baid_reservations_ended_total`.
+pub fn ending_label(e: Ending) -> &'static str {
+    match e {
+        Ending::Confirmed => "confirmed",
+        Ending::Released => "released",
+        Ending::Expired => "expired",
+    }
 }
 
 impl Counters {
@@ -304,6 +329,48 @@ impl Counters {
         self.unchecked_entities.load(Ordering::Relaxed)
     }
 
+    /// `baid_reservations_total`: writes reserved by a ledger check (ADR-017).
+    pub fn reservations_made(&self) -> u64 {
+        self.reservations_made.load(Ordering::Relaxed)
+    }
+
+    /// `baid_reservations_skipped_total`: checks asked to reserve that let the write through
+    /// without a reservation (the tenant's pending limit, or a ledger failure).
+    pub fn reservations_skipped(&self) -> u64 {
+        self.reservations_skipped.load(Ordering::Relaxed)
+    }
+
+    /// `baid_reservations_ended_total{ending}`: reservations that ended, by how: the write
+    /// was reported (`confirmed`), the store write failed (`released`), or neither before
+    /// the reservation's time ran out (`expired`).
+    pub fn reservations_ended(&self, e: Ending) -> u64 {
+        self.reservations_ended[ending_idx(e)].load(Ordering::Relaxed)
+    }
+
+    /// `baid_late_reports_total`: write reports naming a reservation BAiD no longer held
+    /// (it had ended, or was never known, for instance after a restart).
+    pub fn late_reports(&self) -> u64 {
+        self.late_reports.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_reservation(&self, made: bool) {
+        let c = if made {
+            &self.reservations_made
+        } else {
+            &self.reservations_skipped
+        };
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_reservations_ended(&self, e: Ending, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.reservations_ended[ending_idx(e)].fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_late_report(&self) {
+        self.late_reports.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Every counter in the Prometheus text exposition format (version 0.0.4), for the
     /// admin listener's `/metrics`. Counters only; names and help text match the accessors.
     pub fn prometheus_text(&self) -> String {
@@ -334,7 +401,21 @@ impl Counters {
                 self.trips(c),
             );
         }
-        let plain: [(&str, &str, u64); 9] = [
+        header(
+            &mut out,
+            "baid_reservations_ended_total",
+            "Reservations that ended, by how: reported, released, or expired.",
+        );
+        for e in ENDINGS {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "baid_reservations_ended_total{{ending=\"{}\"}} {}",
+                ending_label(e),
+                self.reservations_ended(e)
+            );
+        }
+        let plain: [(&str, &str, u64); 12] = [
             (
                 "baid_stale_served_total",
                 "Recalls answered from an expired entry while the backend failed.",
@@ -379,6 +460,21 @@ impl Counters {
                 "baid_unchecked_entities_total",
                 "Entities of such writes, written by another session and never seen by the writer.",
                 self.unchecked_entities(),
+            ),
+            (
+                "baid_reservations_total",
+                "Writes reserved by a ledger check.",
+                self.reservations_made(),
+            ),
+            (
+                "baid_reservations_skipped_total",
+                "Checks asked to reserve that let the write through without a reservation.",
+                self.reservations_skipped(),
+            ),
+            (
+                "baid_late_reports_total",
+                "Write reports naming a reservation BAiD no longer held.",
+                self.late_reports(),
             ),
         ];
         for (name, help, value) in plain {

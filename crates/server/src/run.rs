@@ -102,6 +102,7 @@ pub async fn housekeeping(state: AppState, shutdown: CancellationToken) {
                         sessions = done.sessions_expired,
                         idempotency_keys = done.idempotency_keys_expired,
                         index_refs = done.index_refs_pruned,
+                        reservations = done.reservations_expired,
                         "housekeeping"
                     );
                 }

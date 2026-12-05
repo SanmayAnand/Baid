@@ -141,16 +141,7 @@ impl IntoResponse for ApiError {
         });
         if let ApiError::StaleWrite { writes, reads } = &self {
             let list = |ws: &[StaleWrite]| -> serde_json::Value {
-                ws.iter()
-                    .map(|w| {
-                        json!({
-                            "entity": w.entity,
-                            "seen": w.seen,
-                            "latest": w.latest,
-                            "by": w.by,
-                        })
-                    })
-                    .collect()
+                json!(crate::http::api::stale_json(ws))
             };
             body["error"]["stale_writes"] = list(writes);
             if !reads.is_empty() {

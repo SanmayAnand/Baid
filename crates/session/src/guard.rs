@@ -1,4 +1,4 @@
-//! Stale-write detection in shadow mode (ADR-012).
+//! Stale-write detection (ADR-012), and reservations for store wrappers (ADR-017).
 //!
 //! A *stale write* is a `remember` about an entity that another session wrote after this
 //! session last saw it. In a team of agents that share memory, that is how one agent
@@ -7,32 +7,113 @@
 //! The ledger keeps, per tenant:
 //! - for each session, the write number of the newest version of each entity it has seen
 //!   (through a recall, or its own write);
-//! - for each entity, the write number of its newest write through BAiD and which session
-//!   made it.
+//! - for each entity, the write number of its newest write through BAiD, which session
+//!   made it, and whether that write is confirmed, reserved or assumed (below).
 //!
 //! A write is stale for an entity when the entity's newest write is newer than what the
-//! writing session had seen, and was made by another session. Shadow mode only reports
-//! it; nothing is refused.
+//! writing session had seen, and was made by another session.
+//!
+//! # Reservations (ADR-017)
+//!
+//! A store wrapper's check can reserve the write it lets through ([`Ledger::reserve`]): the
+//! entities get a write number at once, with the reserving session as their newest writer,
+//! so the next session's check finds the write before it reaches the store. While a
+//! reservation is pending, other sessions' reads of its entities are recorded as seen only
+//! up to just below its number ([`Ledger::note_read`]): the write may not be in the store
+//! yet. A reservation ends when the write is reported ([`Ledger::confirm`]), released
+//! ([`Ledger::release`]) or when it expires. A released or expired reservation keeps its
+//! number as an *assumed* write: the write may have landed. Expiry is judged against the
+//! caller's `now` on every lookup; [`Ledger::expire`] only removes the records and counts
+//! them.
+//!
+//! The ledger does not make a check and a reservation atomic by itself: the caller holds
+//! one lock per tenant around the check and [`Ledger::reserve`], and around taking a read's
+//! write number and [`Ledger::note_read`].
 //!
 //! # What it does not see
 //!
 //! - Entities the session never read: a write about something it never looked at is not
 //!   stale by this definition.
 //! - Writes that bypass BAiD (straight to the backend).
-//! - Two writes about the same entity whose checks both run before either is recorded:
-//!   neither is reported. The check runs before the backend call, so this needs two
-//!   sessions to write the same entity within one backend round trip.
+//! - Two writes about the same entity whose checks both run before either is recorded,
+//!   unless the first check reserved its write: neither is reported. In proxy mode the check
+//!   runs before the backend call, so this needs two sessions to write the same entity
+//!   within one backend round trip.
 //! - Entities beyond [`MAX_SEEN_PER_SESSION`] for one session: the session stops recording
 //!   new ones, so later writes about them are not checked.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use baid_core::{EntityId, SessionId, TenantId, WriteSeq};
+use baid_core::{EntityId, IdError, SessionId, TenantId, WriteSeq};
 use dashmap::DashMap;
 
 /// Most entities one session's ledger records. Past this, new entities are not recorded
 /// (and so not checked); entities already recorded keep updating.
 pub const MAX_SEEN_PER_SESSION: usize = 4096;
+
+/// Most entities under pending reservations in one tenant. Past this, a check answers
+/// without reserving.
+pub const MAX_PENDING_PER_TENANT: usize = 4096;
+
+/// Longest reservation id accepted from a client.
+pub const MAX_RESERVATION_ID: usize = 64;
+
+/// A reservation's id: chosen by BAiD, opaque to clients.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ReservationId(String);
+
+impl ReservationId {
+    /// An id sent by a client: 1 to [`MAX_RESERVATION_ID`] bytes, no control characters.
+    pub fn new(s: impl Into<String>) -> Result<Self, IdError> {
+        let s = s.into();
+        let reason = if s.is_empty() {
+            Some("must not be empty")
+        } else if s.len() > MAX_RESERVATION_ID {
+            Some("too long")
+        } else if s.chars().any(char::is_control) {
+            Some("control characters are not allowed")
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => Err(IdError {
+                kind: "ReservationId",
+                reason,
+            }),
+            None => Ok(ReservationId(s)),
+        }
+    }
+
+    /// The id as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ReservationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// How an entity's newest write stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteState {
+    /// Reported applied (or made through `remember`).
+    Confirmed,
+    /// Reserved by a check and not reported yet: the write may not be in the store.
+    Pending {
+        /// Time left before the reservation expires.
+        expires_in: Duration,
+    },
+    /// A reservation that ended without a report (released or expired): assumed written.
+    Assumed,
+}
 
 /// One entity a write was stale for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,13 +126,78 @@ pub struct StaleWrite {
     pub latest: WriteSeq,
     /// The session that made that newest write.
     pub by: SessionId,
+    /// Whether that newest write is confirmed, pending or assumed.
+    pub state: WriteState,
 }
 
-/// What each session has seen, and who wrote each entity last.
+/// A reservation just made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reserved {
+    /// Its id, for the report or the release.
+    pub id: ReservationId,
+    /// The write number its entities got.
+    pub seq: WriteSeq,
+    /// When it expires if not reported or released.
+    pub expires: Instant,
+}
+
+/// How a reservation ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// Its write was reported.
+    Confirmed,
+    /// The wrapper's store call failed.
+    Released,
+    /// Neither happened before it expired.
+    Expired,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Confirmed,
+    Reserved { id: ReservationId, expires: Instant },
+    Assumed,
+}
+
+/// An entity's newest write.
+#[derive(Clone, Debug)]
+struct Newest {
+    seq: WriteSeq,
+    by: SessionId,
+    kind: Kind,
+}
+
+impl Newest {
+    fn state(&self, now: Instant) -> WriteState {
+        match &self.kind {
+            Kind::Confirmed => WriteState::Confirmed,
+            Kind::Assumed => WriteState::Assumed,
+            Kind::Reserved { expires, .. } if now < *expires => WriteState::Pending {
+                expires_in: expires.saturating_duration_since(now),
+            },
+            Kind::Reserved { .. } => WriteState::Assumed,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Reservation {
+    session: SessionId,
+    /// Distinct, sorted.
+    entities: Vec<EntityId>,
+    expires: Instant,
+}
+
+/// What each session has seen, who wrote each entity last, and the pending reservations.
 #[derive(Debug, Default)]
 pub struct Ledger {
     seen: DashMap<(TenantId, SessionId), HashMap<EntityId, WriteSeq>>,
-    last: DashMap<(TenantId, EntityId), (WriteSeq, SessionId)>,
+    last: DashMap<(TenantId, EntityId), Newest>,
+    reservations: DashMap<(TenantId, ReservationId), Reservation>,
+    /// Entities under pending reservations, per tenant.
+    pending: DashMap<TenantId, usize>,
+    ids: AtomicU64,
+    seed: RandomState,
 }
 
 impl Ledger {
@@ -61,21 +207,44 @@ impl Ledger {
     }
 
     /// Records that `session` saw `entities` as of write number `at`: every write to them
-    /// numbered `at` or lower is reflected in what it read.
+    /// numbered `at` or lower is reflected in what it read. An entity with another
+    /// session's pending reservation is recorded only up to just below the reservation's
+    /// number, since the reserved write may not be in the store yet.
     pub fn note_read<'a>(
         &self,
         tenant: &TenantId,
         session: &SessionId,
         entities: impl IntoIterator<Item = &'a EntityId>,
         at: WriteSeq,
+        now: Instant,
     ) {
+        // Caps first, so no two maps are locked at once.
+        let capped: Vec<(&EntityId, WriteSeq)> = entities
+            .into_iter()
+            .map(|e| {
+                let held = self.held_below(tenant, session, e, now);
+                (e, held.map_or(at, |seq| at.min(seq.saturating_sub(1))))
+            })
+            .collect();
         let mut seen = self
             .seen
             .entry((tenant.clone(), session.clone()))
             .or_default();
-        for e in entities {
+        for (e, at) in capped {
             raise(&mut seen, e, at);
         }
+    }
+
+    /// The number of another session's reservation still pending on `entity`, if any.
+    fn held_below(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entity: &EntityId,
+        now: Instant,
+    ) -> Option<WriteSeq> {
+        let n = self.last.get(&(tenant.clone(), entity.clone()))?;
+        (&n.by != session && matches!(n.state(now), WriteState::Pending { .. })).then_some(n.seq)
     }
 
     /// Records a write by `session` that took write number `seq`. The session has seen its
@@ -86,19 +255,35 @@ impl Ledger {
         session: &SessionId,
         entities: &[EntityId],
         seq: WriteSeq,
+        now: Instant,
     ) {
+        self.set_newest(tenant, session, entities, seq, &Kind::Confirmed);
+        self.note_read(tenant, session, entities, seq, now);
+    }
+
+    fn set_newest(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+        seq: WriteSeq,
+        kind: &Kind,
+    ) {
+        let newest = || Newest {
+            seq,
+            by: session.clone(),
+            kind: kind.clone(),
+        };
         for e in entities {
             self.last
                 .entry((tenant.clone(), e.clone()))
-                .and_modify(|(v, by)| {
-                    if seq > *v {
-                        *v = seq;
-                        *by = session.clone();
+                .and_modify(|n| {
+                    if seq > n.seq {
+                        *n = newest();
                     }
                 })
-                .or_insert_with(|| (seq, session.clone()));
+                .or_insert_with(newest);
         }
-        self.note_read(tenant, session, entities, seq);
     }
 
     /// The entities a write by `session` about `entities` would be stale for, sorted by
@@ -108,6 +293,7 @@ impl Ledger {
         tenant: &TenantId,
         session: &SessionId,
         entities: &[EntityId],
+        now: Instant,
     ) -> Vec<StaleWrite> {
         let Some(seen) = self.seen.get(&(tenant.clone(), session.clone())) else {
             return Vec::new();
@@ -120,12 +306,12 @@ impl Ledger {
             .filter_map(|e| {
                 let seen_at = *seen.get(e)?;
                 let last = self.last.get(&(tenant.clone(), e.clone()))?;
-                let (latest, by) = last.value();
-                (*latest > seen_at && by != session).then(|| StaleWrite {
+                (last.seq > seen_at && &last.by != session).then(|| StaleWrite {
                     entity: e.clone(),
                     seen: seen_at,
-                    latest: *latest,
-                    by: by.clone(),
+                    latest: last.seq,
+                    by: last.by.clone(),
+                    state: last.state(now),
                 })
             })
             .collect()
@@ -152,13 +338,168 @@ impl Ledger {
             .filter(|e| {
                 self.last
                     .get(&(tenant.clone(), (*e).clone()))
-                    .is_some_and(|last| &last.value().1 != session)
+                    .is_some_and(|last| &last.by != session)
             })
             .cloned()
             .collect()
     }
 
-    /// Forgets what `session` has seen. Its writes stay recorded as entities' newest.
+    /// Reserves a write by `session` about `entities`, for `ttl` from `now`. `alloc` takes
+    /// the write number (from the tenant's sequence). Returns `None`, reserving nothing, if
+    /// the tenant already has [`MAX_PENDING_PER_TENANT`] entities pending or `alloc` fails.
+    ///
+    /// Not atomic with the check that precedes it: see the module docs.
+    pub fn reserve(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+        now: Instant,
+        ttl: Duration,
+        alloc: impl FnOnce() -> Option<WriteSeq>,
+    ) -> Option<Reserved> {
+        let mut distinct = entities.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        {
+            let mut n = self.pending.entry(tenant.clone()).or_default();
+            if *n + distinct.len() > MAX_PENDING_PER_TENANT {
+                return None;
+            }
+            *n += distinct.len();
+        }
+        let Some(seq) = alloc() else {
+            self.unpend(tenant, distinct.len());
+            return None;
+        };
+        let expires = now + ttl;
+        let id = loop {
+            let id = self.next_id();
+            match self.reservations.entry((tenant.clone(), id.clone())) {
+                dashmap::Entry::Occupied(_) => continue,
+                dashmap::Entry::Vacant(v) => {
+                    v.insert(Reservation {
+                        session: session.clone(),
+                        entities: distinct.clone(),
+                        expires,
+                    });
+                    break id;
+                }
+            }
+        };
+        let kind = Kind::Reserved {
+            id: id.clone(),
+            expires,
+        };
+        self.set_newest(tenant, session, &distinct, seq, &kind);
+        self.note_read(tenant, session, &distinct, seq, now);
+        Some(Reserved { id, seq, expires })
+    }
+
+    /// Ends `session`'s reservation `id` because its write was reported. Call after the
+    /// report's write is recorded with [`Ledger::note_write`]. Reserved entities the report
+    /// left out become assumed writes. `None` if `session` holds no such reservation (a late
+    /// report); `Some(Ending::Expired)` if it had expired but was not yet removed.
+    pub fn confirm(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        now: Instant,
+    ) -> Option<Ending> {
+        let r = self.take(tenant, session, id)?;
+        Some(if now < r.expires {
+            Ending::Confirmed
+        } else {
+            Ending::Expired
+        })
+    }
+
+    /// Ends `session`'s reservation `id` because its store write failed: its entities
+    /// become assumed writes. `None` if `session` holds no such reservation;
+    /// `Some(Ending::Expired)` if it had expired but was not yet removed.
+    pub fn release(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        now: Instant,
+    ) -> Option<Ending> {
+        let r = self.take(tenant, session, id)?;
+        Some(if now < r.expires {
+            Ending::Released
+        } else {
+            Ending::Expired
+        })
+    }
+
+    /// Removes reservations that expired by `now`; their entities stay assumed writes.
+    /// Returns how many went. Lookups already treat them as expired; this frees the memory
+    /// and the tenant's pending allowance.
+    pub fn expire(&self, now: Instant) -> usize {
+        let due: Vec<(TenantId, ReservationId)> = self
+            .reservations
+            .iter()
+            .filter(|r| r.value().expires <= now)
+            .map(|r| r.key().clone())
+            .collect();
+        let mut gone = 0;
+        for key in due {
+            if let Some((_, r)) = self.reservations.remove_if(&key, |_, r| r.expires <= now) {
+                self.settle(&key.0, &key.1, &r);
+                gone += 1;
+            }
+        }
+        gone
+    }
+
+    /// Removes `session`'s reservation `id` and turns entities still showing it into
+    /// assumed writes.
+    fn take(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+    ) -> Option<Reservation> {
+        let (_, r) = self
+            .reservations
+            .remove_if(&(tenant.clone(), id.clone()), |_, r| &r.session == session)?;
+        self.settle(tenant, id, &r);
+        Some(r)
+    }
+
+    fn settle(&self, tenant: &TenantId, id: &ReservationId, r: &Reservation) {
+        for e in &r.entities {
+            if let Some(mut n) = self.last.get_mut(&(tenant.clone(), e.clone())) {
+                if matches!(&n.kind, Kind::Reserved { id: held, .. } if held == id) {
+                    n.kind = Kind::Assumed;
+                }
+            }
+        }
+        self.unpend(tenant, r.entities.len());
+    }
+
+    fn unpend(&self, tenant: &TenantId, entities: usize) {
+        if let Some(mut n) = self.pending.get_mut(tenant) {
+            *n = n.saturating_sub(entities);
+        }
+    }
+
+    fn next_id(&self) -> ReservationId {
+        let n = self.ids.fetch_add(1, Ordering::Relaxed);
+        let mut h = self.seed.build_hasher();
+        h.write_u64(n);
+        ReservationId(format!("r-{:016x}", h.finish()))
+    }
+
+    /// Entities under pending reservations in `tenant` (expired ones count until
+    /// [`Ledger::expire`] removes them).
+    pub fn pending_entities(&self, tenant: &TenantId) -> usize {
+        self.pending.get(tenant).map_or(0, |n| *n)
+    }
+
+    /// Forgets what `session` has seen. Its writes stay recorded as entities' newest, and
+    /// its reservations run to their expiry.
     pub fn forget(&self, tenant: &TenantId, session: &SessionId) {
         self.seen.remove(&(tenant.clone(), session.clone()));
     }
@@ -190,81 +531,95 @@ mod tests {
     fn e(x: &str) -> EntityId {
         EntityId::new(x).unwrap()
     }
+    fn t0() -> Instant {
+        Instant::now()
+    }
 
     #[test]
     fn a_teammates_newer_write_makes_mine_stale() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("planner"), [&e("ticket")], 0);
-        l.note_read(&t("a"), &s("coder"), [&e("ticket")], 0);
-        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1);
+        l.note_read(&t("a"), &s("planner"), [&e("ticket")], 0, t0());
+        l.note_read(&t("a"), &s("coder"), [&e("ticket")], 0, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1, t0());
         assert_eq!(
-            l.stale_writes(&t("a"), &s("coder"), &[e("ticket")]),
+            l.stale_writes(&t("a"), &s("coder"), &[e("ticket")], t0()),
             vec![StaleWrite {
                 entity: e("ticket"),
                 seen: 0,
                 latest: 1,
                 by: s("planner"),
+                state: WriteState::Confirmed,
             }]
         );
         assert!(l
-            .stale_writes(&t("a"), &s("planner"), &[e("ticket")])
+            .stale_writes(&t("a"), &s("planner"), &[e("ticket")], t0())
             .is_empty());
     }
 
     #[test]
     fn reading_again_clears_it() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("coder"), [&e("x")], 0);
-        l.note_write(&t("a"), &s("planner"), &[e("x")], 1);
-        l.note_read(&t("a"), &s("coder"), [&e("x")], 1);
-        assert!(l.stale_writes(&t("a"), &s("coder"), &[e("x")]).is_empty());
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 1, t0());
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 1, t0());
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], t0())
+            .is_empty());
     }
 
     #[test]
     fn my_own_writes_are_never_stale() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("coder"), [&e("x")], 0);
-        l.note_write(&t("a"), &s("coder"), &[e("x")], 1);
-        l.note_write(&t("a"), &s("coder"), &[e("x")], 2);
-        assert!(l.stale_writes(&t("a"), &s("coder"), &[e("x")]).is_empty());
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, t0());
+        l.note_write(&t("a"), &s("coder"), &[e("x")], 1, t0());
+        l.note_write(&t("a"), &s("coder"), &[e("x")], 2, t0());
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], t0())
+            .is_empty());
     }
 
     #[test]
     fn my_write_after_reading_theirs_is_not_stale() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("coder"), [&e("x")], 0);
-        l.note_write(&t("a"), &s("planner"), &[e("x")], 1);
-        l.note_write(&t("a"), &s("coder"), &[e("x")], 2);
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 1, t0());
+        l.note_write(&t("a"), &s("coder"), &[e("x")], 2, t0());
         // The coder's write is now the newest, and it has seen its own write.
-        assert!(l.stale_writes(&t("a"), &s("coder"), &[e("x")]).is_empty());
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], t0())
+            .is_empty());
     }
 
     #[test]
     fn unread_entities_and_unknown_sessions_are_not_checked() {
         let l = Ledger::new();
-        l.note_write(&t("a"), &s("planner"), &[e("x")], 1);
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 1, t0());
         assert!(l
-            .stale_writes(&t("a"), &s("never-read"), &[e("x")])
+            .stale_writes(&t("a"), &s("never-read"), &[e("x")], t0())
             .is_empty());
-        l.note_read(&t("a"), &s("coder"), [&e("y")], 0);
-        assert!(l.stale_writes(&t("a"), &s("coder"), &[e("x")]).is_empty());
+        l.note_read(&t("a"), &s("coder"), [&e("y")], 0, t0());
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], t0())
+            .is_empty());
     }
 
     #[test]
     fn tenants_are_independent() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("coder"), [&e("x")], 0);
-        l.note_write(&t("b"), &s("planner"), &[e("x")], 1);
-        assert!(l.stale_writes(&t("a"), &s("coder"), &[e("x")]).is_empty());
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, t0());
+        l.note_write(&t("b"), &s("planner"), &[e("x")], 1, t0());
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], t0())
+            .is_empty());
     }
 
     #[test]
     fn an_older_write_recorded_late_does_not_replace_the_newest() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("coder"), [&e("x")], 0);
-        l.note_write(&t("a"), &s("planner"), &[e("x")], 2);
-        l.note_write(&t("a"), &s("reviewer"), &[e("x")], 1);
-        let stale = l.stale_writes(&t("a"), &s("coder"), &[e("x")]);
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 2, t0());
+        l.note_write(&t("a"), &s("reviewer"), &[e("x")], 1, t0());
+        let stale = l.stale_writes(&t("a"), &s("coder"), &[e("x")], t0());
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].latest, 2);
         assert_eq!(stale[0].by, s("planner"));
@@ -273,9 +628,9 @@ mod tests {
     #[test]
     fn duplicates_are_reported_once_and_sorted() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("coder"), [&e("b"), &e("a")], 0);
-        l.note_write(&t("a"), &s("planner"), &[e("a"), e("b")], 1);
-        let stale = l.stale_writes(&t("a"), &s("coder"), &[e("b"), e("a"), e("b")]);
+        l.note_read(&t("a"), &s("coder"), [&e("b"), &e("a")], 0, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("a"), e("b")], 1, t0());
+        let stale = l.stale_writes(&t("a"), &s("coder"), &[e("b"), e("a"), e("b")], t0());
         let names: Vec<_> = stale.iter().map(|w| w.entity.clone()).collect();
         assert_eq!(names, vec![e("a"), e("b")]);
     }
@@ -283,13 +638,19 @@ mod tests {
     #[test]
     fn forget_drops_the_view_but_keeps_the_writer() {
         let l = Ledger::new();
-        l.note_read(&t("a"), &s("coder"), [&e("x")], 0);
-        l.note_write(&t("a"), &s("planner"), &[e("x")], 1);
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 1, t0());
         l.forget(&t("a"), &s("coder"));
         assert_eq!(l.sessions(), 1, "only the planner's view remains");
-        assert!(l.stale_writes(&t("a"), &s("coder"), &[e("x")]).is_empty());
-        l.note_read(&t("a"), &s("reviewer"), [&e("x")], 0);
-        assert_eq!(l.stale_writes(&t("a"), &s("reviewer"), &[e("x")]).len(), 1);
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], t0())
+            .is_empty());
+        l.note_read(&t("a"), &s("reviewer"), [&e("x")], 0, t0());
+        assert_eq!(
+            l.stale_writes(&t("a"), &s("reviewer"), &[e("x")], t0())
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -298,17 +659,17 @@ mod tests {
         let many: Vec<EntityId> = (0..=MAX_SEEN_PER_SESSION)
             .map(|i| e(&format!("e{i}")))
             .collect();
-        l.note_read(&t("a"), &s("coder"), many.iter(), 0);
+        l.note_read(&t("a"), &s("coder"), many.iter(), 0, t0());
         let last = many.last().unwrap();
-        l.note_write(&t("a"), &s("planner"), std::slice::from_ref(last), 1);
+        l.note_write(&t("a"), &s("planner"), std::slice::from_ref(last), 1, t0());
         assert!(
-            l.stale_writes(&t("a"), &s("coder"), std::slice::from_ref(last))
+            l.stale_writes(&t("a"), &s("coder"), std::slice::from_ref(last), t0())
                 .is_empty(),
             "the entity past the cap was not recorded, so it is not checked"
         );
-        l.note_write(&t("a"), &s("planner"), &[many[0].clone()], 2);
+        l.note_write(&t("a"), &s("planner"), &[many[0].clone()], 2, t0());
         assert_eq!(
-            l.stale_writes(&t("a"), &s("coder"), &[many[0].clone()])
+            l.stale_writes(&t("a"), &s("coder"), &[many[0].clone()], t0())
                 .len(),
             1
         );
@@ -317,8 +678,8 @@ mod tests {
     #[test]
     fn a_teammates_entity_this_session_never_read_is_unchecked() {
         let l = Ledger::new();
-        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1);
-        l.note_read(&t("a"), &s("coder"), [&e("policy")], 1);
+        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1, t0());
+        l.note_read(&t("a"), &s("coder"), [&e("policy")], 1, t0());
         assert_eq!(
             l.unchecked(&t("a"), &s("coder"), &[e("ticket")]),
             vec![e("ticket")]
@@ -329,15 +690,15 @@ mod tests {
             vec![e("ticket")]
         );
         assert!(l
-            .stale_writes(&t("a"), &s("coder"), &[e("ticket")])
+            .stale_writes(&t("a"), &s("coder"), &[e("ticket")], t0())
             .is_empty());
     }
 
     #[test]
     fn read_own_and_new_entities_are_checked() {
         let l = Ledger::new();
-        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1);
-        l.note_read(&t("a"), &s("coder"), [&e("ticket")], 0);
+        l.note_write(&t("a"), &s("planner"), &[e("ticket")], 1, t0());
+        l.note_read(&t("a"), &s("coder"), [&e("ticket")], 0, t0());
         // Read (even an old version): the stale check covers it.
         assert!(l.unchecked(&t("a"), &s("coder"), &[e("ticket")]).is_empty());
         // Its own write: seen.
@@ -353,7 +714,7 @@ mod tests {
     #[test]
     fn unchecked_entities_are_listed_once_and_sorted() {
         let l = Ledger::new();
-        l.note_write(&t("a"), &s("planner"), &[e("b"), e("a")], 1);
+        l.note_write(&t("a"), &s("planner"), &[e("b"), e("a")], 1, t0());
         assert_eq!(
             l.unchecked(&t("a"), &s("coder"), &[e("b"), e("a"), e("b")]),
             vec![e("a"), e("b")]
@@ -366,9 +727,9 @@ mod tests {
         let many: Vec<EntityId> = (0..MAX_SEEN_PER_SESSION)
             .map(|i| e(&format!("x{i}")))
             .collect();
-        l.note_read(&t("a"), &s("coder"), many.iter(), 0);
-        l.note_write(&t("a"), &s("planner"), &[e("late")], 1);
-        l.note_read(&t("a"), &s("coder"), [&e("late")], 1);
+        l.note_read(&t("a"), &s("coder"), many.iter(), 0, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("late")], 1, t0());
+        l.note_read(&t("a"), &s("coder"), [&e("late")], 1, t0());
         assert_eq!(
             l.unchecked(&t("a"), &s("coder"), &[e("late")]),
             vec![e("late")]
@@ -381,10 +742,314 @@ mod tests {
         let many: Vec<EntityId> = (0..MAX_SEEN_PER_SESSION)
             .map(|i| e(&format!("x{i}")))
             .collect();
-        l.note_read(&t("a"), &s("coder"), many.iter(), 0);
+        l.note_read(&t("a"), &s("coder"), many.iter(), 0, t0());
         // The view is full, so this write is not recorded as seen; the coder is still its
         // newest writer, so there is no teammate's change to lose.
-        l.note_write(&t("a"), &s("coder"), &[e("mine")], 1);
+        l.note_write(&t("a"), &s("coder"), &[e("mine")], 1, t0());
         assert!(l.unchecked(&t("a"), &s("coder"), &[e("mine")]).is_empty());
+    }
+
+    const TTL: Duration = Duration::from_secs(30);
+
+    fn reserve(
+        l: &Ledger,
+        who: &str,
+        entities: &[EntityId],
+        seq: WriteSeq,
+        now: Instant,
+    ) -> Reserved {
+        l.reserve(&t("a"), &s(who), entities, now, TTL, || Some(seq))
+            .unwrap()
+    }
+
+    fn state_for(l: &Ledger, reader: &str, entity: &str, now: Instant) -> Option<WriteState> {
+        l.stale_writes(&t("a"), &s(reader), &[e(entity)], now)
+            .first()
+            .map(|w| w.state)
+    }
+
+    #[test]
+    fn a_reserved_write_is_found_pending_by_another_sessions_check() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        l.note_read(&t("a"), &s("planner"), [&e("x")], 0, now);
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        assert_eq!(r.seq, 1);
+        assert_eq!(r.expires, now + TTL);
+        let later = now + Duration::from_secs(10);
+        assert_eq!(
+            l.stale_writes(&t("a"), &s("coder"), &[e("x")], later),
+            vec![StaleWrite {
+                entity: e("x"),
+                seen: 0,
+                latest: 1,
+                by: s("planner"),
+                state: WriteState::Pending {
+                    expires_in: Duration::from_secs(20)
+                },
+            }]
+        );
+        assert!(
+            l.stale_writes(&t("a"), &s("planner"), &[e("x")], later)
+                .is_empty(),
+            "never stale against its own reservation"
+        );
+        assert_eq!(l.pending_entities(&t("a")), 1);
+    }
+
+    #[test]
+    fn reads_of_a_pending_entity_are_held_below_the_reservation() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        let r = reserve(&l, "planner", &[e("x")], 5, now);
+        // The coder reads the store again before the write lands, at a later number.
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 7, now);
+        let stale = l.stale_writes(&t("a"), &s("coder"), &[e("x")], now);
+        assert_eq!(
+            stale.len(),
+            1,
+            "still stale: the read may predate the write"
+        );
+        assert_eq!(stale[0].seen, 4);
+        // The reserving session's own reads are not held back.
+        l.note_read(&t("a"), &s("planner"), [&e("y")], 7, now);
+        l.note_read(&t("a"), &s("planner"), [&e("x")], 7, now);
+        // Once reported, a new read clears it.
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 8, now);
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, now),
+            Some(Ending::Confirmed)
+        );
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 8, now);
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], now)
+            .is_empty());
+        assert_eq!(l.pending_entities(&t("a")), 0);
+    }
+
+    #[test]
+    fn a_released_reservation_is_an_assumed_write_and_reads_are_no_longer_held() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        assert_eq!(
+            l.release(&t("a"), &s("planner"), &r.id, now),
+            Some(Ending::Released)
+        );
+        assert_eq!(state_for(&l, "coder", "x", now), Some(WriteState::Assumed));
+        assert_eq!(l.pending_entities(&t("a")), 0);
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 1, now);
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], now)
+            .is_empty());
+        // Releasing again, or a report naming it, finds nothing.
+        assert_eq!(l.release(&t("a"), &s("planner"), &r.id, now), None);
+        assert_eq!(l.confirm(&t("a"), &s("planner"), &r.id, now), None);
+    }
+
+    #[test]
+    fn expiry_is_judged_on_lookup_and_expire_only_removes_the_records() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        let just_before = now + TTL - Duration::from_millis(1);
+        assert!(matches!(
+            state_for(&l, "coder", "x", just_before),
+            Some(WriteState::Pending { .. })
+        ));
+        let at = now + TTL;
+        assert_eq!(state_for(&l, "coder", "x", at), Some(WriteState::Assumed));
+        // Past expiry, reads are not held back any more.
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 1, at);
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], at)
+            .is_empty());
+        assert_eq!(l.expire(just_before), 0);
+        assert_eq!(l.expire(at), 1);
+        assert_eq!(l.pending_entities(&t("a")), 0);
+        assert_eq!(l.confirm(&t("a"), &s("planner"), &r.id, at), None, "late");
+    }
+
+    #[test]
+    fn a_report_after_expiry_but_before_removal_ends_it_as_expired() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        let late = now + TTL;
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 2, late);
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, late),
+            Some(Ending::Expired)
+        );
+        let r = reserve(&l, "planner", &[e("y")], 3, now);
+        assert_eq!(
+            l.release(&t("a"), &s("planner"), &r.id, late),
+            Some(Ending::Expired)
+        );
+    }
+
+    #[test]
+    fn a_late_report_turns_an_assumed_write_into_a_confirmed_one() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        l.expire(now + TTL);
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 2, now + TTL);
+        assert_eq!(l.confirm(&t("a"), &s("planner"), &r.id, now + TTL), None);
+        let stale = l.stale_writes(&t("a"), &s("coder"), &[e("x")], now + TTL);
+        assert_eq!(stale[0].latest, 2);
+        assert_eq!(stale[0].state, WriteState::Confirmed);
+    }
+
+    #[test]
+    fn reserved_entities_the_report_leaves_out_become_assumed() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x"), &e("y")], 0, now);
+        let r = reserve(&l, "planner", &[e("y"), e("x"), e("y")], 1, now);
+        assert_eq!(l.pending_entities(&t("a")), 2, "distinct entities");
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 2, now);
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, now),
+            Some(Ending::Confirmed)
+        );
+        assert_eq!(
+            state_for(&l, "coder", "x", now),
+            Some(WriteState::Confirmed)
+        );
+        assert_eq!(state_for(&l, "coder", "y", now), Some(WriteState::Assumed));
+        assert_eq!(l.pending_entities(&t("a")), 0);
+    }
+
+    #[test]
+    fn only_the_reserving_session_can_end_a_reservation() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        assert_eq!(l.release(&t("a"), &s("coder"), &r.id, now), None);
+        assert_eq!(l.confirm(&t("a"), &s("coder"), &r.id, now), None);
+        assert_eq!(
+            l.release(&t("b"), &s("planner"), &r.id, now),
+            None,
+            "other tenant"
+        );
+        assert!(matches!(
+            state_for(&l, "coder", "x", now),
+            Some(WriteState::Pending { .. })
+        ));
+    }
+
+    #[test]
+    fn forgetting_the_session_leaves_its_reservation_to_expire() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        l.forget(&t("a"), &s("planner"));
+        assert!(matches!(
+            state_for(&l, "coder", "x", now),
+            Some(WriteState::Pending { .. })
+        ));
+        assert_eq!(
+            l.release(&t("a"), &s("planner"), &r.id, now),
+            Some(Ending::Released)
+        );
+    }
+
+    #[test]
+    fn an_older_reservation_does_not_replace_a_newer_write() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        l.note_write(&t("a"), &s("reviewer"), &[e("x")], 5, now);
+        let r = reserve(&l, "planner", &[e("x")], 3, now);
+        assert_eq!(
+            state_for(&l, "coder", "x", now),
+            Some(WriteState::Confirmed)
+        );
+        l.release(&t("a"), &s("planner"), &r.id, now);
+        let stale = l.stale_writes(&t("a"), &s("coder"), &[e("x")], now);
+        assert_eq!(
+            (stale[0].latest, stale[0].state),
+            (5, WriteState::Confirmed)
+        );
+        assert_eq!(stale[0].by, s("reviewer"));
+    }
+
+    #[test]
+    fn a_newer_reservation_of_the_same_entity_is_not_ended_by_the_older_one() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        let first = reserve(&l, "planner", &[e("x")], 1, now);
+        let _second = reserve(&l, "planner", &[e("x")], 2, now);
+        l.release(&t("a"), &s("planner"), &first.id, now);
+        assert!(matches!(
+            state_for(&l, "coder", "x", now),
+            Some(WriteState::Pending { .. })
+        ));
+    }
+
+    #[test]
+    fn the_pending_allowance_is_bounded_per_tenant() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        let many: Vec<EntityId> = (0..MAX_PENDING_PER_TENANT)
+            .map(|i| e(&format!("e{i}")))
+            .collect();
+        let r = reserve(&l, "planner", &many, 1, now);
+        let mut called = false;
+        let over = l.reserve(&t("a"), &s("coder"), &[e("one-more")], now, TTL, || {
+            called = true;
+            Some(2)
+        });
+        assert!(over.is_none());
+        assert!(!called, "no write number taken when refused");
+        assert!(
+            l.reserve(&t("b"), &s("coder"), &[e("one-more")], now, TTL, || Some(1))
+                .is_some(),
+            "per tenant"
+        );
+        l.release(&t("a"), &s("planner"), &r.id, now);
+        assert!(l
+            .reserve(&t("a"), &s("coder"), &[e("one-more")], now, TTL, || Some(3))
+            .is_some());
+    }
+
+    #[test]
+    fn a_failed_alloc_reserves_nothing() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
+        assert!(l
+            .reserve(&t("a"), &s("planner"), &[e("x")], now, TTL, || None)
+            .is_none());
+        assert_eq!(l.pending_entities(&t("a")), 0);
+        assert!(l
+            .stale_writes(&t("a"), &s("coder"), &[e("x")], now)
+            .is_empty());
+    }
+
+    #[test]
+    fn reservation_ids_are_distinct_and_valid() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        let ids: std::collections::HashSet<ReservationId> = (0..1000)
+            .map(|i| reserve(&l, "planner", &[e(&format!("x{i}"))], i + 1, now).id)
+            .collect();
+        assert_eq!(ids.len(), 1000);
+        for id in &ids {
+            assert_eq!(ReservationId::new(id.as_str()).as_ref(), Ok(id));
+        }
+        assert!(ReservationId::new("").is_err());
+        assert!(ReservationId::new("r".repeat(MAX_RESERVATION_ID)).is_ok());
+        assert!(ReservationId::new("r".repeat(MAX_RESERVATION_ID + 1)).is_err());
+        assert!(ReservationId::new("r-\n").is_err());
     }
 }

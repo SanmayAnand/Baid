@@ -104,8 +104,11 @@ wrapper's report confirms the reservation. This ADR covers wrapper mode only.
   was lost. Assumed writes stay visible:
   - findings against them carry `assumed: true`, so shadow mode reports a stale write
     against an assumed write as such, in the response, the SDK's warning and BAiD's log;
-  - `/metrics` counts reservations by how they ended (`confirmed`, `released`, `expired`)
-    and counts late reports, names fixed in C7;
+  - `/metrics` counts reservations by how they ended
+    (`baid_reservations_ended_total{ending="confirmed|released|expired"}`) and counts late
+    reports (`baid_late_reports_total`), along with reservations made
+    (`baid_reservations_total`) and checks that could not reserve
+    (`baid_reservations_skipped_total`);
   - a late report turns the assumed write into a confirmed one with a new write number.
 - **Timeout.** `reservation_ttl` is a per-tenant setting in `baid.toml`, default `30s`,
   bounded to `1s` to `10m` like the other durations there.

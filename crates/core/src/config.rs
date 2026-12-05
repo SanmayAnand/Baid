@@ -163,6 +163,10 @@ pub struct TenantConfig {
     /// What BAiD does about stale writes between sessions (ADR-012). Default: report them.
     #[serde(default)]
     pub guard: GuardMode,
+    /// How long a store wrapper's reservation (ADR-017) lasts if its write is neither
+    /// reported nor released. 1s to 10m.
+    #[serde(default = "defaults::reservation_ttl")]
+    pub reservation_ttl: HumanDuration,
 }
 
 /// What BAiD does when a session writes about an entity another session changed after
@@ -221,6 +225,9 @@ mod defaults {
         HumanDuration::secs(300)
     }
     pub fn stale_if_error() -> HumanDuration {
+        HumanDuration::secs(30)
+    }
+    pub fn reservation_ttl() -> HumanDuration {
         HumanDuration::secs(30)
     }
     pub fn tokenizer() -> String {
@@ -355,6 +362,12 @@ impl Config {
                     && t.backend_timeout.get() <= Duration::from_secs(60),
                 format!("{p}.backend_timeout"),
                 "must be between 10ms and 60s",
+            );
+            is.check(
+                t.reservation_ttl.get() >= Duration::from_secs(1)
+                    && t.reservation_ttl.get() <= Duration::from_secs(600),
+                format!("{p}.reservation_ttl"),
+                "must be between 1s and 10m",
             );
             is.check(
                 t.ram_bytes >= ByteSize::mib(1),
@@ -548,6 +561,25 @@ adapter_url = "s3://memories"
         assert_eq!(fields(&c), ["tenants[acme].stale_if_error"], "over the ttl");
         c.tenants[0].stale_if_error = HumanDuration::secs(0);
         assert!(fields(&c).is_empty(), "0 turns it off");
+    }
+
+    #[test]
+    fn reservation_ttl_defaults_to_30s_and_is_bounded() {
+        let mut c = parse(EXAMPLE);
+        assert_eq!(c.tenants[0].reservation_ttl, HumanDuration::secs(30));
+        for ok in [HumanDuration::secs(1), HumanDuration::secs(600)] {
+            c.tenants[0].reservation_ttl = ok;
+            assert!(fields(&c).is_empty(), "{ok} is in range");
+        }
+        for bad in [HumanDuration::millis(999), HumanDuration::secs(601)] {
+            c.tenants[0].reservation_ttl = bad;
+            assert_eq!(fields(&c), ["tenants[acme].reservation_ttl"], "{bad}");
+        }
+        let parsed = parse(&EXAMPLE.replace(
+            "tokenizer = \"cl100k_base\"",
+            "tokenizer = \"cl100k_base\"\nreservation_ttl = \"2m\"",
+        ));
+        assert_eq!(parsed.tenants[0].reservation_ttl, HumanDuration::secs(120));
     }
 
     #[test]

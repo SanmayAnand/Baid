@@ -83,13 +83,24 @@ impl Wrapper<'_> {
     }
 
     fn check(&self, entities: &[&str], based_on: &[&str]) -> Result<Checked, ApiError> {
-        self.e
-            .ledger_check(self.t, &self.session, &ents(entities), &ents(based_on))
+        self.e.ledger_check(
+            self.t,
+            &self.session,
+            &ents(entities),
+            &ents(based_on),
+            false,
+        )
     }
 
     async fn written(&self, entities: &[&str], based_on: &[&str]) {
         self.e
-            .ledger_written(self.t, &self.session, &ents(entities), &ents(based_on))
+            .ledger_written(
+                self.t,
+                &self.session,
+                &ents(entities),
+                &ents(based_on),
+                None,
+            )
             .await
             .unwrap();
     }
@@ -365,13 +376,17 @@ async fn reports_outside_the_limits_are_invalid() {
     e.ledger_read(&t, &s, &many(MAX_LEDGER_READ_ENTITIES))
         .unwrap();
 
-    assert!(invalid(e.ledger_check(&t, &s, &[], &[]).map(drop)));
-    assert!(invalid(e.ledger_check(&t, &s, &many(65), &[]).map(drop)));
+    assert!(invalid(e.ledger_check(&t, &s, &[], &[], false).map(drop)));
     assert!(invalid(
-        e.ledger_check(&t, &s, &many(1), &many(65)).map(drop)
+        e.ledger_check(&t, &s, &many(65), &[], true).map(drop)
     ));
-    assert!(invalid(e.ledger_written(&t, &s, &[], &[]).await));
-    assert!(invalid(e.ledger_written(&t, &s, &many(1), &many(65)).await));
+    assert!(invalid(
+        e.ledger_check(&t, &s, &many(1), &many(65), false).map(drop)
+    ));
+    assert!(invalid(e.ledger_written(&t, &s, &[], &[], None).await));
+    assert!(invalid(
+        e.ledger_written(&t, &s, &many(1), &many(65), None).await
+    ));
     assert_eq!(
         e.sessions().last_write(&t.id, &s),
         0,
