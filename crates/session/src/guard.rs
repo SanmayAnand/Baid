@@ -26,6 +26,10 @@
 //! caller's `now` on every lookup; [`Ledger::expire`] only removes the records and counts
 //! them.
 //!
+//! Ended reservations are remembered for a while ([`ENDED_KEPT_FOR_TTLS`] times their ttl,
+//! at most [`MAX_ENDED_PER_TENANT`] per tenant), so a report retried after its answer was
+//! lost is recognised as a duplicate ([`Report::Duplicate`]) instead of a late report.
+//!
 //! The ledger does not make a check and a reservation atomic by itself: the caller holds
 //! one lock per tenant around the check and [`Ledger::reserve`], and around taking a read's
 //! write number and [`Ledger::note_read`].
@@ -43,7 +47,7 @@
 //!   new ones, so later writes about them are not checked.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +66,14 @@ pub const MAX_PENDING_PER_TENANT: usize = 4096;
 
 /// Longest reservation id accepted from a client.
 pub const MAX_RESERVATION_ID: usize = 64;
+
+/// Ended reservations are remembered for this many times their ttl after they end, so a
+/// retried report is recognised as a duplicate.
+pub const ENDED_KEPT_FOR_TTLS: u32 = 2;
+
+/// Most ended reservations remembered per tenant. Past this the oldest is forgotten early,
+/// and a retried report for it counts as late, as for an unknown reservation.
+pub const MAX_ENDED_PER_TENANT: usize = 16_384;
 
 /// A reservation's id: chosen by BAiD, opaque to clients.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -141,6 +153,23 @@ pub struct Reserved {
     pub expires: Instant,
 }
 
+/// What a write report naming a reservation found ([`Ledger::confirm`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    /// The reservation was pending: the report confirmed and ended it.
+    Confirmed,
+    /// A late report: the reservation had ended without a report (released or expired), or
+    /// is not known to this session (never made, made by another session, forgotten, or
+    /// lost in a restart). `ended` is `Some(Ending::Expired)` when the reservation had
+    /// expired but was still recorded, so this report is what ended it.
+    Late {
+        /// How this report ended the reservation, if it did.
+        ended: Option<Ending>,
+    },
+    /// This session already reported this reservation: a retried report.
+    Duplicate,
+}
+
 /// How a reservation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -186,6 +215,51 @@ struct Reservation {
     /// Distinct, sorted.
     entities: Vec<EntityId>,
     expires: Instant,
+    ttl: Duration,
+}
+
+/// A reservation that ended, remembered until `until`.
+#[derive(Debug)]
+struct Ended {
+    session: SessionId,
+    /// A report for it was recorded, on time or late.
+    reported: bool,
+    until: Instant,
+}
+
+/// One tenant's recently ended reservations.
+#[derive(Debug, Default)]
+struct EndedLog {
+    by_id: HashMap<ReservationId, Ended>,
+    /// Ids in the order they ended: the oldest go first, by time or by the size cap.
+    order: VecDeque<ReservationId>,
+}
+
+impl EndedLog {
+    fn insert(&mut self, id: ReservationId, ended: Ended, now: Instant) {
+        self.prune(now);
+        while self.order.len() >= MAX_ENDED_PER_TENANT {
+            if let Some(old) = self.order.pop_front() {
+                self.by_id.remove(&old);
+            }
+        }
+        if self.by_id.insert(id.clone(), ended).is_none() {
+            self.order.push_back(id);
+        }
+    }
+
+    /// Drops the oldest records while they are past their time. A record behind one still
+    /// kept may outlive its time a little; lookups check it.
+    fn prune(&mut self, now: Instant) {
+        while let Some(id) = self.order.front() {
+            if self.by_id.get(id).is_some_and(|e| e.until > now) {
+                break;
+            }
+            if let Some(id) = self.order.pop_front() {
+                self.by_id.remove(&id);
+            }
+        }
+    }
 }
 
 /// What each session has seen, who wrote each entity last, and the pending reservations.
@@ -196,6 +270,8 @@ pub struct Ledger {
     reservations: DashMap<(TenantId, ReservationId), Reservation>,
     /// Entities under pending reservations, per tenant.
     pending: DashMap<TenantId, usize>,
+    /// Recently ended reservations, per tenant.
+    ended: DashMap<TenantId, EndedLog>,
     ids: AtomicU64,
     seed: RandomState,
 }
@@ -382,6 +458,7 @@ impl Ledger {
                         session: session.clone(),
                         entities: distinct.clone(),
                         expires,
+                        ttl,
                     });
                     break id;
                 }
@@ -397,21 +474,54 @@ impl Ledger {
     }
 
     /// Ends `session`'s reservation `id` because its write was reported. Call after the
-    /// report's write is recorded with [`Ledger::note_write`]. Reserved entities the report
-    /// left out become assumed writes. `None` if `session` holds no such reservation (a late
-    /// report); `Some(Ending::Expired)` if it had expired but was not yet removed.
+    /// report's write is recorded with [`Ledger::note_write`], unless
+    /// [`Ledger::already_reported`] says it is a retry. Reserved entities the report left
+    /// out become assumed writes. See [`Report`] for what the report can find.
     pub fn confirm(
         &self,
         tenant: &TenantId,
         session: &SessionId,
         id: &ReservationId,
         now: Instant,
-    ) -> Option<Ending> {
-        let r = self.take(tenant, session, id)?;
-        Some(if now < r.expires {
-            Ending::Confirmed
-        } else {
-            Ending::Expired
+    ) -> Report {
+        if let Some(r) = self.take(tenant, session, id) {
+            self.log_ended(tenant, id, &r, true, now);
+            return if now < r.expires {
+                Report::Confirmed
+            } else {
+                Report::Late {
+                    ended: Some(Ending::Expired),
+                }
+            };
+        }
+        let Some(mut log) = self.ended.get_mut(tenant) else {
+            return Report::Late { ended: None };
+        };
+        match log.by_id.get_mut(id) {
+            Some(e) if &e.session == session && e.until > now => {
+                if std::mem::replace(&mut e.reported, true) {
+                    Report::Duplicate
+                } else {
+                    Report::Late { ended: None }
+                }
+            }
+            _ => Report::Late { ended: None },
+        }
+    }
+
+    /// True if `session` already reported its reservation `id`, recently enough to be
+    /// remembered: a report naming it again is a retry and records nothing new.
+    pub fn already_reported(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        now: Instant,
+    ) -> bool {
+        self.ended.get(tenant).is_some_and(|log| {
+            log.by_id
+                .get(id)
+                .is_some_and(|e| &e.session == session && e.reported && e.until > now)
         })
     }
 
@@ -426,6 +536,7 @@ impl Ledger {
         now: Instant,
     ) -> Option<Ending> {
         let r = self.take(tenant, session, id)?;
+        self.log_ended(tenant, id, &r, false, now);
         Some(if now < r.expires {
             Ending::Released
         } else {
@@ -435,7 +546,7 @@ impl Ledger {
 
     /// Removes reservations that expired by `now`; their entities stay assumed writes.
     /// Returns how many went. Lookups already treat them as expired; this frees the memory
-    /// and the tenant's pending allowance.
+    /// and the tenant's pending allowance. Also forgets ended reservations past their time.
     pub fn expire(&self, now: Instant) -> usize {
         let due: Vec<(TenantId, ReservationId)> = self
             .reservations
@@ -447,9 +558,14 @@ impl Ledger {
         for key in due {
             if let Some((_, r)) = self.reservations.remove_if(&key, |_, r| r.expires <= now) {
                 self.settle(&key.0, &key.1, &r);
+                self.log_ended(&key.0, &key.1, &r, false, now);
                 gone += 1;
             }
         }
+        self.ended.retain(|_, log| {
+            log.prune(now);
+            !log.order.is_empty()
+        });
         gone
     }
 
@@ -466,6 +582,28 @@ impl Ledger {
             .remove_if(&(tenant.clone(), id.clone()), |_, r| &r.session == session)?;
         self.settle(tenant, id, &r);
         Some(r)
+    }
+
+    /// Remembers an ended reservation for [`ENDED_KEPT_FOR_TTLS`] times its ttl after it
+    /// ended (at `now`, or at its expiry if that came first).
+    fn log_ended(
+        &self,
+        tenant: &TenantId,
+        id: &ReservationId,
+        r: &Reservation,
+        reported: bool,
+        now: Instant,
+    ) {
+        let ended_at = now.min(r.expires);
+        let ended = Ended {
+            session: r.session.clone(),
+            reported,
+            until: ended_at + r.ttl * ENDED_KEPT_FOR_TTLS,
+        };
+        self.ended
+            .entry(tenant.clone())
+            .or_default()
+            .insert(id.clone(), ended, now);
     }
 
     fn settle(&self, tenant: &TenantId, id: &ReservationId, r: &Reservation) {
@@ -820,7 +958,7 @@ mod tests {
         l.note_write(&t("a"), &s("planner"), &[e("x")], 8, now);
         assert_eq!(
             l.confirm(&t("a"), &s("planner"), &r.id, now),
-            Some(Ending::Confirmed)
+            Report::Confirmed
         );
         l.note_read(&t("a"), &s("coder"), [&e("x")], 8, now);
         assert!(l
@@ -847,7 +985,10 @@ mod tests {
             .is_empty());
         // Releasing again, or a report naming it, finds nothing.
         assert_eq!(l.release(&t("a"), &s("planner"), &r.id, now), None);
-        assert_eq!(l.confirm(&t("a"), &s("planner"), &r.id, now), None);
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, now),
+            Report::Late { ended: None }
+        );
     }
 
     #[test]
@@ -871,7 +1012,10 @@ mod tests {
         assert_eq!(l.expire(just_before), 0);
         assert_eq!(l.expire(at), 1);
         assert_eq!(l.pending_entities(&t("a")), 0);
-        assert_eq!(l.confirm(&t("a"), &s("planner"), &r.id, at), None, "late");
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, at),
+            Report::Late { ended: None }
+        );
     }
 
     #[test]
@@ -883,7 +1027,9 @@ mod tests {
         l.note_write(&t("a"), &s("planner"), &[e("x")], 2, late);
         assert_eq!(
             l.confirm(&t("a"), &s("planner"), &r.id, late),
-            Some(Ending::Expired)
+            Report::Late {
+                ended: Some(Ending::Expired)
+            }
         );
         let r = reserve(&l, "planner", &[e("y")], 3, now);
         assert_eq!(
@@ -900,7 +1046,10 @@ mod tests {
         let r = reserve(&l, "planner", &[e("x")], 1, now);
         l.expire(now + TTL);
         l.note_write(&t("a"), &s("planner"), &[e("x")], 2, now + TTL);
-        assert_eq!(l.confirm(&t("a"), &s("planner"), &r.id, now + TTL), None);
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, now + TTL),
+            Report::Late { ended: None }
+        );
         let stale = l.stale_writes(&t("a"), &s("coder"), &[e("x")], now + TTL);
         assert_eq!(stale[0].latest, 2);
         assert_eq!(stale[0].state, WriteState::Confirmed);
@@ -916,7 +1065,7 @@ mod tests {
         l.note_write(&t("a"), &s("planner"), &[e("x")], 2, now);
         assert_eq!(
             l.confirm(&t("a"), &s("planner"), &r.id, now),
-            Some(Ending::Confirmed)
+            Report::Confirmed
         );
         assert_eq!(
             state_for(&l, "coder", "x", now),
@@ -933,7 +1082,10 @@ mod tests {
         l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
         let r = reserve(&l, "planner", &[e("x")], 1, now);
         assert_eq!(l.release(&t("a"), &s("coder"), &r.id, now), None);
-        assert_eq!(l.confirm(&t("a"), &s("coder"), &r.id, now), None);
+        assert_eq!(
+            l.confirm(&t("a"), &s("coder"), &r.id, now),
+            Report::Late { ended: None }
+        );
         assert_eq!(
             l.release(&t("b"), &s("planner"), &r.id, now),
             None,
@@ -1051,5 +1203,107 @@ mod tests {
         assert!(ReservationId::new("r".repeat(MAX_RESERVATION_ID)).is_ok());
         assert!(ReservationId::new("r".repeat(MAX_RESERVATION_ID + 1)).is_err());
         assert!(ReservationId::new("r-\n").is_err());
+    }
+
+    #[test]
+    fn a_retried_report_is_a_duplicate_while_the_reservation_is_remembered() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        assert!(!l.already_reported(&t("a"), &s("planner"), &r.id, now));
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, now),
+            Report::Confirmed
+        );
+        let kept = now + TTL * ENDED_KEPT_FOR_TTLS;
+        let just_before = kept - Duration::from_millis(1);
+        assert!(l.already_reported(&t("a"), &s("planner"), &r.id, just_before));
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, just_before),
+            Report::Duplicate
+        );
+        // Not for another session or tenant.
+        assert!(!l.already_reported(&t("a"), &s("coder"), &r.id, now));
+        assert_eq!(
+            l.confirm(&t("a"), &s("coder"), &r.id, now),
+            Report::Late { ended: None }
+        );
+        assert!(!l.already_reported(&t("b"), &s("planner"), &r.id, now));
+        // Forgotten after its time: a report then is late, as for an unknown reservation.
+        assert!(!l.already_reported(&t("a"), &s("planner"), &r.id, kept));
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, kept),
+            Report::Late { ended: None }
+        );
+        l.expire(kept);
+        assert!(l.ended.is_empty(), "pruned");
+    }
+
+    #[test]
+    fn a_report_after_expiry_is_late_once_and_then_a_duplicate() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        assert_eq!(l.expire(now + TTL), 1);
+        assert!(!l.already_reported(&t("a"), &s("planner"), &r.id, now + TTL));
+        let later = now + TTL + Duration::from_secs(5);
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, later),
+            Report::Late { ended: None },
+            "the reservation was assumed: the first report is late"
+        );
+        assert!(l.already_reported(&t("a"), &s("planner"), &r.id, later));
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, later),
+            Report::Duplicate
+        );
+        // Kept from the expiry, not from the housekeeping that removed it.
+        let r = reserve(&l, "planner", &[e("y")], 2, now);
+        l.expire(now + TTL * 2);
+        let kept = now + TTL + TTL * ENDED_KEPT_FOR_TTLS;
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, kept),
+            Report::Late { ended: None }
+        );
+        assert!(!l.already_reported(&t("a"), &s("planner"), &r.id, kept));
+    }
+
+    #[test]
+    fn a_released_reservation_reported_after_all_is_late_then_a_duplicate() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        let r = reserve(&l, "planner", &[e("x")], 1, now);
+        l.release(&t("a"), &s("planner"), &r.id, now);
+        assert!(!l.already_reported(&t("a"), &s("planner"), &r.id, now));
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, now),
+            Report::Late { ended: None }
+        );
+        assert_eq!(
+            l.confirm(&t("a"), &s("planner"), &r.id, now),
+            Report::Duplicate
+        );
+    }
+
+    #[test]
+    fn the_ended_record_is_bounded_per_tenant() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        let mut ids = Vec::new();
+        for i in 0..=MAX_ENDED_PER_TENANT {
+            let r = reserve(&l, "planner", &[e("x")], i as WriteSeq + 1, now);
+            l.confirm(&t("a"), &s("planner"), &r.id, now);
+            ids.push(r.id);
+        }
+        let log = l.ended.get(&t("a")).unwrap();
+        assert_eq!(log.order.len(), MAX_ENDED_PER_TENANT);
+        assert_eq!(log.by_id.len(), MAX_ENDED_PER_TENANT);
+        drop(log);
+        assert!(
+            !l.already_reported(&t("a"), &s("planner"), &ids[0], now),
+            "the oldest went first"
+        );
+        assert!(l.already_reported(&t("a"), &s("planner"), &ids[1], now));
+        assert!(l.already_reported(&t("a"), &s("planner"), ids.last().unwrap(), now));
     }
 }

@@ -61,21 +61,10 @@ impl EntityIndex {
     pub fn references(&self) -> usize {
         self.keys.iter().map(|e| e.value().len()).sum()
     }
-}
 
-#[async_trait]
-impl Invalidator for EntityIndex {
-    fn register(&self, key: &Key, entities: &[EntityId]) {
-        let tenant = key.tenant();
-        for e in entities {
-            let mut keys = self.keys.entry((tenant.clone(), e.clone())).or_default();
-            if keys.len() < Self::MAX_KEYS_PER_ENTITY || keys.contains(key) {
-                keys.insert(key.clone());
-            }
-        }
-    }
-
-    async fn on_write(&self, tenant: &TenantId, entities: &[EntityId]) -> InvalidationReport {
+    /// Evicts every key that depends on `entities` ([`Invalidator::on_write`], callable
+    /// without an executor).
+    pub fn evict(&self, tenant: &TenantId, entities: &[EntityId]) -> InvalidationReport {
         let mut distinct: Vec<&EntityId> = entities.iter().collect();
         distinct.sort_unstable();
         distinct.dedup();
@@ -91,6 +80,23 @@ impl Invalidator for EntityIndex {
             entities: distinct.len(),
             keys_evicted,
         }
+    }
+}
+
+#[async_trait]
+impl Invalidator for EntityIndex {
+    fn register(&self, key: &Key, entities: &[EntityId]) {
+        let tenant = key.tenant();
+        for e in entities {
+            let mut keys = self.keys.entry((tenant.clone(), e.clone())).or_default();
+            if keys.len() < Self::MAX_KEYS_PER_ENTITY || keys.contains(key) {
+                keys.insert(key.clone());
+            }
+        }
+    }
+
+    async fn on_write(&self, tenant: &TenantId, entities: &[EntityId]) -> InvalidationReport {
+        self.evict(tenant, entities)
     }
 }
 

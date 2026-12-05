@@ -12,8 +12,8 @@ use dashmap::DashMap;
 pub mod guard;
 
 pub use guard::{
-    Ending, Ledger, ReservationId, Reserved, StaleWrite, WriteState, MAX_PENDING_PER_TENANT,
-    MAX_RESERVATION_ID, MAX_SEEN_PER_SESSION,
+    Ending, Ledger, Report, ReservationId, Reserved, StaleWrite, WriteState, ENDED_KEPT_FOR_TTLS,
+    MAX_ENDED_PER_TENANT, MAX_PENDING_PER_TENANT, MAX_RESERVATION_ID, MAX_SEEN_PER_SESSION,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -138,8 +138,20 @@ impl Sessions {
         session: &SessionId,
         id: &ReservationId,
         now: Instant,
-    ) -> Option<Ending> {
+    ) -> Report {
         self.guard.confirm(tenant, session, id, now)
+    }
+
+    /// True if the session already reported its reservation `id` (see
+    /// [`Ledger::already_reported`]).
+    pub fn already_reported(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        now: Instant,
+    ) -> bool {
+        self.guard.already_reported(tenant, session, id, now)
     }
 
     /// Ends the session's reservation because its store write failed (see
@@ -154,7 +166,8 @@ impl Sessions {
         self.guard.release(tenant, session, id, now)
     }
 
-    /// Removes reservations that expired by `now` (see [`Ledger::expire`]).
+    /// Removes reservations that expired by `now`, and forgets ended ones past their time
+    /// (see [`Ledger::expire`]).
     pub fn expire_reservations(&self, now: Instant) -> usize {
         self.guard.expire(now)
     }

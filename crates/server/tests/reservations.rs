@@ -1,7 +1,7 @@
 //! Reservations on the ledger check (ADR-017, plan C7): a store wrapper's check can reserve
 //! the write it lets through, so other sessions' checks find it before it is reported. Each
-//! way a reservation ends (report, release, expiry), late reports, assumed writes, held-back
-//! reads, and two checks racing.
+//! way a reservation ends (report, release, expiry), late and duplicate reports, assumed
+//! writes, held-back reads, cache evictions, and two checks racing.
 
 #![allow(clippy::unwrap_used)] // test file
 
@@ -14,7 +14,10 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use baid_core::mock::MockBackend;
-use baid_core::{Backend, Config, EntityId, SessionId, TenantId};
+use baid_core::{
+    Backend, CacheOutcome, Config, EntityId, Filters, RecallRequest, SessionId, TenantId,
+    TokenBudget,
+};
 use cache::{RamStore, SystemClock, TierConfig};
 use pack::TruncatingPacker;
 use serde_json::{json, Value};
@@ -45,8 +48,11 @@ fn tenant(guard: &str) -> Tenant {
 }
 
 fn engine() -> Engine {
+    engine_on(MockBackend::new().shared())
+}
+
+fn engine_on(mock: Arc<MockBackend>) -> Engine {
     let t = TenantId::new("acme").unwrap();
-    let mock = MockBackend::new().shared();
     let store = RamStore::new(Arc::new(SystemClock));
     store.add_tenant(t.clone(), TierConfig::with_capacity(16 << 20));
     let mut reg = Registry::new();
@@ -121,6 +127,14 @@ fn refusal(r: Result<Checked, ApiError>) -> Vec<StaleWrite> {
 
 fn ended(e: &Engine, how: Ending) -> u64 {
     e.fail_open().counters().reservations_ended(how)
+}
+
+fn late(e: &Engine) -> u64 {
+    e.fail_open().counters().late_reports()
+}
+
+fn duplicates(e: &Engine) -> u64 {
+    e.fail_open().counters().duplicate_reports()
 }
 
 #[tokio::test(start_paused = true)]
@@ -229,10 +243,109 @@ async fn an_expired_reservation_is_an_assumed_write_and_a_late_report_confirms_i
 
     // The write did land; its report arrives late. It is recorded as usual and counted.
     planner.written(&["ticket"], Some(&id)).await;
-    assert_eq!(e.fail_open().counters().late_reports(), 1);
+    assert_eq!(late(&e), 1);
+    assert_eq!(
+        duplicates(&e),
+        0,
+        "assumed, never reported: late, not a duplicate"
+    );
     assert_eq!(ended(&e, Ending::Confirmed), 0);
     let stale = refusal(reviewer.check(&["ticket"]));
     assert_eq!(stale[0].state, WriteState::Confirmed);
+
+    // That late report retried is a duplicate: not late again, not recorded again.
+    reviewer.read(&["ticket"]);
+    planner.written(&["ticket"], Some(&id)).await;
+    assert_eq!((late(&e), duplicates(&e)), (1, 1));
+    assert!(reviewer.check(&["ticket"]).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retried_report_is_a_duplicate_not_late_and_not_recorded_again() {
+    let (e, t) = (engine(), tenant("protect"));
+    let (planner, coder) = (wrapper(&e, &t, "planner"), wrapper(&e, &t, "coder"));
+    planner.read(&["ticket"]);
+    let id = planner.reserve(&["ticket"]);
+    planner.written(&["ticket"], Some(&id)).await;
+    // The coder reads the reported write.
+    coder.read(&["ticket"]);
+
+    // The 204 was lost; the wrapper sends the same report again.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    planner.written(&["ticket"], Some(&id)).await;
+    assert_eq!(duplicates(&e), 1);
+    assert_eq!(late(&e), 0);
+    assert_eq!(ended(&e, Ending::Confirmed), 1);
+    assert!(
+        coder.check(&["ticket"]).is_ok(),
+        "the retry did not give the write a newer number"
+    );
+
+    // Remembered for twice the reservation's ttl, then a report naming it is late.
+    tokio::time::advance(TTL * 2).await;
+    planner.written(&["ticket"], Some(&id)).await;
+    assert_eq!((duplicates(&e), late(&e)), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_sessions_report_naming_a_reported_reservation_is_late() {
+    let (e, t) = (engine(), tenant("protect"));
+    let (planner, coder) = (wrapper(&e, &t, "planner"), wrapper(&e, &t, "coder"));
+    let id = planner.reserve(&["ticket"]);
+    planner.written(&["ticket"], Some(&id)).await;
+    coder.written(&["ticket"], Some(&id)).await;
+    assert_eq!((duplicates(&e), late(&e)), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reservation_evicts_the_cached_results_that_depend_on_it() {
+    let mock = MockBackend::new().shared();
+    mock.seed(&TenantId::new("acme").unwrap(), "ticket open", &["ticket"]);
+    let e = engine_on(Arc::clone(&mock));
+    let t = tenant("protect");
+    let recall = || RecallRequest {
+        session: sid("reader"),
+        query: "ticket".into(),
+        budget: TokenBudget::default(),
+        filters: Filters {
+            entity_ids: ents(&["ticket"]),
+            ..Filters::default()
+        },
+        max_staleness: None,
+    };
+    assert_eq!(
+        e.recall(&t, recall()).await.unwrap().outcome,
+        CacheOutcome::Miss
+    );
+    assert_eq!(
+        e.recall(&t, recall()).await.unwrap().outcome,
+        CacheOutcome::Hit
+    );
+    let loads = mock.query_calls();
+
+    let id = wrapper(&e, &t, "planner").reserve(&["ticket"]);
+    assert_eq!(e.fail_open().counters().reservation_evictions(), 1);
+    assert_eq!(
+        e.recall(&t, recall()).await.unwrap().outcome,
+        CacheOutcome::Miss,
+        "reloaded"
+    );
+    assert_eq!(mock.query_calls(), loads + 1);
+
+    // A result loaded while the reservation is pending is evicted again by the report.
+    wrapper(&e, &t, "planner")
+        .written(&["ticket"], Some(&id))
+        .await;
+    assert_eq!(
+        e.recall(&t, recall()).await.unwrap().outcome,
+        CacheOutcome::Miss
+    );
+    assert_eq!(mock.query_calls(), loads + 2);
+    assert_eq!(
+        e.fail_open().counters().reservation_evictions(),
+        1,
+        "only the reservation's evictions are counted"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -280,6 +393,8 @@ async fn reserved_entities_left_out_of_the_report_become_assumed() {
     assert_eq!(states, [WriteState::Confirmed, WriteState::Assumed]);
 }
 
+/// A dead session's reservation blocks a teammate for at most `reservation_ttl` after the
+/// check, whether the session was ended or dropped as idle.
 #[tokio::test(start_paused = true)]
 async fn ending_the_session_leaves_its_reservation_to_expire() {
     let (e, t) = (engine(), tenant("protect"));
@@ -291,7 +406,16 @@ async fn ending_the_session_leaves_its_reservation_to_expire() {
         refusal(coder.check(&["ticket"]))[0].state,
         WriteState::Pending { .. }
     ));
-    tokio::time::advance(TTL).await;
+    // Housekeeping dropping the planner as idle does not end it either.
+    tokio::time::advance(TTL - Duration::from_millis(1)).await;
+    let done = e.housekeeping(server::engine::clock_now(), Duration::from_millis(1));
+    assert_eq!(done.reservations_expired, 0);
+    coder.read(&["ticket"]);
+    assert!(matches!(
+        refusal(coder.check(&["ticket"]))[0].state,
+        WriteState::Pending { expires_in } if expires_in == Duration::from_millis(1)
+    ));
+    tokio::time::advance(Duration::from_millis(1)).await;
     coder.read(&["ticket"]);
     assert!(coder.check(&["ticket"]).is_ok());
 }
@@ -462,6 +586,7 @@ async fn the_counters_are_on_metrics() {
     let id = planner.reserve(&["b"]);
     planner.release(&id);
     planner.written(&["c"], Some(&id)).await;
+    planner.written(&["c"], Some(&id)).await;
     let text = e.fail_open().counters().prometheus_text();
     for line in [
         "baid_reservations_total 2",
@@ -470,6 +595,8 @@ async fn the_counters_are_on_metrics() {
         "baid_reservations_ended_total{ending=\"released\"} 1",
         "baid_reservations_ended_total{ending=\"expired\"} 0",
         "baid_late_reports_total 1",
+        "baid_duplicate_reports_total 1",
+        "baid_reservation_evictions_total 0",
     ] {
         assert!(
             text.lines().any(|l| l == line),
@@ -544,6 +671,14 @@ async fn over_http_reserve_report_and_release() {
     assert!(finding.get("assumed").is_none());
     assert!(body.get("reservation").is_none());
 
+    let (status, _) = post(
+        &app,
+        "/v1/ledger/writes",
+        json!({ "session_id": "planner", "entities": ["ticket"], "reservation": id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // The same report retried (its 204 lost) is a duplicate: still a 204.
     let (status, _) = post(
         &app,
         "/v1/ledger/writes",

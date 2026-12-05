@@ -58,7 +58,11 @@ wrapper's report confirms the reservation. This ADR covers wrapper mode only.
 - `POST /v1/ledger/writes` takes the optional `reservation` (the id). The report is recorded
   exactly as today (a new write number, cache invalidation, read-your-writes floor,
   unchecked entities counted, ADR-012) and confirms the reservation. A report naming a
-  reservation that has already ended is recorded the same way and counted as a late report.
+  reservation that ended without a report (released or expired, so assumed), or one BAiD
+  does not know (another session's, forgotten, lost in a restart), is recorded the same way
+  and counted as a late report. A report naming a reservation this session has already
+  reported is a retry whose answer was lost: answered 204, counted as a duplicate, and
+  nothing is recorded again (below).
 - `POST /v1/ledger/release` (`session_id`, `reservation`) → 204: the store write failed. An
   unknown or already ended reservation is not an error, so a release can be retried.
 - Findings (`stale_writes`, `stale_reads`, the 409 body) say what kind of write they are
@@ -91,9 +95,16 @@ wrapper's report confirms the reservation. This ADR covers wrapper mode only.
   - **Release**: the wrapper's store call returned an error.
   - **Expiry**: no report or release within the tenant's `reservation_ttl`.
 
-  Ending a session does not end its reservations: they run to their expiry. A wrapper can end
-  its session with a reservation pending only after a store call that timed out (below), and
-  that write may still land; a crashed process never ends its session at all.
+  Ending a session (`DELETE /v1/sessions/{id}`) does not end its reservations, and neither
+  does dropping it as idle: they run to their expiry. This is deliberate. A wrapper can end
+  its session with a reservation pending only after a store call that timed out (below),
+  and that write may still land; ending the reservation then would stop holding teammates'
+  reads while it can still land, the loss this ADR closes. A crashed process never ends its
+  session at all, so ending reservations with the session would not cover it either. The
+  cost is bounded by the TTL: a dead session's reservation blocks teammates' writes to its
+  entities for at most `reservation_ttl` after its check (30 s by default, 10 min at the
+  most), then it is an assumed write. A teammate backing off with `backoff()` gets through
+  within about `reservation_ttl` plus 1.3 s.
 - **Unreported means assumed.** After a release or an expiry the entities keep the reserved
   number as their newest write, marked **assumed** instead of confirmed, and reads stop
   being held back. BAiD does not restore the previous writer. A store call that raised (a
@@ -107,14 +118,24 @@ wrapper's report confirms the reservation. This ADR covers wrapper mode only.
   - `/metrics` counts reservations by how they ended
     (`baid_reservations_ended_total{ending="confirmed|released|expired"}`) and counts late
     reports (`baid_late_reports_total`), along with reservations made
-    (`baid_reservations_total`) and checks that could not reserve
-    (`baid_reservations_skipped_total`);
+    (`baid_reservations_total`), checks that could not reserve
+    (`baid_reservations_skipped_total`) and retried reports
+    (`baid_duplicate_reports_total`);
   - a late report turns the assumed write into a confirmed one with a new write number.
+- **Retried reports.** A wrapper whose report's answer was lost sends it again. BAiD
+  remembers each ended reservation (its id, its session, and whether it was reported) for
+  twice `reservation_ttl` after it ended. A report naming one this session already
+  reported, on time or late, is a duplicate: answered 204, counted, and not recorded again,
+  so the write keeps its number and teammates who read it since are not refused. Only the
+  reporting session's own reports count: another session naming the id is late. Past that
+  time, or once the record is full, a retried report is late, as for an unknown id.
 - **Timeout.** `reservation_ttl` is a per-tenant setting in `baid.toml`, default `30s`,
   bounded to `1s` to `10m` like the other durations there.
 - **Bounds.** One record per pending reservation, gone when it ends. At most 4,096 pending
   entities per tenant (like `MAX_SEEN_PER_SESSION`). Past that, the check answers without
-  reserving, with no `reservation`, and the write is reported plainly as today.
+  reserving, with no `reservation`, and the write is reported plainly as today. Ended
+  reservations are remembered for twice `reservation_ttl`, at most 16,384 per tenant; past
+  that the oldest is forgotten early.
 - **Failure.** Reservations live in the ledger and are best effort like it (ADR-012). If
   reserving fails, the check answers as today with no `reservation`. Never a reason for
   cache bypass.
@@ -153,6 +174,11 @@ race within one backend round trip. C8 confirms or rules out the window with a t
 races two `remember` calls on one entity. Only if there is a window does it close it
 inside the engine (an internal reservation or a per-entity lock), with no API change.
 
+C8 also covers proxy sessions that read through `/v1/recall` in a tenant whose wrappers
+reserve. Their reads are recorded outside the tenant's lock and served from BAiD's cache,
+and two ways that loses a wrapper's or a proxy's write are listed under "What it doesn't
+fix" below.
+
 ## Consequences
 
 - **Protect closes the window for key reads.** With an atomic check-and-reserve, of two
@@ -164,6 +190,17 @@ inside the engine (an internal reservation or a per-entity lock), with no API ch
 - **No extra round trip on the happy path.** Check, write, report as today; the id rides on
   the check's answer and on the report. Release costs one call, only when the store write
   fails.
+- **Reservations cost cache misses, accepted.** Reserving takes a write number for the
+  entities, so BAiD's cached recall results that depend on them are evicted at the check,
+  as a report evicts them, and reload from the backend on their next recall. That is one
+  load per result per write, earlier than without a reservation, plus extra ones: a result
+  reloaded while the reservation is pending is evicted again by the report, and a
+  reservation released or expired without a write evicts results that were still correct.
+  Only recalls use BAiD's cache (proxy mode); readers through a store wrapper read their
+  store. `/metrics` counts the results a reservation evicted
+  (`baid_reservation_evictions_total`), so the reloads it causes are visible beside the
+  reservations made. Results the entity index no longer tracks (past its per-entity bound)
+  are still refused on read but not counted.
 - **Writers of one entity are briefly serialised, with a bound.** A teammate's write is
   refused until the reservation ends. Normally that takes one store write plus one round
   trip. It is never longer than `reservation_ttl` after the check, whether the writer
@@ -185,18 +222,6 @@ inside the engine (an internal reservation or a per-entity lock), with no API ch
   still counted as unguarded by the SDK (ADR-015), since its report failed.
 - **Shadow gets the same precision.** In shadow, the second writer's check finds the first
   writer's reservation and reports the stale write, instead of missing it.
-- **Limits that remain:**
-  - Search results are reported as read only after the store returns them (ADR-012), so a
-    write reported in between still counts as seen. Closing that needs compare-and-set in
-    the store (ADR-018).
-  - A write that lands after its reservation expired lands on reads no longer held back.
-    The wrapper's store-write timeout leaves at least half the reservation's life as
-    margin, but a sync store call cannot be cancelled. A call abandoned at its timeout
-    that completes even later is not covered. A late report counts it, so it shows on
-    `/metrics`.
-  - Writes that bypass the wrapper, or are made while BAiD is unreachable, are not reserved.
-  - Reservations are in process memory like the rest of the ledger: lost on restart, one
-    BAiD per tenant (ADR-012).
 - **The API grows by one endpoint, two optional request fields and optional response
   fields** (`reservation` on the check answer; `pending`, `assumed`, `expires_in_ms` on
   findings). Clients that do not send `reserve` see no change except `assumed` on findings
@@ -230,6 +255,49 @@ inside the engine (an internal reservation or a per-entity lock), with no API ch
   either write is recorded applies in wrapper mode only to writes made without a
   reservation.
 
+## What it doesn't fix
+
+- Search results are reported as read only after the store returns them (ADR-012), so a
+  write reported in between still counts as seen. Closing that needs compare-and-set in
+  the store (ADR-018).
+- A write that lands after its reservation expired lands on reads no longer held back.
+  The wrapper's store-write timeout leaves at least half the reservation's life as
+  margin, but a sync store call cannot be cancelled. A call abandoned at its timeout
+  that completes even later is not covered. A late report counts it, so it shows on
+  `/metrics`.
+- Writes that bypass the wrapper, or are made while BAiD is unreachable, are not reserved.
+- Reservations are in process memory like the rest of the ledger: lost on restart, one
+  BAiD per tenant (ADR-012).
+- **Proxy readers in a tenant that wrappers write with reservations** (both reproduced by
+  ignored tests in `crates/server/tests/mixed_tenant.rs`, required cases of C8):
+  - *A recall's read is recorded outside the tenant's lock.* Reserving takes the entity's
+    write number (stamping it in the cache) and then records the reservation, under the
+    lock; a read report takes its number under the same lock. A recall takes its number
+    and records its read without the lock. If it does both between the reservation's two
+    steps, it loads the entity before the wrapper's store write, is recorded as having
+    seen the reserved number, and is not held below it, because the reservation is not
+    recorded yet. The proxy's next `remember` on that entity then passes the check while
+    the wrapper's write is still on its way. Both writes are made on the version both
+    read: whichever reaches the store second overwrites the other, and the guard reports
+    nothing. The window is the time between the two steps, well under a microsecond
+    unless the reserving thread is preempted there, so it is rare, but nothing prevents
+    it.
+  - *A result cached while a reservation was pending outlives it.* A load that starts
+    after a reservation is stamped with a number at or above the reservation's, so the
+    cache treats its result as including the reserved write, though it was read before
+    that write reached the store. While the reservation is pending, the proxy's read of it
+    is held below the reservation as intended. But if the reservation then ends without a
+    report (the write landed and its report was lost, or a release after a store call that
+    wrote anyway), it becomes an assumed write with no new number. The cached result stays
+    valid, a proxy session is served the pre-write version as a hit for up to the tenant's
+    cache `ttl`, is recorded as having seen the assumed write, and its `remember`
+    overwrites the wrapper's write. This needs no unlucky timing, only a lost report, so
+    for proxy readers "unreported writes become visible" above does not hold yet. Readers
+    through a wrapper read the store itself and do see the write.
+
 ## Status
 
-Proposed (2026-12-05). Amends ADR-014.
+Accepted (2026-12-06). Amends ADR-014. Proposed on 2026-12-05 and built in C7 (server and
+contract; the SDK side is I5). This text matches the build: session end leaves reservations
+to expire, a late report turns an assumed write into a confirmed one, and a retried report
+is a duplicate, not a late report.

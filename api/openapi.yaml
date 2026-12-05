@@ -333,14 +333,17 @@ paths:
         results that depend on them are invalidated. Entities the check could not cover
         (`unchecked`) are counted now that the write is applied. Send it after every
         applied write, checked or not; a write that is neither reserved nor reported is
-        invisible to every other session's check. Safe to repeat: a repeat only gives the
-        write a newer number.
+        invisible to every other session's check. Safe to repeat: without a `reservation`,
+        a repeat only gives the write a newer number.
 
         Send the `reservation` the check returned, if any, with the same entities. The
         report confirms and ends it. Reserved entities left out of the report end as
         assumed writes. A reservation this session no longer holds (released, expired,
         lost in a BAiD restart, or never known) does not change how the write is recorded:
         it is counted as a late report, and an assumed write becomes a confirmed one.
+        A report naming a reservation this session has already reported, within twice the
+        tenant's `reservation_ttl`, is a retry: answered 204, counted as a duplicate, and
+        nothing is recorded again.
       requestBody:
         required: true
         content:
