@@ -61,7 +61,8 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 014 | Proxy for HTTP/MCP, ledger-only API for wrappers | written |
 | 015 | SDK behaviour: sessions, errors, no silent retry of 409, BAiD unreachable | written (S0) |
 | 016 | Audit events: append-only per-tenant log on the BAiD host, admin export | P1 (decided) |
-| 017 | In-transaction check for a Postgres wrapper | future |
+| 017 | Record the write on check: reservations close the wrapper's check-to-report window (amends 014) | proposed (C6) |
+| 018 | In-transaction check for a Postgres wrapper | future |
 
 TG4 was built in #17 under ADR-012, so it needs no ADR of its own.
 
@@ -111,7 +112,8 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 | C3 | Export counters on the admin listener's `/metrics` (slice of T21) | `server` admin router, `failopen.rs`, `deploy/` | none | `GET :7071/metrics` serves every counter in Prometheus text format; `crates/server/tests/metrics.rs` drives stale and unchecked writes through the API and scrapes it | M | [x] |
 | C4 | Stale writes over real HTTP: 409 body, `stale_writes`, `stale_reads` through the router | `server/tests/api.rs` | C1 | protect-mode tests drive two sessions through axum: 409 with `retryable: false`, nothing written, retry succeeds after a recall; `based_on` refusal | S | [x] |
 | C5 | Ledger-only endpoints (ADR-014): record reads, check a write, record an applied write | `api/openapi.yaml`, `server/src/http/api.rs`, `engine.rs`, `session`, tests | C1, C2 | contract test plus engine tests; ADR-012 limits restated for wrapper mode | M | [x] |
-| C6 | ADR-017: close the wrapper-mode check-to-report window (opt-in reservation on check vs. version tokens; phantom writes; ADR-014 amended or superseded; before/after measurement with `langgraph_team.py` at 0-40 ms). Design only | `docs/adr/017-*`, ADR-014 | S7 | owner accepts; build is a separate task | M | [ ] |
+| C6 | ADR-017: close the wrapper-mode check-to-report window (opt-in reservation on check vs. version tokens; phantom writes; ADR-014 amended or superseded; before/after measurement with `langgraph_team.py` at 0-40 ms). Design only | `docs/adr/017-*`, ADR-014 | S7 | owner accepts; build is a separate task | M | [~] proposed |
+| C7 | Build ADR-017 in the server: `reserve` on check, `reservation` on writes, `/v1/ledger/release`, `pending` on findings, reads held below pending reservations, `reservation_ttl`, outcome counters | `api/openapi.yaml`, `session/src/guard.rs`, `engine.rs`, `http/api.rs`, `core` config, tests | C6 accepted | engine and contract tests for each ending (report, release, expiry, session end) and for two checks racing; contract change approved by the owner | M | [ ] |
 
 C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 
@@ -138,6 +140,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | I2 | TG5 Postgres adapter for the proxy path | `adapters/src/postgres.rs`, compose, `contract.yml` | a team asks | deferred | L | deferred |
 | I3 | Example: five LangGraph agents on one store, stale writes shown | `python/examples/` | I1 | runs in under a minute | M | [[x] |
 | I4 | Fallback test: BAiD stopped, the wrapper keeps writing, unguarded count rises | `python/tests/integration/` | I1, S7 | test stops the server mid-run | S | [[x] |
+| I5 | Wrappers reserve on check (ADR-017): clients get `reserve` and `release`, `StaleWrite.pending`; `BaidStore` reserves by default and releases when the store write raises; example waits on `pending`; README tables re-measured | `python/`, `python/examples/` | C7 | `langgraph_team.py` protect: 0 lost in six runs each at `--think-ms` 0, 40 and 400; live test holds one wrapper between check and write and shows the teammate refused | M | [ ] |
 
 ### P: product
 
@@ -208,7 +211,7 @@ SDK builds on is fixed: `stale_write` 409 with `retryable: false`, `stale_writes
 installable `baid` package with sessions, typed errors and the protect helper, tested against
 a mock.
 
-After that: C5, then I1, I3, I4, then P1. Since 2026-12-03: I3, then S7, C6 (ADR only), I4.
+After that: C5, then I1, I3, I4, then P1. Since 2026-12-03: I3, then S7, C6 (ADR only), I4. After C6 is accepted: C7, then I5.
 
 ## Appendix: splitting `fa5469f`
 

@@ -49,7 +49,8 @@ Two ways to reach the store, for two kinds of client:
   check only if both checks run within one store round trip (ADR-012). In wrapper mode the
   window also includes the wrapper's own write and its report back to BAiD, so more
   concurrent stale writes can slip through in protect mode. Shadow-mode reporting is affected
-  the same way. Benchmarks must measure this separately from proxy mode.
+  the same way. Benchmarks must measure this separately from proxy mode. ADR-017 closes this
+  window for key reads: a check can reserve the write it lets through.
 - Writes the wrapper makes but fails to report (BAiD unreachable after the write) are invisible
   to the ledger, like writes that bypass BAiD today. The wrapper counts them as unguarded.
 - Stale-write detection on a new framework needs only a wrapper in the SDK, not a new adapter in the server.
@@ -58,8 +59,8 @@ Two ways to reach the store, for two kinds of client:
 **Future work.** A Postgres wrapper could run the check inside the database transaction, for
 example by keeping the entity write numbers in a table the wrapper locks or reads with
 `SELECT ... FOR UPDATE` in the same transaction as the write. That closes the check-to-write
-window for Postgres. It needs its own ADR.
+window for Postgres, search results included. It needs its own ADR (ADR-018).
 
 ## Status
 
-Accepted (2026-11-28).
+Accepted (2026-11-28). Amended by ADR-017 (reservations on check).
