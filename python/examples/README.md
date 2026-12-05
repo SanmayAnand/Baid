@@ -77,8 +77,8 @@ task first:
   write is reported both pass, and the second write overwrites the first (ADR-014, "the
   window between check and write is wider"). The window is a few milliseconds, so the faster
   the agents, the more it lets through (see below). The 2 to 7 lost at 400 ms are the same
-  race. It is the main gap left in protect mode; closing it is planned as ADR-017 (task C6 in
-  `docs/guard-build-plan.md`).
+  race. It is the main gap left in protect mode; ADR-017 proposes closing it by reserving the
+  write at the check (tasks C7 and I5 in `docs/guard-build-plan.md`).
 - **Shadow's count is close, not exact.** The same window hides a few lost updates from it.
   And it flags a few writes that lost nothing: BAiD notes a read when the wrapper reports it,
   just before reading the store, so an agent that reads a teammate's write before the

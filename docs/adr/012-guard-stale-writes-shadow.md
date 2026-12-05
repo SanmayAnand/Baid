@@ -84,7 +84,7 @@ found", and never puts a tenant into cache bypass.
     the store closes this (it can then only over-report); a wrapper can do that when it
     knows the entities in advance (a key lookup), not for search results.
   - The check-to-write window covers the wrapper's own store write and its report back,
-    not one backend round trip (ADR-014).
+    not one backend round trip (ADR-014), unless the check reserves the write (ADR-017).
   - BAiD sees only what the wrapper reports: a write applied but never reported (BAiD
     unreachable, or a client that bypasses the wrapper) is invisible to every check; the
     SDK counts such writes as unguarded (ADR-015). Detection is also only as precise as the

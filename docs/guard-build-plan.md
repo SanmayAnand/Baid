@@ -29,7 +29,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 
 | # | Decision |
 | --- | --- |
-| 1 | **ADR-014: a ledger-only API for store wrappers.** The wrapper reads and writes the team's store itself and tells BAiD what it read and what it is about to write. The proxy path stays for HTTP and MCP users. TG5 (Postgres adapter) is deferred until a team needs the proxy. In wrapper mode BAiD is never inline on production writes, and the check-to-write window is wider. Future work: a Postgres wrapper that checks inside the database transaction. |
+| 1 | **ADR-014: a ledger-only API for store wrappers.** The wrapper reads and writes the team's store itself and tells BAiD what it read and what it is about to write. The proxy path stays for HTTP and MCP users. TG5 (Postgres adapter) is deferred until a team needs the proxy. In wrapper mode BAiD is never inline on production writes, and the check-to-write window is wider. Future work: a Postgres wrapper that checks inside the database transaction (ADR-018). |
 | 2 | **C1 amends PR #16**, so `retryable: true` never ships. No follow-up PR. PR #17 picks it up when rebased. |
 | 3 | **C2:** a counter plus an `unchecked` entity list on the remember response, left out when empty. Additive only. |
 | 4 | **G29:** one PR, size explained in its description. Split exactly as the appendix. |
@@ -61,7 +61,8 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 014 | Proxy for HTTP/MCP, ledger-only API for wrappers | written |
 | 015 | SDK behaviour: sessions, errors, no silent retry of 409, BAiD unreachable | written (S0) |
 | 016 | Audit events: append-only per-tenant log on the BAiD host, admin export | P1 (decided) |
-| 017 | In-transaction check for a Postgres wrapper | future |
+| 017 | Record the write on check: reservations close the wrapper's check-to-report window (amends 014) | proposed (C6) |
+| 018 | In-transaction check for a Postgres wrapper | future |
 
 TG4 was built in #17 under ADR-012, so it needs no ADR of its own.
 
@@ -111,7 +112,9 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 | C3 | Export counters on the admin listener's `/metrics` (slice of T21) | `server` admin router, `failopen.rs`, `deploy/` | none | `GET :7071/metrics` serves every counter in Prometheus text format; `crates/server/tests/metrics.rs` drives stale and unchecked writes through the API and scrapes it | M | [x] |
 | C4 | Stale writes over real HTTP: 409 body, `stale_writes`, `stale_reads` through the router | `server/tests/api.rs` | C1 | protect-mode tests drive two sessions through axum: 409 with `retryable: false`, nothing written, retry succeeds after a recall; `based_on` refusal | S | [x] |
 | C5 | Ledger-only endpoints (ADR-014): record reads, check a write, record an applied write | `api/openapi.yaml`, `server/src/http/api.rs`, `engine.rs`, `session`, tests | C1, C2 | contract test plus engine tests; ADR-012 limits restated for wrapper mode | M | [x] |
-| C6 | ADR-017: close the wrapper-mode check-to-report window (opt-in reservation on check vs. version tokens; phantom writes; ADR-014 amended or superseded; before/after measurement with `langgraph_team.py` at 0-40 ms). Design only | `docs/adr/017-*`, ADR-014 | S7 | owner accepts; build is a separate task | M | [ ] |
+| C6 | ADR-017: close the wrapper-mode check-to-report window (opt-in reservation on check vs. version tokens; phantom writes; ADR-014 amended or superseded; before/after measurement with `langgraph_team.py` at 0-40 ms). Design only | `docs/adr/017-*`, ADR-014 | S7 | owner accepts; build is a separate task | M | [~] proposed |
+| C7 | Build ADR-017 in the server: `reserve` on check returning `reservation` (`id`, `expires_in_ms`), `reservation` on writes (late reports counted), `/v1/ledger/release`, `pending`/`expires_in_ms`/`assumed` on findings, reads held below pending reservations, session end leaves reservations to expire, per-tenant `reservation_ttl` in `baid.toml` (default 30s, 1s-10m), counters by ending | `api/openapi.yaml`, `session/src/guard.rs`, `engine.rs`, `http/api.rs`, `core` config, tests | C6 accepted | **the `api/openapi.yaml` diff is shown to the owner on its own and approved before anything else is built**; engine and contract tests for each ending (report, release, expiry), late reports, assumed findings and two checks racing | M | [ ] |
+| C8 | Proxy mode (ADR-017 "Proxy mode"): a test that races two `remember` calls on one entity confirms or rules out a check-to-write window; only if it exists, close it inside the engine (internal reservation or per-entity lock), no API change | `server/src/engine.rs`, `server/tests/` | C7 | the race test, and either the fix or a note in ADR-012 that proxy mode has no window | S | [ ] |
 
 C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 
@@ -138,6 +141,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | I2 | TG5 Postgres adapter for the proxy path | `adapters/src/postgres.rs`, compose, `contract.yml` | a team asks | deferred | L | deferred |
 | I3 | Example: five LangGraph agents on one store, stale writes shown | `python/examples/` | I1 | runs in under a minute | M | [[x] |
 | I4 | Fallback test: BAiD stopped, the wrapper keeps writing, unguarded count rises | `python/tests/integration/` | I1, S7 | test stops the server mid-run | S | [[x] |
+| I5 | Wrappers reserve on check (ADR-017): clients get `reserve` and `release`; `StaleWrite.pending`/`assumed`/`expires_in_ms`, `StaleWriteError.pending` and `backoff(attempt)`; `BaidStore` reserves by default (`reserve=False` to opt out), bounds its store write (`store_timeout`, default 10 s, at most half the reservation's time left), releases when the store call errors, raises `TimeoutError` without releasing on timeout (`stats.store_timeouts`); shadow warning names assumed writes; example backs off on `pending`; `python/CHANGELOG.md` started, the default change in the release notes; README tables re-measured | `python/`, `python/examples/` | C7 | `langgraph_team.py` protect: 0 lost in six runs each at `--think-ms` 0, 40 and 400, recording refusals (pending among them), max refusals and longest wait per update, give-ups and time; one run with an agent killed between check and store write, session left open: 0 lost, teammates' blocked time recorded; live tests: teammate refused with `pending` while a wrapper is held, an expired reservation reported `assumed`, a timed-out store write keeps its reservation | M | [ ] |
 
 ### P: product
 
@@ -208,7 +212,7 @@ SDK builds on is fixed: `stale_write` 409 with `retryable: false`, `stale_writes
 installable `baid` package with sessions, typed errors and the protect helper, tested against
 a mock.
 
-After that: C5, then I1, I3, I4, then P1. Since 2026-12-03: I3, then S7, C6 (ADR only), I4.
+After that: C5, then I1, I3, I4, then P1. Since 2026-12-03: I3, then S7, C6 (ADR only), I4. After C6 is accepted: C7 (openapi diff first), then C8 and I5.
 
 ## Appendix: splitting `fa5469f`
 
