@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use baid_core::mock::MockBackend;
 use baid_core::{
     AdapterId, Backend, BackendError, BackendQuery, BackendResult, Capabilities, Config, Fact,
-    Filters, Health, RecallRequest, SessionId, TenantId, TokenBudget, WriteAck,
+    Filters, GuardMode, Health, RecallRequest, SessionId, TenantId, TokenBudget, WriteAck,
 };
 use cache::{RamStore, SystemClock, TierConfig};
 use pack::TruncatingPacker;
@@ -155,21 +155,30 @@ async fn ambiguous_write_failure_still_invalidates() {
     );
 }
 
-/// A rejected write was certainly not applied, so the cache keeps serving.
+/// A rejected write was certainly not applied, so it is not recorded as written. With the
+/// guard off the cache keeps serving. With it on, the write was reserved before the backend
+/// call (ADR-017, C8), which stamped its entities: the cache reloads once.
 #[tokio::test]
-async fn rejected_write_changes_nothing() {
-    let mock = MockBackend::new().shared();
-    mock.seed(
-        &TenantId::new("acme").unwrap(),
-        "acme plan is gold",
-        &["acme"],
-    );
-    let e = engine(mock.clone());
-    let t = tenant("2s");
-    e.recall(&t, req("reader", "acme plan")).await.unwrap();
-    mock.fail_next(BackendError::Rejected("schema".into()));
-    let err = e.remember(&t, &sid("w"), fact("bad")).await.unwrap_err();
-    assert_eq!(err.code(), "backend_error");
-    e.recall(&t, req("reader", "acme plan")).await.unwrap();
-    assert_eq!(mock.query_calls(), 1, "still a hit");
+async fn rejected_write_is_not_recorded() {
+    for (guard, query_calls) in [(GuardMode::Off, 1), (GuardMode::Shadow, 2)] {
+        let mock = MockBackend::new().shared();
+        mock.seed(
+            &TenantId::new("acme").unwrap(),
+            "acme plan is gold",
+            &["acme"],
+        );
+        let e = engine(mock.clone());
+        let mut t = tenant("2s");
+        let mut config = (*t.config).clone();
+        config.guard = guard;
+        t.config = Arc::new(config);
+        e.recall(&t, req("reader", "acme plan")).await.unwrap();
+        mock.fail_next(BackendError::Rejected("schema".into()));
+        let err = e.remember(&t, &sid("w"), fact("bad")).await.unwrap_err();
+        assert_eq!(err.code(), "backend_error");
+        assert_eq!(e.sessions().last_write(&t.id, &sid("w")), 0, "{guard:?}");
+        let r = e.recall(&t, req("reader", "acme plan")).await.unwrap();
+        assert_eq!(r.packed.items[0].text.as_ref(), "acme plan is gold");
+        assert_eq!(mock.query_calls(), query_calls, "{guard:?}");
+    }
 }

@@ -1,12 +1,11 @@
-//! Proxy readers in a tenant that store wrappers also write with reservations (ADR-017 "What
-//! it doesn't fix", plan C8). A proxy session reads through `/v1/recall`, which records what
-//! it saw without the tenant's ledger lock and from BAiD's cache. Each test here reproduces
-//! a lost update in that mix and asserts the behaviour C8 must deliver, so each is ignored
-//! until C8 fixes it: run them with `cargo test --test mixed_tenant -- --ignored`.
+//! Proxy readers in a tenant that store wrappers also write with reservations (ADR-017
+//! "Proxy mode", plan C8). A proxy session reads through `/v1/recall`, from BAiD's cache or
+//! the backend, and BAiD records what it saw. Before C8 each test here lost an update: the
+//! recall recorded its read outside the tenant's ledger lock (case 1), and a result loaded
+//! while a reservation was pending outlived the reservation (case 2).
 
 #![allow(clippy::unwrap_used)] // test file
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -100,17 +99,30 @@ async fn recalled(e: &Engine, t: &Tenant, session: &str) -> Vec<String> {
 ///
 /// A reserving check takes the entity's write number (stamping it in the cache) and then
 /// records the reservation, under the tenant's ledger lock. A read report takes its number
-/// under the same lock, so it sees the reservation or gets a number below it. A recall does
-/// not take the lock: if it reads the new number and records its read between those two
-/// steps, the proxy session is recorded as having seen a write that is not in the store yet,
+/// under the same lock, so it sees the reservation or gets a number below it. Before C8 a
+/// recall did not take the lock: if it read the new number and recorded its read between
+/// those two steps, the proxy session was recorded as having seen a write that is not in the store yet,
 /// and its next `remember` passes the check. The wrapper's write and the proxy's are then
 /// both made on the version they read: whichever lands second overwrites the other.
 ///
 /// The window is the time between the two steps (sub-microsecond, longer if the thread is
-/// preempted), so this test opens it with a cache whose `mark_written` pauses.
+/// preempted), so this test opens it with a cache whose `mark_written` pauses. Since C8 the
+/// recall takes the lock to number its load and to record its read, so it waits for the
+/// reservation to be recorded: its read is held below it, and the result it loaded is not
+/// served once the reservation ends.
 #[test]
-#[ignore = "C8: proxy recall records its read outside the ledger lock (lost update)"]
 fn a_recall_inside_a_reservation_does_not_count_as_seeing_it() {
+    recall_inside_a_reservation(false);
+}
+
+/// Case 1 with the tenant in cache bypass (G24): the recall loads without caching, and
+/// without the lock a load takes, so only recording the read under the lock holds it back.
+#[test]
+fn a_recall_inside_a_reservation_in_cache_bypass_does_not_count_as_seeing_it() {
+    recall_inside_a_reservation(true);
+}
+
+fn recall_inside_a_reservation(bypass: bool) {
     let mock = MockBackend::new().shared();
     mock.seed(&acme(), "ticket: open", &["ticket"]);
     let cache = Arc::new(Pausing::new(ram()));
@@ -124,26 +136,59 @@ fn a_recall_inside_a_reservation_does_not_count_as_seeing_it() {
     // Both have seen the ticket: the proxy through a recall, the wrapper through its store.
     rt.block_on(recalled(&e, &t, "proxy"));
     e.ledger_read(&t, &sid("wrapper"), &ticket()).unwrap();
+    if bypass {
+        assert!(e.fail_open().enter_bypass(&acme()));
+    }
 
     // The wrapper's reserving check pauses between taking the number and recording the
-    // reservation; the proxy recalls in that gap.
+    // reservation; the proxy recalls in that gap. Its result reaches the cache only after
+    // the check is done, as a backend read usually would.
+    let put = (!bypass).then(|| cache.pause_next_put());
     let paused = cache.pause_next_mark();
     let check = {
         let (e, t) = (Arc::clone(&e), Arc::clone(&t));
         std::thread::spawn(move || e.ledger_check(&t, &sid("wrapper"), &ticket(), &[], true))
     };
     paused.wait();
-    let seen = rt.block_on(recalled(&e, &t, "proxy"));
-    assert_eq!(seen, ["ticket: open"], "the wrapper has not written yet");
+    let recall = {
+        let (e, t) = (Arc::clone(&e), Arc::clone(&t));
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(recalled(&e, &t, "proxy"))
+        })
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !recall.is_finished(),
+        "the recall waits for the reservation to be recorded"
+    );
     paused.resume();
-    let reservation = check.join().unwrap().unwrap().reservation;
-    assert!(reservation.is_some(), "the wrapper's write is reserved");
+    let reservation = check.join().unwrap().unwrap().reservation.unwrap();
+    if let Some(put) = put {
+        put.wait();
+        put.resume();
+    }
+    let seen = recall.join().unwrap();
+    assert_eq!(seen, ["ticket: open"], "the wrapper has not written yet");
 
     // The proxy writes on what it read, while the wrapper's write is still on its way.
     let proxy = rt.block_on(e.remember(&t, &sid("proxy"), fact("ticket: closed by proxy")));
     assert!(
         matches!(proxy, Err(ApiError::StaleWrite { .. })),
         "the proxy read before the wrapper's reserved write and must be refused, got {proxy:?}"
+    );
+
+    // The wrapper's store call fails after writing: it releases. The proxy is then shown
+    // the write, not the result it loaded in the gap.
+    mock.seed(&acme(), "ticket: assigned by wrapper", &["ticket"]);
+    e.ledger_release(&t, &sid("wrapper"), &reservation.id);
+    let seen = rt.block_on(recalled(&e, &t, "proxy"));
+    assert!(
+        seen.iter().any(|s| s.contains("wrapper")),
+        "served {seen:?}, loaded before the wrapper's write"
     );
 }
 
@@ -156,9 +201,10 @@ fn a_recall_inside_a_reservation_does_not_count_as_seeing_it() {
 /// the write landed and its report was lost) it becomes an assumed write with no new number:
 /// the cached result stays valid, a proxy session is served the pre-write version as a hit,
 /// is recorded as having seen the assumed write, and its `remember` overwrites the wrapper's
-/// write. Readers through a store wrapper read the store itself and do see that write.
+/// write. Readers through a store wrapper read the store itself and do see that write. Since
+/// C8 a result loaded while a reservation is pending is numbered just below it, so it is
+/// never served after the reservation, however it ends.
 #[tokio::test(start_paused = true)]
-#[ignore = "C8: cache keeps a pre-write result past an assumed write (lost update)"]
 async fn a_result_cached_during_a_reservation_is_not_served_after_it_is_assumed() {
     let mock = MockBackend::new().shared();
     mock.seed(&acme(), "ticket: open", &["ticket"]);
@@ -197,13 +243,16 @@ async fn a_result_cached_during_a_reservation_is_not_served_after_it_is_assumed(
 // A cache that can pause inside `mark_written`
 // ---------------------------------------------------------------------------------------
 
-/// A `RamStore` whose next `mark_written`, once armed, takes its number and then waits for
-/// the test (at most 2 s, so a fix that blocks the recall cannot hang the test).
+/// A `RamStore` whose next `mark_written` (after taking its number) or next `put` (before
+/// storing), once armed, waits for the test: at most 2 s, so a fix that blocks the other
+/// side cannot hang the test.
 struct Pausing {
     inner: RamStore,
-    armed: AtomicBool,
-    hook: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    mark: Mutex<Option<Hook>>,
+    put: Mutex<Option<Hook>>,
 }
+
+type Hook = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
 /// The test's side of a pause.
 struct Paused {
@@ -215,7 +264,7 @@ impl Paused {
     fn wait(&self) {
         self.reached
             .recv_timeout(Duration::from_secs(5))
-            .expect("mark_written was not reached");
+            .expect("the paused call was not reached");
     }
 
     fn resume(&self) {
@@ -227,17 +276,32 @@ impl Pausing {
     fn new(inner: RamStore) -> Self {
         Pausing {
             inner,
-            armed: AtomicBool::new(false),
-            hook: Mutex::new(None),
+            mark: Mutex::new(None),
+            put: Mutex::new(None),
         }
     }
 
-    fn pause_next_mark(&self) -> Paused {
+    fn arm(slot: &Mutex<Option<Hook>>) -> Paused {
         let (reached_tx, reached) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
-        *self.hook.lock().unwrap() = Some((reached_tx, resume_rx));
-        self.armed.store(true, Ordering::SeqCst);
+        *slot.lock().unwrap() = Some((reached_tx, resume_rx));
         Paused { reached, resume }
+    }
+
+    fn pause_next_mark(&self) -> Paused {
+        Self::arm(&self.mark)
+    }
+
+    fn pause_next_put(&self) -> Paused {
+        Self::arm(&self.put)
+    }
+
+    fn hold(slot: &Mutex<Option<Hook>>) {
+        let hook = slot.lock().unwrap().take();
+        if let Some((reached, resume)) = hook {
+            let _ = reached.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(2));
+        }
     }
 }
 
@@ -253,6 +317,7 @@ impl CacheStore for Pausing {
         self.inner.contains(key)
     }
     async fn put(&self, key: Key, entry: CacheEntry) -> PutOutcome {
+        Self::hold(&self.put);
         self.inner.put(key, entry).await
     }
     fn promote(&self, key: &Key) -> bool {
@@ -269,12 +334,7 @@ impl CacheStore for Pausing {
     }
     fn mark_written(&self, tenant: &TenantId, entities: &[EntityId]) -> WriteSeq {
         let seq = self.inner.mark_written(tenant, entities);
-        if self.armed.swap(false, Ordering::SeqCst) {
-            if let Some((reached, resume)) = self.hook.lock().unwrap().take() {
-                let _ = reached.send(());
-                let _ = resume.recv_timeout(Duration::from_secs(2));
-            }
-        }
+        Self::hold(&self.mark);
         seq
     }
 }

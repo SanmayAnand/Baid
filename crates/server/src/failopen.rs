@@ -331,7 +331,8 @@ impl Counters {
         self.unchecked_entities.load(Ordering::Relaxed)
     }
 
-    /// `baid_reservations_total`: writes reserved by a ledger check (ADR-017).
+    /// `baid_reservations_total`: writes reserved by a ledger check, or by a `remember` for
+    /// its backend call (ADR-017).
     pub fn reservations_made(&self) -> u64 {
         self.reservations_made.load(Ordering::Relaxed)
     }
@@ -488,12 +489,12 @@ impl Counters {
             ),
             (
                 "baid_reservations_total",
-                "Writes reserved by a ledger check.",
+                "Writes reserved: by a ledger check asked to reserve, or by a remember for its backend call.",
                 self.reservations_made(),
             ),
             (
                 "baid_reservations_skipped_total",
-                "Checks asked to reserve that let the write through without a reservation.",
+                "Reserving checks and remembers that let the write through without a reservation.",
                 self.reservations_skipped(),
             ),
             (
