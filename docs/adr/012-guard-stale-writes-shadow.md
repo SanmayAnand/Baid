@@ -43,8 +43,8 @@ found", and never puts a tenant into cache bypass.
 - Agents (and the people running them) see when a write was made on an outdated view, with
   which entity and which session changed it, at no cost to the write.
 - Not seen: entities the session never read; writes that bypass BAiD; two writes whose checks
-  both run before either is recorded (within one backend round trip); entities beyond
-  `MAX_SEEN_PER_SESSION` (4,096) for one session.
+  both run before either is recorded (within one backend round trip; closed in C8, see
+  below); entities beyond `MAX_SEEN_PER_SESSION` (4,096) for one session.
 - Memory: one map per live session (bounded) and one entry per written entity per tenant
   (like the write log). Ending or expiring a session frees its map.
 - Per-tenant `guard` setting: `off`, `shadow` (default) or `protect`. Protect (TG3) refuses a
@@ -72,9 +72,12 @@ found", and never puts a tenant into cache bypass.
   Each tenant must be served by one BAiD process: two replicas would keep two ledgers and two
   sets of write numbers, and neither would see the other's writes.
 - Protect is a check before the write, not part of the backend's transaction. Two writes
-  about the same entity can both pass when both checks run before either write is recorded
-  (within one backend round trip); that is the remainder the demo measures above. A store
-  wrapper (ADR-014) widens this window to include its own write and its report back.
+  about the same entity could both pass when both checks ran before either write was
+  recorded (within one backend round trip); that is the remainder the demo measures above.
+  Since C8 (ADR-017, "Proxy mode") a `remember` reserves its write for the length of its
+  backend call, so the second check finds it; the window remains with the guard off or
+  when the tenant's pending limit is reached. A store wrapper (ADR-014) widens the window to
+  include its own write and its report back, unless its check reserves the write.
 - Wrapper mode (ADR-014, the `/v1/ledger/*` endpoints, C5): a store wrapper reports reads,
   checks each write and reports it once applied, with the rules above and the same ledger
   as the proxy path, so the two can share a tenant. Its limits, beyond the proxy's:

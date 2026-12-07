@@ -15,7 +15,8 @@
 //!
 //! # Reservations (ADR-017)
 //!
-//! A store wrapper's check can reserve the write it lets through ([`Ledger::reserve`]): the
+//! A store wrapper's check can reserve the write it lets through ([`Ledger::reserve`]), and a
+//! `remember` reserves its own for the length of its backend call: the
 //! entities get a write number at once, with the reserving session as their newest writer,
 //! so the next session's check finds the write before it reaches the store. While a
 //! reservation is pending, other sessions' reads of its entities are recorded as seen only
@@ -24,15 +25,17 @@
 //! ([`Ledger::release`]) or when it expires. A released or expired reservation keeps its
 //! number as an *assumed* write: the write may have landed. Expiry is judged against the
 //! caller's `now` on every lookup; [`Ledger::expire`] only removes the records and counts
-//! them.
+//! them. While a reservation is pending, BAiD's cache records a result loaded then as read
+//! just below the lowest pending number ([`Ledger::pending_floor`]).
 //!
 //! Ended reservations are remembered for a while ([`ENDED_KEPT_FOR_TTLS`] times their ttl,
 //! at most [`MAX_ENDED_PER_TENANT`] per tenant), so a report retried after its answer was
 //! lost is recognised as a duplicate ([`Report::Duplicate`]) instead of a late report.
 //!
 //! The ledger does not make a check and a reservation atomic by itself: the caller holds
-//! one lock per tenant around the check and [`Ledger::reserve`], and around taking a read's
-//! write number and [`Ledger::note_read`].
+//! one lock per tenant around the check and [`Ledger::reserve`], around [`Ledger::note_read`]
+//! (and taking a read report's write number), and around taking a load's write number with
+//! [`Ledger::pending_floor`].
 //!
 //! # What it does not see
 //!
@@ -40,14 +43,13 @@
 //!   stale by this definition.
 //! - Writes that bypass BAiD (straight to the backend).
 //! - Two writes about the same entity whose checks both run before either is recorded,
-//!   unless the first check reserved its write: neither is reported. In proxy mode the check
-//!   runs before the backend call, so this needs two sessions to write the same entity
-//!   within one backend round trip.
+//!   unless the first check reserved its write: neither is reported. A `remember` reserves
+//!   (C8), so in proxy mode this needs the guard off or the tenant's pending limit reached.
 //! - Entities beyond [`MAX_SEEN_PER_SESSION`] for one session: the session stops recording
 //!   new ones, so later writes about them are not checked.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -214,8 +216,18 @@ struct Reservation {
     session: SessionId,
     /// Distinct, sorted.
     entities: Vec<EntityId>,
+    seq: WriteSeq,
     expires: Instant,
     ttl: Duration,
+}
+
+/// One tenant's pending reservations, in brief.
+#[derive(Debug, Default)]
+struct TenantPending {
+    /// Entities under them (expired ones count until removed).
+    entities: usize,
+    /// Their write numbers, each with its expiry. Numbers are unique per tenant.
+    seqs: BTreeMap<WriteSeq, Instant>,
 }
 
 /// A reservation that ended, remembered until `until`.
@@ -268,8 +280,8 @@ pub struct Ledger {
     seen: DashMap<(TenantId, SessionId), HashMap<EntityId, WriteSeq>>,
     last: DashMap<(TenantId, EntityId), Newest>,
     reservations: DashMap<(TenantId, ReservationId), Reservation>,
-    /// Entities under pending reservations, per tenant.
-    pending: DashMap<TenantId, usize>,
+    /// Pending reservations, per tenant.
+    pending: DashMap<TenantId, TenantPending>,
     /// Recently ended reservations, per tenant.
     ended: DashMap<TenantId, EndedLog>,
     ids: AtomicU64,
@@ -438,17 +450,20 @@ impl Ledger {
         distinct.sort_unstable();
         distinct.dedup();
         {
-            let mut n = self.pending.entry(tenant.clone()).or_default();
-            if *n + distinct.len() > MAX_PENDING_PER_TENANT {
+            let mut p = self.pending.entry(tenant.clone()).or_default();
+            if p.entities + distinct.len() > MAX_PENDING_PER_TENANT {
                 return None;
             }
-            *n += distinct.len();
+            p.entities += distinct.len();
         }
         let Some(seq) = alloc() else {
-            self.unpend(tenant, distinct.len());
+            self.unpend(tenant, distinct.len(), None);
             return None;
         };
         let expires = now + ttl;
+        if let Some(mut p) = self.pending.get_mut(tenant) {
+            p.seqs.insert(seq, expires);
+        }
         let id = loop {
             let id = self.next_id();
             match self.reservations.entry((tenant.clone(), id.clone())) {
@@ -457,6 +472,7 @@ impl Ledger {
                     v.insert(Reservation {
                         session: session.clone(),
                         entities: distinct.clone(),
+                        seq,
                         expires,
                         ttl,
                     });
@@ -614,12 +630,15 @@ impl Ledger {
                 }
             }
         }
-        self.unpend(tenant, r.entities.len());
+        self.unpend(tenant, r.entities.len(), Some(r.seq));
     }
 
-    fn unpend(&self, tenant: &TenantId, entities: usize) {
-        if let Some(mut n) = self.pending.get_mut(tenant) {
-            *n = n.saturating_sub(entities);
+    fn unpend(&self, tenant: &TenantId, entities: usize, seq: Option<WriteSeq>) {
+        if let Some(mut p) = self.pending.get_mut(tenant) {
+            p.entities = p.entities.saturating_sub(entities);
+            if let Some(seq) = seq {
+                p.seqs.remove(&seq);
+            }
         }
     }
 
@@ -633,7 +652,23 @@ impl Ledger {
     /// Entities under pending reservations in `tenant` (expired ones count until
     /// [`Ledger::expire`] removes them).
     pub fn pending_entities(&self, tenant: &TenantId) -> usize {
-        self.pending.get(tenant).map_or(0, |n| *n)
+        self.pending.get(tenant).map_or(0, |p| p.entities)
+    }
+
+    /// The lowest write number of a reservation pending in `tenant` at `now`, if any. A
+    /// backend read made while it is pending may predate its write, so a result loaded then
+    /// must not count as reflecting that number: BAiD's cache records such a result as
+    /// loaded just below it (ADR-017, C8), which makes it invalid for every entity the
+    /// reservation stamped.
+    ///
+    /// Same atomicity as [`Ledger::note_read`]: call under the tenant's lock, together with
+    /// reading the write number it caps.
+    pub fn pending_floor(&self, tenant: &TenantId, now: Instant) -> Option<WriteSeq> {
+        let p = self.pending.get(tenant)?;
+        p.seqs
+            .iter()
+            .find(|(_, expires)| now < **expires)
+            .map(|(seq, _)| *seq)
     }
 
     /// Forgets what `session` has seen. Its writes stay recorded as entities' newest, and
@@ -1146,6 +1181,32 @@ mod tests {
             state_for(&l, "coder", "x", now),
             Some(WriteState::Pending { .. })
         ));
+    }
+
+    #[test]
+    fn the_pending_floor_is_the_lowest_unexpired_reservation() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        assert_eq!(l.pending_floor(&t("a"), now), None);
+        let first = reserve(&l, "planner", &[e("x")], 4, now);
+        let later = now + Duration::from_secs(10);
+        let second = l
+            .reserve(&t("a"), &s("coder"), &[e("y")], later, TTL, || Some(7))
+            .unwrap();
+        assert_eq!(l.pending_floor(&t("a"), later), Some(4));
+        assert_eq!(l.pending_floor(&t("b"), later), None, "per tenant");
+        // Expired but not yet removed: no longer pending.
+        assert_eq!(l.pending_floor(&t("a"), now + TTL), Some(7));
+        l.release(&t("a"), &s("planner"), &first.id, later);
+        assert_eq!(l.pending_floor(&t("a"), later), Some(7));
+        assert_eq!(
+            l.confirm(&t("a"), &s("coder"), &second.id, later),
+            Report::Confirmed
+        );
+        assert_eq!(l.pending_floor(&t("a"), later), None);
+        reserve(&l, "planner", &[e("x")], 9, later);
+        assert_eq!(l.expire(later + TTL), 1);
+        assert_eq!(l.pending_floor(&t("a"), later), None, "removed by expiry");
     }
 
     #[test]

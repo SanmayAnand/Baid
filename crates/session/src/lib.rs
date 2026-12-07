@@ -166,6 +166,12 @@ impl Sessions {
         self.guard.release(tenant, session, id, now)
     }
 
+    /// The lowest write number of a reservation pending in the tenant (see
+    /// [`Ledger::pending_floor`]).
+    pub fn pending_floor(&self, tenant: &TenantId, now: Instant) -> Option<WriteSeq> {
+        self.guard.pending_floor(tenant, now)
+    }
+
     /// Removes reservations that expired by `now`, and forgets ended ones past their time
     /// (see [`Ledger::expire`]).
     pub fn expire_reservations(&self, now: Instant) -> usize {

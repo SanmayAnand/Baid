@@ -167,17 +167,56 @@ wrapper's report confirms the reservation. This ADR covers wrapper mode only.
 
 ### Proxy mode
 
-Out of scope here, pending its own task (C8, after C7). In proxy mode BAiD makes the write
-itself (`remember`), so the check and the backend write may already be serialised per
-entity on the server. ADR-012 attributes 23 of 484 losses in the Neo4j demo to the same
-race within one backend round trip. C8 confirms or rules out the window with a test that
-races two `remember` calls on one entity. Only if there is a window does it close it
-inside the engine (an internal reservation or a per-entity lock), with no API change.
+Built in C8. In proxy mode BAiD makes the write itself (`remember`): it checks, calls the
+backend, then records the write. The check and the backend call were not serialised per
+entity: a test that holds one `remember` inside its backend call shows a teammate's
+`remember` on the same entity passing its check on the same version, and a wrapper's
+check too (`crates/server/tests/proxy_race.rs`). That is the window ADR-012 measured: 23 of
+484 losses in the Neo4j demo.
 
-C8 also covers proxy sessions that read through `/v1/recall` in a tenant whose wrappers
-reserve. Their reads are recorded outside the tenant's lock and served from BAiD's cache,
-and two ways that loses a wrapper's or a proxy's write are listed under "What it doesn't
-fix" below.
+C8 closes it inside the engine, with no API change: a `remember` reserves its write the way
+a wrapper's check does, under the tenant's lock, for the length of its backend call.
+
+- Teammates' checks, through `remember` or the ledger API, find the write `pending` until
+  it is recorded; protect refuses them, shadow reports them. Their reads meanwhile are
+  held below it, as for a wrapper's reservation.
+- The reservation lasts the tenant's `reservation_ttl` or its backend timeout (plus the
+  engine's margin), whichever is longer, so it outlives the backend call.
+- It ends confirmed when the write is recorded: on the backend's acknowledgement, or on a
+  failure that may have applied it (a timeout, a dropped connection), which BAiD already
+  treated as written. A rejection was certainly not applied, but the reservation is
+  released and leaves an assumed write, the rule for every reservation: teammates who read
+  before it re-read once.
+- A request dropped during its backend call (a client that hung up) used to leave a write
+  that may have landed unrecorded. Its reservation now stands for it: it has already
+  invalidated BAiD's cached results and holds teammates' reads until it expires, then
+  stays an assumed write.
+- Cost: two write numbers per `remember` instead of one, one reservation each, counted
+  with the wrappers' (`baid_reservations_total`, `baid_reservations_ended_total`), and
+  the tenant's lock around the check. Nothing is reserved with the guard off, for a
+  `remember` naming no entities, or once the tenant's pending limit is reached (the write
+  then goes ahead unreserved, as before). Entities the backend links to the write that
+  the client did not name are recorded, not reserved.
+
+C8 also closes the two losses for proxy sessions that read through `/v1/recall` in a tenant
+whose wrappers reserve (reproduced in `crates/server/tests/mixed_tenant.rs`):
+
+- *A recall's read was recorded outside the tenant's lock.* Reserving takes the entities'
+  write number and then records the reservation, both under the lock. A recall that read
+  the new number and recorded its read between the two steps counted as having seen a
+  write not yet in the store, and its next `remember` passed. A recall now records its
+  read under the lock, so the reservation is recorded by then and the read is held below
+  it.
+- *A result cached while a reservation was pending outlived it.* A load that started after
+  the reservation took its number was cached as including the reserved write, though it
+  read the backend before that write landed. If the reservation then ended without a report
+  (released, or expired after the write landed), nothing invalidated it: the proxy was
+  served the old version as a hit, counted as having seen the write, and overwrote it.
+  A load now takes its write number under the lock, capped just below the lowest
+  reservation pending in the tenant. A result read while a reservation is pending is then
+  invalid for every entity the reservation stamped, and is never cached as current for
+  them. Results that depend on none of the reserved entities stay valid; nothing changes
+  in a tenant without pending reservations.
 
 ## Consequences
 
@@ -194,8 +233,9 @@ fix" below.
   entities, so BAiD's cached recall results that depend on them are evicted at the check,
   as a report evicts them, and reload from the backend on their next recall. That is one
   load per result per write, earlier than without a reservation, plus extra ones: a result
-  reloaded while the reservation is pending is evicted again by the report, and a
-  reservation released or expired without a write evicts results that were still correct.
+  reloaded while the reservation is pending is not cached as current for its entities
+  (since C8, "Proxy mode"), and a reservation released or expired without a write evicts
+  results that were still correct.
   Only recalls use BAiD's cache (proxy mode); readers through a store wrapper read their
   store. `/metrics` counts the results a reservation evicted
   (`baid_reservation_evictions_total`), so the reloads it causes are visible beside the
@@ -253,7 +293,8 @@ fix" below.
 - ADR-014 is amended, not superseded: the ledger-only API stands, and its "wider window" is
   closed for key reads when the wrapper reserves. ADR-012's limit on two checks before
   either write is recorded applies in wrapper mode only to writes made without a
-  reservation.
+  reservation, and in proxy mode (since C8) only with the guard off or past the pending
+  limit.
 
 ## What it doesn't fix
 
@@ -268,36 +309,15 @@ fix" below.
 - Writes that bypass the wrapper, or are made while BAiD is unreachable, are not reserved.
 - Reservations are in process memory like the rest of the ledger: lost on restart, one
   BAiD per tenant (ADR-012).
-- **Proxy readers in a tenant that wrappers write with reservations** (both reproduced by
-  ignored tests in `crates/server/tests/mixed_tenant.rs`, required cases of C8):
-  - *A recall's read is recorded outside the tenant's lock.* Reserving takes the entity's
-    write number (stamping it in the cache) and then records the reservation, under the
-    lock; a read report takes its number under the same lock. A recall takes its number
-    and records its read without the lock. If it does both between the reservation's two
-    steps, it loads the entity before the wrapper's store write, is recorded as having
-    seen the reserved number, and is not held below it, because the reservation is not
-    recorded yet. The proxy's next `remember` on that entity then passes the check while
-    the wrapper's write is still on its way. Both writes are made on the version both
-    read: whichever reaches the store second overwrites the other, and the guard reports
-    nothing. The window is the time between the two steps, well under a microsecond
-    unless the reserving thread is preempted there, so it is rare, but nothing prevents
-    it.
-  - *A result cached while a reservation was pending outlives it.* A load that starts
-    after a reservation is stamped with a number at or above the reservation's, so the
-    cache treats its result as including the reserved write, though it was read before
-    that write reached the store. While the reservation is pending, the proxy's read of it
-    is held below the reservation as intended. But if the reservation then ends without a
-    report (the write landed and its report was lost, or a release after a store call that
-    wrote anyway), it becomes an assumed write with no new number. The cached result stays
-    valid, a proxy session is served the pre-write version as a hit for up to the tenant's
-    cache `ttl`, is recorded as having seen the assumed write, and its `remember`
-    overwrites the wrapper's write. This needs no unlucky timing, only a lost report, so
-    for proxy readers "unreported writes become visible" above does not hold yet. Readers
-    through a wrapper read the store itself and do see the write.
+- A `remember` the backend rejected leaves an assumed write like any released reservation,
+  though it was certainly not applied: a teammate who read before it is refused (or, in
+  shadow, reported) once, and re-reads.
 
 ## Status
 
 Accepted (2026-12-06). Amends ADR-014. Proposed on 2026-12-05 and built in C7 (server and
 contract; the SDK side is I5). This text matches the build: session end leaves reservations
 to expire, a late report turns an assumed write into a confirmed one, and a retried report
-is a duplicate, not a late report.
+is a duplicate, not a late report. C8 (2026-12-07) added "Proxy mode": `remember` reserves
+its own write, and recalls take the tenant's lock to number their loads and record their
+reads.

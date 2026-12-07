@@ -37,6 +37,11 @@
 //!   number, so a read never gets a reservation's number without seeing the reservation.
 //!   A reservation ends when the write is reported, released ([`Engine::ledger_release`])
 //!   or when the tenant's `reservation_ttl` runs out; unreported, its write is assumed.
+//! - **Proxy writes are reserved too** (C8, ADR-017 "Proxy mode"). A `remember` reserves its
+//!   write for the length of its backend call, so a teammate's check in that window finds
+//!   it. While any reservation is pending, a recall's read of its entities is held below it
+//!   and a result loaded then is never cached as current for them: loads take their write
+//!   number, and recalls record their reads, under the tenant's lock.
 //! - **Stale-if-error** (G23). When the backend times out, is unavailable or its breaker is
 //!   open, an entry that expired less than the tenant's `stale_if_error` ago may be served,
 //!   marked `stale`. Only the TTL is relaxed: write invalidation, read-your-writes and the
@@ -312,6 +317,9 @@ struct Load {
     cache: Arc<dyn CacheStore>,
     index: Arc<EntityIndex>,
     fo: Arc<FailOpen>,
+    sessions: Arc<Sessions>,
+    /// The tenant's ledger lock, unless its guard is off (then it has no reservations).
+    ledger_lock: Option<Arc<Mutex<()>>>,
     /// The tenant's cache epoch when the request began (G24). Odd: do not cache.
     epoch: u64,
     backend: Arc<dyn Backend>,
@@ -331,8 +339,7 @@ impl Load {
         let loaded_at = if TenantEpochs::is_bypass(self.epoch) {
             None
         } else {
-            self.fo
-                .run(Component::Cache, || self.cache.write_seq(&self.tenant))
+            self.loaded_at()
         };
         let mut results = call_backend(
             &self.fo,
@@ -353,6 +360,30 @@ impl Load {
             self.store(&items, loaded_at).await;
         }
         Ok(Arc::new(items))
+    }
+
+    /// The write number the result will reflect: the tenant's current one, but below any
+    /// reservation pending now (ADR-017, C8). A pending write may not be in the backend
+    /// yet, so a result read during it must not count as including it: recorded just below
+    /// the reservation, it is invalid for every entity the reservation stamped, and is
+    /// never served once the reservation ends, however it ends. Taken under the ledger
+    /// lock, as a read report's number is, so a reservation is never half made here. `None`
+    /// (do not cache) if either lookup fails.
+    fn loaded_at(&self) -> Option<WriteSeq> {
+        let _held = self
+            .ledger_lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
+        let at = self
+            .fo
+            .run(Component::Cache, || self.cache.write_seq(&self.tenant))?;
+        if self.ledger_lock.is_none() {
+            return Some(at);
+        }
+        let floor = self.fo.run(Component::Sessions, || {
+            self.sessions.pending_floor(&self.tenant, clock_now())
+        })?;
+        Some(floor.map_or(at, |f| at.min(f.saturating_sub(1))))
     }
 
     /// Caches the result. Best effort: any failure here costs a future miss, never this
@@ -475,6 +506,11 @@ impl Engine {
     /// calls, never across an await.
     fn ledger_lock(&self, tenant: &TenantId) -> Arc<Mutex<()>> {
         Arc::clone(self.ledger_locks.entry(tenant.clone()).or_default().value())
+    }
+
+    /// The tenant's ledger lock if its guard is on: only then can it have reservations.
+    fn guarded_lock(&self, t: &Tenant) -> Option<Arc<Mutex<()>>> {
+        (t.config.guard != GuardMode::Off).then(|| self.ledger_lock(&t.id))
     }
 
     fn backend(&self, t: &Tenant) -> Result<Arc<dyn Backend>, ApiError> {
@@ -664,6 +700,13 @@ impl Engine {
         if let Some(at) = seen_at {
             let shown = packed.items.iter().flat_map(|i| i.entities.iter());
             let asked = req.filters.entity_ids.iter();
+            // Under the ledger lock, as a read report: `at` may already be a reservation's
+            // number (taken before this call), and the lock makes sure that reservation is
+            // recorded by now, so the read is held below it (ADR-017, C8).
+            let lock = self.guarded_lock(t);
+            let _held = lock
+                .as_ref()
+                .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
             let now = clock_now();
             self.fo.run(Component::Sessions, || {
                 self.sessions
@@ -690,6 +733,8 @@ impl Engine {
             cache: Arc::clone(&self.cache),
             index: Arc::clone(&self.index),
             fo: Arc::clone(&self.fo),
+            sessions: Arc::clone(&self.sessions),
+            ledger_lock: self.guarded_lock(t),
             epoch,
             backend: Arc::clone(backend),
             tenant: t.id.clone(),
@@ -719,6 +764,12 @@ impl Engine {
     /// [`Engine::remember`], also checking `based_on`: entities the fact relied on without
     /// being about them (TG4). BAiD reports, or in protect mode refuses, a write when one of
     /// them changed after this session last read it.
+    ///
+    /// Unless the guard is off, a write the check lets through is reserved for the backend
+    /// call (C8), like a store wrapper's: another session's check meanwhile finds it
+    /// `pending`. The reservation ends confirmed when the write is recorded, and released
+    /// when the backend rejects it; if this call is dropped mid-write it expires into an
+    /// assumed write.
     pub async fn remember_based_on(
         &self,
         t: &Tenant,
@@ -746,17 +797,21 @@ impl Engine {
             }
         }
         let backend = self.backend(t)?;
-        let basis = basis(&fact.entities, based_on);
-        // Refused before the backend sees it: nothing to record or invalidate.
-        let (stale_writes, stale_reads) =
-            self.check_write(t, session, &fact.entities, &basis, now)?;
-        // Before the write is recorded (after it, this session is the newest writer); counted
-        // only once the backend acknowledges it.
+        // Refused before the backend sees it: nothing to record or invalidate. Otherwise
+        // the write is reserved for the length of the backend call (C8), so a teammate's
+        // check in the meantime finds it, and the reservation ends when it is recorded.
+        let reserve = t.config.guard != GuardMode::Off && !fact.entities.is_empty();
+        let ttl = t.config.reservation_ttl.get().max(backstop(t));
+        let checked =
+            self.check_and_reserve(t, session, &fact.entities, based_on, reserve, ttl, now)?;
+        let reservation = checked.reservation.map(|r| r.id);
+        // Counted only once the backend acknowledges the write.
         let unchecked = match t.config.guard {
             GuardMode::Off => None,
-            GuardMode::Shadow | GuardMode::Protect => {
-                Some(self.unchecked(t, session, &fact.entities, &basis))
-            }
+            GuardMode::Shadow | GuardMode::Protect => Some(Unchecked {
+                entities: checked.unchecked,
+                named_none: fact.entities.is_empty() && based_on.is_empty(),
+            }),
         };
         let result = call_backend(&self.fo, backstop(t), backend.write(&t.id, &fact)).await;
 
@@ -765,9 +820,18 @@ impl Engine {
             Err(e) => {
                 // A timeout, dropped connection or adapter panic may still have applied the
                 // write, so treat its entities as written: that costs misses, never a wrong
-                // answer. A rejection was definitely not applied.
-                if !matches!(e, BackendError::Rejected(_)) {
+                // answer. A rejection was definitely not applied; its reservation is
+                // released, which leaves an assumed write (ADR-017): teammates who read
+                // before it re-read once.
+                if matches!(e, BackendError::Rejected(_)) {
+                    if let Some(id) = &reservation {
+                        self.ledger_release(t, session, id);
+                    }
+                } else {
                     self.record_write(t, session, &fact.entities, now).await;
+                    if let Some(id) = &reservation {
+                        self.confirm_reservation(t, session, id);
+                    }
                     warn!(tenant = %t.id, error = %e, "write failed; its entities are treated as written");
                 }
                 return Err(e.into());
@@ -779,14 +843,18 @@ impl Engine {
         entities.sort_unstable();
         entities.dedup();
         self.record_write(t, session, &entities, now).await;
+        if let Some(id) = &reservation {
+            // After the write is recorded, so its entities never look unwritten in between.
+            self.confirm_reservation(t, session, id);
+        }
 
         let r = Remembered {
             node: ack.node,
             entities,
             version: ack.version,
             replayed: false,
-            stale_writes,
-            stale_reads,
+            stale_writes: checked.stale_writes,
+            stale_reads: checked.stale_reads,
             unchecked: unchecked
                 .map(|u| self.count_unchecked(t, u))
                 .unwrap_or_default(),
@@ -884,7 +952,8 @@ impl Engine {
             self.sessions.touch(&t.id, session, now);
         });
         let reserve = reserve && t.config.guard != GuardMode::Off;
-        let checked = self.check_and_reserve(t, session, entities, based_on, reserve, now)?;
+        let ttl = t.config.reservation_ttl.get();
+        let checked = self.check_and_reserve(t, session, entities, based_on, reserve, ttl, now)?;
         if checked.reservation.is_some() {
             // After the lock: eviction only frees memory and counts the reloads; the write
             // number already keeps every dependent entry from being served.
@@ -893,9 +962,10 @@ impl Engine {
         Ok(checked)
     }
 
-    /// [`Engine::ledger_check`]'s check and reservation. A reserving check holds the
-    /// tenant's lock from the check to the reservation, so of two reserving checks on one
-    /// entity only the first passes.
+    /// The check and reservation of [`Engine::ledger_check`] and [`Engine::remember`]. A
+    /// reserving check holds the tenant's lock from the check to the reservation, so of two
+    /// reserving checks on one entity only the first passes.
+    #[allow(clippy::too_many_arguments)]
     fn check_and_reserve(
         &self,
         t: &Tenant,
@@ -903,6 +973,7 @@ impl Engine {
         entities: &[EntityId],
         based_on: &[EntityId],
         reserve: bool,
+        ttl: Duration,
         now: Instant,
     ) -> Result<Checked, ApiError> {
         let basis = basis(entities, based_on);
@@ -919,7 +990,7 @@ impl Engine {
             }
         };
         let reservation = if reserve {
-            self.reserve(t, session, entities, now)
+            self.reserve(t, session, entities, ttl, now)
         } else {
             None
         };
@@ -931,18 +1002,18 @@ impl Engine {
         })
     }
 
-    /// Reserves a write the check let through: takes a write number for its entities (which
-    /// stamps them in the cache: only extra misses, see [`Engine::evict_reserved`]) and
-    /// records the reservation. `None` if either fails or the tenant's pending limit is
-    /// reached; never a reason for bypass.
+    /// Reserves a write the check let through, for `ttl`: takes a write number for its
+    /// entities (which stamps them in the cache: only extra misses, see
+    /// [`Engine::evict_reserved`]) and records the reservation. `None` if either fails or
+    /// the tenant's pending limit is reached; never a reason for bypass.
     fn reserve(
         &self,
         t: &Tenant,
         session: &SessionId,
         entities: &[EntityId],
+        ttl: Duration,
         now: Instant,
     ) -> Option<Reservation> {
-        let ttl = t.config.reservation_ttl.get();
         let made = self
             .fo
             .run(Component::Sessions, || {
@@ -1039,28 +1110,33 @@ impl Engine {
         }
         if let Some(id) = reservation {
             // After the write is recorded, so its entities never look unwritten in between.
-            let report = self.fo.run(Component::Sessions, || {
-                self.sessions
-                    .confirm_reservation(&t.id, session, id, clock_now())
-            });
-            match report {
-                Some(Report::Confirmed) => {
-                    self.fo
-                        .counters()
-                        .count_reservations_ended(Ending::Confirmed, 1);
-                }
-                Some(Report::Late { ended }) => {
-                    if let Some(how) = ended {
-                        self.fo.counters().count_reservations_ended(how, 1);
-                    }
-                    self.late_report(t, id);
-                }
-                // The same report raced its retry past the check above: both recorded.
-                Some(Report::Duplicate) => self.duplicate_report(t, id),
-                None => self.late_report(t, id),
-            }
+            self.confirm_reservation(t, session, id);
         }
         Ok(())
+    }
+
+    /// Ends `session`'s reservation `id` because its write was recorded, and counts how.
+    fn confirm_reservation(&self, t: &Tenant, session: &SessionId, id: &ReservationId) {
+        let report = self.fo.run(Component::Sessions, || {
+            self.sessions
+                .confirm_reservation(&t.id, session, id, clock_now())
+        });
+        match report {
+            Some(Report::Confirmed) => {
+                self.fo
+                    .counters()
+                    .count_reservations_ended(Ending::Confirmed, 1);
+            }
+            Some(Report::Late { ended }) => {
+                if let Some(how) = ended {
+                    self.fo.counters().count_reservations_ended(how, 1);
+                }
+                self.late_report(t, id);
+            }
+            // A report raced its own retry past `ledger_written`'s check: both recorded.
+            Some(Report::Duplicate) => self.duplicate_report(t, id),
+            None => self.late_report(t, id),
+        }
     }
 
     fn late_report(&self, t: &Tenant, id: &ReservationId) {
