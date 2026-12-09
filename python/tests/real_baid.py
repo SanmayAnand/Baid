@@ -1,7 +1,8 @@
 """A real `baid` server for the integration tests (tests/integration/, plan task S7).
 
-The server runs on the in-process memory backend, on free loopback ports, with two tenants:
-one in shadow mode and one in protect mode.
+The server runs on the in-process memory backend, on free loopback ports, with three tenants:
+one in shadow mode, one in protect mode, and one in protect mode whose reservations expire
+after a second (ADR-017).
 """
 
 from __future__ import annotations
@@ -21,6 +22,9 @@ from baid import AsyncClient, Client
 
 SHADOW_KEY = "sk-integration-shadow"
 PROTECT_KEY = "sk-integration-protect"
+SHORT_TTL_KEY = "sk-integration-short-ttl"
+SHORT_TTL = 1.0
+"""Seconds: the `reservation_ttl` of the third tenant, for tests that wait for an expiry."""
 START_TIMEOUT = 30.0
 
 CONFIG = """\
@@ -41,6 +45,14 @@ api_key_env = "BAID_TEST_KEY_PROTECT"
 adapter = "memory"
 adapter_url = "memory://"
 guard = "protect"
+
+[[tenants]]
+id = "short-ttl"
+api_key_env = "BAID_TEST_KEY_SHORT_TTL"
+adapter = "memory"
+adapter_url = "memory://"
+guard = "protect"
+reservation_ttl = "1s"
 """
 
 
@@ -70,6 +82,7 @@ class BaidServer:
             **os.environ,
             "BAID_TEST_KEY_SHADOW": SHADOW_KEY,
             "BAID_TEST_KEY_PROTECT": PROTECT_KEY,
+            "BAID_TEST_KEY_SHORT_TTL": SHORT_TTL_KEY,
         }
         with self.log.open("ab") as log:
             self._process = subprocess.Popen(

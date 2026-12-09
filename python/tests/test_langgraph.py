@@ -6,8 +6,11 @@ async API (`aput`, `aget`, ...), which go through `batch` and `abatch` respectiv
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import threading
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -28,7 +31,8 @@ from langgraph.store.memory import InMemoryStore
 import baid.langgraph
 from baid import Retry, StaleWriteError
 from baid.langgraph import MAX_ENTITY_ID, WRAPPER_TIMEOUT, BaidStore, entity_id
-from fake_baid import KEY, FakeBaid, error, refuse_to_connect
+from baid.models import Reservation
+from fake_baid import KEY, FakeBaid, error, pending, refuse_to_connect, reserved
 
 pytestmark = pytest.mark.anyio
 
@@ -90,13 +94,17 @@ class Calls:
 
 
 def wrap(
-    fake: FakeBaid, flavor: str, inner: InMemoryStore | None = None, retry: Retry = ONCE
+    fake: FakeBaid,
+    flavor: str,
+    inner: InMemoryStore | None = None,
+    retry: Retry = ONCE,
+    **options: Any,
 ) -> tuple[BaidStore, Calls]:
     inner = inner if inner is not None else InMemoryStore()
     if flavor == "sync":
-        store = BaidStore(inner, "planner", client=fake.sync_client(retry))
+        store = BaidStore(inner, "planner", client=fake.sync_client(retry), **options)
     else:
-        store = BaidStore(inner, "planner", async_client=fake.async_client(retry))
+        store = BaidStore(inner, "planner", async_client=fake.async_client(retry), **options)
     return store, Calls(store, flavor)
 
 
@@ -207,6 +215,198 @@ async def test_a_large_batch_is_split_at_the_apis_limits(flavor: str) -> None:
         ("writes", 64),
         ("writes", 1),
     ]
+
+
+# --- Reservations (ADR-017) ---------------------------------------------------------------------
+
+
+class FailingStore(InMemoryStore):
+    """A store whose writes raise `error` at once."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def batch(self, ops: Iterable[Op]) -> list[Result]:
+        raise self.error
+
+    async def abatch(self, ops: Iterable[Op]) -> list[Result]:
+        raise self.error
+
+
+class HangingStore(InMemoryStore):
+    """A store whose writes wait until `go` is set, then write."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.go = threading.Event()
+        self.started = threading.Event()
+
+    def batch(self, ops: Iterable[Op]) -> list[Result]:
+        self.started.set()
+        self.go.wait(10)
+        return super().batch(ops)
+
+    async def abatch(self, ops: Iterable[Op]) -> list[Result]:
+        self.started.set()
+        give_up = time.monotonic() + 10
+        while not self.go.is_set() and time.monotonic() < give_up:
+            await asyncio.sleep(0.005)
+        return await super().abatch(ops)
+
+
+def paths(fake: FakeBaid) -> list[str]:
+    return [r.url.path.removeprefix("/v1/ledger/") for r in fake.requests]
+
+
+async def test_a_put_reserves_and_its_report_confirms_the_reservation(flavor: str) -> None:
+    fake = FakeBaid(reserved("r-1"), NOTED)
+    inner = InMemoryStore()
+    _, api = wrap(fake, flavor, inner)
+    await api.put("renewal")
+    check, report = fake.bodies()
+    assert check["reserve"] is True
+    assert report["reservation"] == "r-1"
+    assert inner.get(NS, "renewal") is not None
+
+
+async def test_reserve_false_checks_without_reserving(flavor: str) -> None:
+    fake = FakeBaid(CHECKED, NOTED)
+    _, api = wrap(fake, flavor, reserve=False)
+    await api.put("renewal")
+    check, report = fake.bodies()
+    assert "reserve" not in check
+    assert "reservation" not in report
+
+
+async def test_each_chunk_reports_its_own_reservation(flavor: str) -> None:
+    fake = FakeBaid(reserved("r-1"), reserved("r-2"), NOTED, NOTED)
+    _, api = wrap(fake, flavor)
+    await api.batch([PutOp(NS, f"k{i}", {"i": i}) for i in range(65)])
+    reports = [b.get("reservation") for b in fake.bodies()[2:]]
+    assert reports == ["r-1", "r-2"]
+
+
+async def test_a_store_error_after_a_reservation_releases_it_and_is_raised(flavor: str) -> None:
+    fake = FakeBaid(reserved("r-1"), NOTED)
+    store, api = wrap(fake, flavor, FailingStore(RuntimeError("disk full")))
+    with pytest.raises(RuntimeError, match="disk full"):
+        await api.put("renewal")
+    assert paths(fake) == ["check", "release"]
+    assert fake.bodies()[1] == {"session_id": store.session_id, "reservation": "r-1"}
+    assert store.stats.store_timeouts == 0
+
+
+async def test_a_timeout_error_from_the_store_itself_is_released_like_any_error(
+    flavor: str,
+) -> None:
+    fake = FakeBaid(reserved("r-1"), NOTED)
+    store, api = wrap(fake, flavor, FailingStore(TimeoutError("store says so")))
+    with pytest.raises(TimeoutError, match="store says so"):
+        await api.put("renewal")
+    assert paths(fake) == ["check", "release"]
+    assert store.stats.store_timeouts == 0
+
+
+async def test_a_failed_release_still_raises_the_store_error(flavor: str) -> None:
+    fake = FakeBaid(reserved("r-1"), refuse_to_connect)
+    _, api = wrap(fake, flavor, FailingStore(RuntimeError("disk full")))
+    with pytest.raises(RuntimeError, match="disk full"):
+        await api.put("renewal")
+    assert paths(fake) == ["check", "release"]
+
+
+async def test_a_store_write_past_its_bound_raises_and_keeps_the_reservation(
+    flavor: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    inner = HangingStore()
+    # Half of the reservation's 200 ms is shorter than store_timeout: the bound is 100 ms.
+    fake = FakeBaid(reserved("r-1", expires_in_ms=200))
+    store, api = wrap(fake, flavor, inner, store_timeout=5.0)
+    start = time.monotonic()
+    try:
+        with (
+            caplog.at_level(logging.WARNING, logger="baid"),
+            pytest.raises(TimeoutError, match="left to expire"),
+        ):
+            await api.put("renewal")
+        took = time.monotonic() - start
+    finally:
+        inner.go.set()
+    assert 0.09 <= took < 2.0
+    assert paths(fake) == ["check"], "neither released nor reported"
+    assert store.stats.store_timeouts == 1
+    assert store.stats.unguarded_writes == 0
+    assert any("left to expire" in r.getMessage() for r in caplog.records)
+
+
+async def test_the_bound_is_store_timeout_when_that_is_shorter(flavor: str) -> None:
+    inner = HangingStore()
+    fake = FakeBaid(reserved("r-1", expires_in_ms=600_000))
+    store, api = wrap(fake, flavor, inner, store_timeout=0.05)
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            await api.put("renewal")
+        took = time.monotonic() - start
+    finally:
+        inner.go.set()
+    assert took < 2.0
+    assert store.stats.store_timeouts == 1
+
+
+async def test_without_a_reservation_the_store_write_is_not_bounded(flavor: str) -> None:
+    inner = HangingStore()
+    fake = FakeBaid(CHECKED, NOTED)  # guard = off: no reservation comes back
+    store, api = wrap(fake, flavor, inner, store_timeout=0.01)
+    threading.Timer(0.1, inner.go.set).start()
+    await api.put("renewal")
+    assert inner.get(NS, "renewal") is not None
+    assert store.stats.store_timeouts == 0
+
+
+async def test_a_refusal_of_a_later_chunk_releases_the_earlier_reservations(
+    flavor: str,
+) -> None:
+    refused = error(409, "stale_write", False, stale_writes=[pending(E + "k64")])
+    fake = FakeBaid(reserved("r-1"), refused, NOTED)
+    inner = InMemoryStore()
+    store, api = wrap(fake, flavor, inner)
+    with pytest.raises(StaleWriteError) as caught:
+        await api.batch([PutOp(NS, f"k{i}", {"i": i}) for i in range(65)])
+    assert caught.value.pending
+    assert paths(fake) == ["check", "check", "release"]
+    assert fake.bodies()[2] == {"session_id": store.session_id, "reservation": "r-1"}
+    assert inner.search(NS) == [], "nothing written"
+
+
+@pytest.mark.parametrize("flavor", ["async"], indirect=True)
+async def test_a_cancelled_store_write_keeps_its_reservation(flavor: str) -> None:
+    inner = HangingStore()
+    fake = FakeBaid(reserved("r-1"))
+    _, api = wrap(fake, flavor, inner)
+    task = asyncio.create_task(api.put("renewal"))
+    while not inner.started.is_set():
+        await asyncio.sleep(0.005)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    inner.go.set()
+    assert paths(fake) == ["check"], "a crash between check and write leaves it to expire"
+
+
+def test_the_bound_is_half_the_shortest_reservation_or_store_timeout() -> None:
+    writes = baid.langgraph._Writes(["a", "b"])
+    writes.reserved = [Reservation(id="r-1", expires_in_ms=60_000)]
+    assert writes.bound(10.0) == 10.0
+    writes.reserved.append(Reservation(id="r-2", expires_in_ms=200))
+    assert writes.bound(10.0) == 0.1
+    assert writes.bound(0.05) == 0.05
+
+
+def test_store_timeout_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="store_timeout"):
+        BaidStore(InMemoryStore(), "planner", client=FakeBaid().sync_client(), store_timeout=0)
 
 
 # --- What BAiD finds -----------------------------------------------------------------------------

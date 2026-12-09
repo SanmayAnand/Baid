@@ -28,9 +28,11 @@ from fake_baid import (
     KEY,
     FakeBaid,
     error,
+    pending,
     recalled,
     refuse_to_connect,
     remembered,
+    reserved,
     time_out,
 )
 
@@ -308,6 +310,93 @@ async def test_ledger_reports_are_retried_when_baid_does_not_answer() -> None:
     async with fake.client() as baid:
         await baid.record_write("s", ["a"])
     assert len(fake.requests) == 2
+
+
+async def test_a_reserving_check_returns_the_reservation_and_the_report_names_it() -> None:
+    fake = FakeBaid(reserved("r-7", 12_000), httpx.Response(204), httpx.Response(204))
+    async with fake.client() as baid:
+        found = await baid.check_write("s", ["a"], reserve=True)
+        assert found.reservation is not None
+        assert (found.reservation.id, found.reservation.expires_in_ms) == ("r-7", 12_000)
+        await baid.record_write("s", ["a"], reservation="r-7")
+        await baid.release("s", "r-7")
+    assert [r.url.path for r in fake.requests] == [
+        "/v1/ledger/check",
+        "/v1/ledger/writes",
+        "/v1/ledger/release",
+    ]
+    assert fake.bodies() == [
+        {"session_id": "s", "entities": ["a"], "reserve": True},
+        {"session_id": "s", "entities": ["a"], "reservation": "r-7"},
+        {"session_id": "s", "reservation": "r-7"},
+    ]
+
+
+async def test_a_check_without_reserve_sends_no_reserve_field() -> None:
+    fake = FakeBaid(httpx.Response(200, json={}))
+    async with fake.client() as baid:
+        found = await baid.check_write("s", ["a"], reserve=False)
+    assert found.reservation is None
+    assert fake.bodies() == [{"session_id": "s", "entities": ["a"]}]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [time_out, error(500, "internal", True), error(503, "backend_unavailable", True)],
+    ids=["no answer", "internal", "backend unavailable"],
+)
+async def test_a_reserving_check_is_not_retried_when_baid_may_have_reserved(
+    first: Callable[[httpx.Request], httpx.Response] | httpx.Response,
+) -> None:
+    fake = FakeBaid(first, reserved())
+    async with fake.client() as baid:
+        with pytest.raises(BaidError):
+            await baid.check_write("s", ["a"], reserve=True)
+    assert len(fake.requests) == 1, "a retry could leave a second reservation behind"
+
+
+@pytest.mark.parametrize(
+    "first",
+    [refuse_to_connect, error(429, "rate_limited", True)],
+    ids=["refused connection", "rate limited"],
+)
+async def test_a_reserving_check_is_retried_when_baid_never_acted_on_it(
+    first: Callable[[httpx.Request], httpx.Response] | httpx.Response,
+) -> None:
+    fake = FakeBaid(first, reserved())
+    async with fake.client() as baid:
+        found = await baid.check_write("s", ["a"], reserve=True)
+    assert found.reservation is not None
+    assert len(fake.requests) == 2
+
+
+async def test_a_plain_check_is_still_retried_when_baid_does_not_answer() -> None:
+    fake = FakeBaid(time_out, httpx.Response(200, json={}))
+    async with fake.client() as baid:
+        await baid.check_write("s", ["a"])
+    assert len(fake.requests) == 2
+
+
+async def test_a_release_is_retried_when_baid_does_not_answer() -> None:
+    fake = FakeBaid(time_out, httpx.Response(204))
+    async with fake.client() as baid:
+        await baid.release("s", "r-1")
+    assert len(fake.requests) == 2
+
+
+async def test_the_shadow_warning_marks_pending_and_assumed_writes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assumed = {"entity": "b", "seen": 1, "latest": 3, "by": "coder-1", "assumed": True}
+    plain = {"entity": "c", "seen": 1, "latest": 4, "by": "coder-1"}
+    fake = FakeBaid(
+        httpx.Response(200, json={"stale_writes": [pending("a"), assumed, plain]}),
+    )
+    async with fake.client() as baid:
+        with caplog.at_level(logging.WARNING, logger="baid"):
+            await baid.check_write("s", ["a", "b", "c"])
+    (record,) = caplog.records
+    assert record.getMessage().endswith(": a (pending), b (assumed), c")
 
 
 async def test_a_single_string_of_entities_is_refused_for_ledger_calls() -> None:

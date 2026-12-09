@@ -30,6 +30,7 @@ from .client import (
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_TIMEOUT,
     Retry,
+    _check_body,
     _http_options,
     _ids,
     _json,
@@ -47,6 +48,7 @@ from .guard import DEFAULT_ATTEMPTS, Fact, Rebuild, _check_attempts, _rebuilt
 from .models import (
     LedgerCheckResponse,
     LedgerReadRequest,
+    LedgerReleaseRequest,
     RecallResponse,
     RememberResponse,
     WhoAmI,
@@ -178,14 +180,25 @@ class Client:
         entities: Sequence[str],
         *,
         based_on: Sequence[str] | None = None,
+        reserve: bool = False,
     ) -> LedgerCheckResponse:
         """The stale check `remember` runs, for a write the caller is about to make itself.
 
         Raises `StaleWriteError` if BAiD refuses it (guard = protect): do not write then. In
         shadow mode the findings come back on the result and are logged as a warning.
+
+        With `reserve` (ADR-017), a write the check lets through is also reserved, and the
+        result's `reservation` says for how long: teammates' checks find it `pending` until
+        it ends. End it with `record_write(..., reservation=)` once the write is applied, or
+        `release` if the store write failed; otherwise it expires and BAiD assumes the write
+        was made. No reservation comes back when the guard is off or BAiD could not make one.
+        A reserving check is retried only after errors that show BAiD never acted on it, so
+        a lost answer never leaves a second reservation behind.
         """
-        body = _ledger_write_body(session_id, entities, based_on)
-        result = self._call("POST", "/v1/ledger/check", body, LedgerCheckResponse)
+        body = _check_body(session_id, entities, based_on, reserve)
+        result = self._call(
+            "POST", "/v1/ledger/check", body, LedgerCheckResponse, repeatable=not reserve
+        )
         _log_findings(session_id, result, "check")
         return result
 
@@ -195,11 +208,20 @@ class Client:
         entities: Sequence[str],
         *,
         based_on: Sequence[str] | None = None,
+        reservation: str | None = None,
     ) -> None:
         """Tell BAiD that session `session_id` applied a write about `entities` to the team's
-        own store. Send it after every applied write; repeating it is harmless."""
-        body = _ledger_write_body(session_id, entities, based_on)
+        own store. Send it after every applied write; repeating it is harmless. Name the
+        `reservation` its check made, if any: this confirms and ends it."""
+        body = _ledger_write_body(session_id, entities, based_on, reservation)
         self._call_empty("POST", "/v1/ledger/writes", body)
+
+    def release(self, session_id: str, reservation: str) -> None:
+        """End `reservation` because its store write failed and was not applied (ADR-017).
+        Its entities become an assumed write, and teammates' reads are no longer held back.
+        Releasing a reservation that already ended is not an error."""
+        body = _json(LedgerReleaseRequest(session_id=session_id, reservation=reservation))
+        self._call_empty("POST", "/v1/ledger/release", body)
 
     # --- Transport, errors and retries -----------------------------------------------------
 
@@ -219,9 +241,14 @@ class Client:
         path: str,
         payload: dict[str, Any] | None,
         model: type[_Model],
+        *,
+        repeatable: bool = True,
     ) -> _Model:
         result = _with_retries(
-            self.retry, f"{method} {path}", lambda: self._send(method, path, payload, model)
+            self.retry,
+            f"{method} {path}",
+            lambda: self._send(method, path, payload, model),
+            repeatable=repeatable,
         )
         assert result is not None  # a model was asked for, so a success parsed into one
         return result
@@ -366,7 +393,12 @@ class Session(_SessionState):
 
 
 def _with_retries(
-    policy: Retry, what: str, send: Callable[[], _T], *, give_up: float | None = None
+    policy: Retry,
+    what: str,
+    send: Callable[[], _T],
+    *,
+    give_up: float | None = None,
+    repeatable: bool = True,
 ) -> _T:
     deadline = time.monotonic() + policy.total
     if give_up is not None:
@@ -375,7 +407,7 @@ def _with_retries(
         try:
             return send()
         except BaidError as e:
-            wait = _retry_wait(policy, attempt, deadline, what, e)
+            wait = _retry_wait(policy, attempt, deadline, what, e, repeatable=repeatable)
             if wait is None:
                 raise
             time.sleep(wait)
