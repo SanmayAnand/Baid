@@ -27,7 +27,9 @@ use server::engine::{Checked, Engine};
 use server::http::error::ApiError;
 use server::http::public_router;
 use server::state::State;
-use session::{Ending, ReservationId, Sessions, StaleWrite, WriteState, MAX_PENDING_PER_TENANT};
+use session::{
+    Ending, ReservationId, Sessions, Source, StaleWrite, WriteState, MAX_PENDING_PER_TENANT,
+};
 use tower::ServiceExt;
 
 const TTL: Duration = Duration::from_secs(30);
@@ -126,7 +128,9 @@ fn refusal(r: Result<Checked, ApiError>) -> Vec<StaleWrite> {
 }
 
 fn ended(e: &Engine, how: Ending) -> u64 {
-    e.fail_open().counters().reservations_ended(how)
+    e.fail_open()
+        .counters()
+        .reservations_ended(Source::Wrapper, how)
 }
 
 fn late(e: &Engine) -> u64 {
@@ -163,7 +167,10 @@ async fn a_reserved_write_refuses_a_teammates_check_until_it_is_reported_and_rea
     assert_eq!(stale[0].state, WriteState::Confirmed, "the reported write");
     coder.read(&["ticket"]);
     assert!(coder.check(&["ticket"]).is_ok());
-    assert_eq!(e.fail_open().counters().reservations_made(), 2);
+    assert_eq!(
+        e.fail_open().counters().reservations_made(Source::Wrapper),
+        2
+    );
     assert_eq!(e.fail_open().counters().late_reports(), 0);
 }
 
@@ -186,7 +193,10 @@ async fn a_refused_check_reserves_nothing() {
         sid("planner"),
         "the refused coder reserved nothing"
     );
-    assert_eq!(e.fail_open().counters().reservations_made(), 1);
+    assert_eq!(
+        e.fail_open().counters().reservations_made(Source::Wrapper),
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -469,11 +479,16 @@ async fn guard_off_and_unreserved_checks_reserve_nothing() {
     assert!(plain.reservation.is_none());
     assert!(coder.check(&["ticket"]).is_ok(), "nothing was recorded");
     assert_eq!(
-        e.fail_open().counters().reservations_made(),
+        e.fail_open().counters().reservations_made(Source::Wrapper),
         1,
         "the coder's"
     );
-    assert_eq!(e.fail_open().counters().reservations_skipped(), 0);
+    assert_eq!(
+        e.fail_open()
+            .counters()
+            .reservations_skipped(Source::Wrapper),
+        0
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -490,7 +505,12 @@ async fn past_the_pending_limit_the_check_answers_without_reserving() {
     }
     let c = wrapper(&e, &t, "coder").check(&["one-more"]).unwrap();
     assert!(c.reservation.is_none());
-    assert_eq!(e.fail_open().counters().reservations_skipped(), 1);
+    assert_eq!(
+        e.fail_open()
+            .counters()
+            .reservations_skipped(Source::Wrapper),
+        1
+    );
     planner.release(&ids[0]);
     assert!(wrapper(&e, &t, "coder")
         .check(&["one-more"])
@@ -589,11 +609,16 @@ async fn the_counters_are_on_metrics() {
     planner.written(&["c"], Some(&id)).await;
     let text = e.fail_open().counters().prometheus_text();
     for line in [
-        "baid_reservations_total 2",
-        "baid_reservations_skipped_total 0",
-        "baid_reservations_ended_total{ending=\"confirmed\"} 1",
-        "baid_reservations_ended_total{ending=\"released\"} 1",
-        "baid_reservations_ended_total{ending=\"expired\"} 0",
+        "baid_reservations_total{source=\"wrapper\"} 2",
+        "baid_reservations_total{source=\"proxy\"} 0",
+        "baid_reservations_skipped_total{source=\"wrapper\"} 0",
+        "baid_reservations_skipped_total{source=\"proxy\"} 0",
+        "baid_reservations_ended_total{source=\"wrapper\",ending=\"confirmed\"} 1",
+        "baid_reservations_ended_total{source=\"wrapper\",ending=\"released\"} 1",
+        "baid_reservations_ended_total{source=\"wrapper\",ending=\"expired\"} 0",
+        "baid_reservations_ended_total{source=\"proxy\",ending=\"confirmed\"} 0",
+        "baid_reservations_ended_total{source=\"proxy\",ending=\"released\"} 0",
+        "baid_reservations_ended_total{source=\"proxy\",ending=\"expired\"} 0",
         "baid_late_reports_total 1",
         "baid_duplicate_reports_total 1",
         "baid_reservation_evictions_total 0",

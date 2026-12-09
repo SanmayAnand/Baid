@@ -172,6 +172,32 @@ pub enum Report {
     Duplicate,
 }
 
+/// Who made a reservation. Kept with it so the ways reservations end can be counted apart
+/// ([`Ledger::expire`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A store wrapper's reserving check (ADR-017).
+    Wrapper,
+    /// A `remember`, for the length of its backend call (proxy mode, C8).
+    Proxy,
+}
+
+/// Reservations [`Ledger::expire`] removed, by who made them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Expired {
+    /// Made by store wrappers' checks.
+    pub wrapper: usize,
+    /// Made by `remember` calls.
+    pub proxy: usize,
+}
+
+impl Expired {
+    /// All of them.
+    pub fn total(&self) -> usize {
+        self.wrapper + self.proxy
+    }
+}
+
 /// How a reservation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -219,6 +245,7 @@ struct Reservation {
     seq: WriteSeq,
     expires: Instant,
     ttl: Duration,
+    source: Source,
 }
 
 /// One tenant's pending reservations, in brief.
@@ -432,11 +459,13 @@ impl Ledger {
             .collect()
     }
 
-    /// Reserves a write by `session` about `entities`, for `ttl` from `now`. `alloc` takes
-    /// the write number (from the tenant's sequence). Returns `None`, reserving nothing, if
-    /// the tenant already has [`MAX_PENDING_PER_TENANT`] entities pending or `alloc` fails.
+    /// Reserves a write by `session` about `entities`, for `ttl` from `now`, made by
+    /// `source`. `alloc` takes the write number (from the tenant's sequence). Returns
+    /// `None`, reserving nothing, if the tenant already has [`MAX_PENDING_PER_TENANT`]
+    /// entities pending or `alloc` fails.
     ///
     /// Not atomic with the check that precedes it: see the module docs.
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         &self,
         tenant: &TenantId,
@@ -444,6 +473,7 @@ impl Ledger {
         entities: &[EntityId],
         now: Instant,
         ttl: Duration,
+        source: Source,
         alloc: impl FnOnce() -> Option<WriteSeq>,
     ) -> Option<Reserved> {
         let mut distinct = entities.to_vec();
@@ -475,6 +505,7 @@ impl Ledger {
                         seq,
                         expires,
                         ttl,
+                        source,
                     });
                     break id;
                 }
@@ -561,21 +592,25 @@ impl Ledger {
     }
 
     /// Removes reservations that expired by `now`; their entities stay assumed writes.
-    /// Returns how many went. Lookups already treat them as expired; this frees the memory
-    /// and the tenant's pending allowance. Also forgets ended reservations past their time.
-    pub fn expire(&self, now: Instant) -> usize {
+    /// Returns how many went, by who made them. Lookups already treat them as expired; this
+    /// frees the memory and the tenant's pending allowance. Also forgets ended reservations
+    /// past their time.
+    pub fn expire(&self, now: Instant) -> Expired {
         let due: Vec<(TenantId, ReservationId)> = self
             .reservations
             .iter()
             .filter(|r| r.value().expires <= now)
             .map(|r| r.key().clone())
             .collect();
-        let mut gone = 0;
+        let mut gone = Expired::default();
         for key in due {
             if let Some((_, r)) = self.reservations.remove_if(&key, |_, r| r.expires <= now) {
                 self.settle(&key.0, &key.1, &r);
                 self.log_ended(&key.0, &key.1, &r, false, now);
-                gone += 1;
+                match r.source {
+                    Source::Wrapper => gone.wrapper += 1,
+                    Source::Proxy => gone.proxy += 1,
+                }
             }
         }
         self.ended.retain(|_, log| {
@@ -931,8 +966,16 @@ mod tests {
         seq: WriteSeq,
         now: Instant,
     ) -> Reserved {
-        l.reserve(&t("a"), &s(who), entities, now, TTL, || Some(seq))
-            .unwrap()
+        l.reserve(
+            &t("a"),
+            &s(who),
+            entities,
+            now,
+            TTL,
+            Source::Wrapper,
+            || Some(seq),
+        )
+        .unwrap()
     }
 
     fn state_for(l: &Ledger, reader: &str, entity: &str, now: Instant) -> Option<WriteState> {
@@ -1044,13 +1087,40 @@ mod tests {
         assert!(l
             .stale_writes(&t("a"), &s("coder"), &[e("x")], at)
             .is_empty());
-        assert_eq!(l.expire(just_before), 0);
-        assert_eq!(l.expire(at), 1);
+        assert_eq!(l.expire(just_before).total(), 0);
+        assert_eq!(
+            l.expire(at),
+            Expired {
+                wrapper: 1,
+                proxy: 0
+            }
+        );
         assert_eq!(l.pending_entities(&t("a")), 0);
         assert_eq!(
             l.confirm(&t("a"), &s("planner"), &r.id, at),
             Report::Late { ended: None }
         );
+    }
+
+    #[test]
+    fn expiry_counts_reservations_by_who_made_them() {
+        let l = Ledger::new();
+        let now = Instant::now();
+        reserve(&l, "planner", &[e("x")], 1, now);
+        for (seq, who) in [(2, "coder"), (3, "tester")] {
+            l.reserve(&t("a"), &s(who), &[e(who)], now, TTL, Source::Proxy, || {
+                Some(seq)
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            l.expire(now + TTL),
+            Expired {
+                wrapper: 1,
+                proxy: 2
+            }
+        );
+        assert_eq!(l.expire(now + TTL).total(), 0, "each counted once");
     }
 
     #[test]
@@ -1191,7 +1261,15 @@ mod tests {
         let first = reserve(&l, "planner", &[e("x")], 4, now);
         let later = now + Duration::from_secs(10);
         let second = l
-            .reserve(&t("a"), &s("coder"), &[e("y")], later, TTL, || Some(7))
+            .reserve(
+                &t("a"),
+                &s("coder"),
+                &[e("y")],
+                later,
+                TTL,
+                Source::Wrapper,
+                || Some(7),
+            )
             .unwrap();
         assert_eq!(l.pending_floor(&t("a"), later), Some(4));
         assert_eq!(l.pending_floor(&t("b"), later), None, "per tenant");
@@ -1205,7 +1283,7 @@ mod tests {
         );
         assert_eq!(l.pending_floor(&t("a"), later), None);
         reserve(&l, "planner", &[e("x")], 9, later);
-        assert_eq!(l.expire(later + TTL), 1);
+        assert_eq!(l.expire(later + TTL).total(), 1);
         assert_eq!(l.pending_floor(&t("a"), later), None, "removed by expiry");
     }
 
@@ -1218,20 +1296,44 @@ mod tests {
             .collect();
         let r = reserve(&l, "planner", &many, 1, now);
         let mut called = false;
-        let over = l.reserve(&t("a"), &s("coder"), &[e("one-more")], now, TTL, || {
-            called = true;
-            Some(2)
-        });
+        let over = l.reserve(
+            &t("a"),
+            &s("coder"),
+            &[e("one-more")],
+            now,
+            TTL,
+            Source::Wrapper,
+            || {
+                called = true;
+                Some(2)
+            },
+        );
         assert!(over.is_none());
         assert!(!called, "no write number taken when refused");
         assert!(
-            l.reserve(&t("b"), &s("coder"), &[e("one-more")], now, TTL, || Some(1))
-                .is_some(),
+            l.reserve(
+                &t("b"),
+                &s("coder"),
+                &[e("one-more")],
+                now,
+                TTL,
+                Source::Wrapper,
+                || Some(1)
+            )
+            .is_some(),
             "per tenant"
         );
         l.release(&t("a"), &s("planner"), &r.id, now);
         assert!(l
-            .reserve(&t("a"), &s("coder"), &[e("one-more")], now, TTL, || Some(3))
+            .reserve(
+                &t("a"),
+                &s("coder"),
+                &[e("one-more")],
+                now,
+                TTL,
+                Source::Wrapper,
+                || Some(3)
+            )
             .is_some());
     }
 
@@ -1241,7 +1343,15 @@ mod tests {
         let now = Instant::now();
         l.note_read(&t("a"), &s("coder"), [&e("x")], 0, now);
         assert!(l
-            .reserve(&t("a"), &s("planner"), &[e("x")], now, TTL, || None)
+            .reserve(
+                &t("a"),
+                &s("planner"),
+                &[e("x")],
+                now,
+                TTL,
+                Source::Wrapper,
+                || None
+            )
             .is_none());
         assert_eq!(l.pending_entities(&t("a")), 0);
         assert!(l
@@ -1305,7 +1415,7 @@ mod tests {
         let l = Ledger::new();
         let now = Instant::now();
         let r = reserve(&l, "planner", &[e("x")], 1, now);
-        assert_eq!(l.expire(now + TTL), 1);
+        assert_eq!(l.expire(now + TTL).total(), 1);
         assert!(!l.already_reported(&t("a"), &s("planner"), &r.id, now + TTL));
         let later = now + TTL + Duration::from_secs(5);
         assert_eq!(

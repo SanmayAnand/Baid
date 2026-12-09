@@ -20,7 +20,7 @@ use pack::TruncatingPacker;
 use server::auth::Tenant;
 use server::engine::{Engine, Remembered};
 use server::http::error::ApiError;
-use session::{Ending, Sessions, StaleWrite, WriteState};
+use session::{Ending, Sessions, Source, StaleWrite, WriteState};
 use tokio::sync::oneshot;
 
 fn acme() -> TenantId {
@@ -147,11 +147,17 @@ async fn a_remember_in_flight_refuses_a_teammates_remember() {
         1,
         "the coder's write never left"
     );
+    let counters = e.fail_open().counters();
+    assert_eq!(counters.reservations_made(Source::Proxy), 1);
     assert_eq!(
-        e.fail_open()
-            .counters()
-            .reservations_ended(Ending::Confirmed),
+        counters.reservations_ended(Source::Proxy, Ending::Confirmed),
         1
+    );
+    assert_eq!(counters.reservations_made(Source::Wrapper), 0);
+    assert_eq!(
+        counters.reservations_ended(Source::Wrapper, Ending::Confirmed),
+        0,
+        "a remember's reservation is not counted as a wrapper's"
     );
     // Once the coder reads the planner's write, its own goes through.
     assert_eq!(
@@ -241,12 +247,27 @@ async fn a_rejected_remember_leaves_an_assumed_write() {
         matches!(r, Err(ApiError::Backend(BackendError::Rejected(_)))),
         "{r:?}"
     );
+    let counters = e.fail_open().counters();
+    assert_eq!(counters.remembers_rejected(), 1);
     assert_eq!(
-        e.fail_open()
-            .counters()
-            .reservations_ended(Ending::Released),
+        counters.reservations_ended(Source::Proxy, Ending::Released),
         1
     );
+    assert_eq!(
+        counters.reservations_ended(Source::Wrapper, Ending::Released),
+        0
+    );
+    let text = counters.prometheus_text();
+    for line in [
+        "baid_remembers_rejected_total 1",
+        "baid_reservations_ended_total{source=\"proxy\",ending=\"released\"} 1",
+        "baid_reservations_ended_total{source=\"wrapper\",ending=\"released\"} 0",
+    ] {
+        assert!(
+            text.lines().any(|l| l == line),
+            "missing {line:?} in\n{text}"
+        );
+    }
 
     let r = e
         .remember(&t, &sid("coder"), fact("ticket: closed by coder"))
@@ -275,12 +296,12 @@ async fn a_remember_that_may_have_applied_ends_confirmed() {
         .remember(&t, &sid("planner"), fact("ticket: assigned by planner"))
         .await;
     assert!(r.is_err());
+    let counters = e.fail_open().counters();
     assert_eq!(
-        e.fail_open()
-            .counters()
-            .reservations_ended(Ending::Confirmed),
+        counters.reservations_ended(Source::Proxy, Ending::Confirmed),
         1
     );
+    assert_eq!(counters.remembers_rejected(), 0, "not a rejection");
     let r = e
         .remember(&t, &sid("coder"), fact("ticket: closed by coder"))
         .await;
@@ -308,6 +329,17 @@ async fn a_remember_dropped_mid_write_still_invalidates_and_guards() {
     assert!(matches!(refused(r)[0].state, WriteState::Pending { .. }));
 
     tokio::time::sleep(t.config.reservation_ttl.get()).await;
+    let done = e.housekeeping(server::engine::clock_now(), Duration::from_secs(3600));
+    assert_eq!(done.reservations_expired, 1);
+    let counters = e.fail_open().counters();
+    assert_eq!(
+        counters.reservations_ended(Source::Proxy, Ending::Expired),
+        1
+    );
+    assert_eq!(
+        counters.reservations_ended(Source::Wrapper, Ending::Expired),
+        0
+    );
     let r = e
         .remember(&t, &sid("coder"), fact("ticket: closed by coder"))
         .await;
@@ -360,7 +392,31 @@ async fn with_the_guard_off_a_remember_reserves_nothing() {
         .unwrap();
     held.resume();
     planner.await.unwrap().unwrap();
-    assert_eq!(e.fail_open().counters().reservations_made(), 0);
+    assert_eq!(e.fail_open().counters().reservations_made(Source::Proxy), 0);
+    assert_eq!(
+        e.fail_open().counters().reservations_skipped(Source::Proxy),
+        0
+    );
+}
+
+/// A rejection is counted with the guard off too: it is about the backend, not the check.
+#[tokio::test]
+async fn a_rejected_remember_is_counted_with_the_guard_off() {
+    let (backend, e, t) = two_readers("off").await;
+    backend
+        .mock
+        .fail_next(BackendError::Rejected("no such ticket".into()));
+    let r = e
+        .remember(&t, &sid("planner"), fact("ticket: assigned by planner"))
+        .await;
+    assert!(r.is_err());
+    let counters = e.fail_open().counters();
+    assert_eq!(counters.remembers_rejected(), 1);
+    assert_eq!(
+        counters.reservations_ended(Source::Proxy, Ending::Released),
+        0,
+        "nothing was reserved"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
