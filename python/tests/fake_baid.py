@@ -125,6 +125,9 @@ class SyncAsAsync:
     async def record_write(self, *args: Any, **kwargs: Any) -> None:
         self.sync.record_write(*args, **kwargs)
 
+    async def release(self, *args: Any, **kwargs: Any) -> None:
+        self.sync.release(*args, **kwargs)
+
 
 class SessionAsAsync:
     """A sync `Session` behind `AsyncSession`'s interface."""
@@ -210,3 +213,22 @@ def refuse_to_connect(request: httpx.Request) -> httpx.Response:
 
 def time_out(request: httpx.Request) -> httpx.Response:
     raise httpx.ReadTimeout("timed out", request=request)
+
+
+def reserved(rid: str = "r-1", expires_in_ms: int = 30_000, **extra: Any) -> httpx.Response:
+    """A check's answer that reserved the write (ADR-017)."""
+    return httpx.Response(
+        200, json={"reservation": {"id": rid, "expires_in_ms": expires_in_ms}, **extra}
+    )
+
+
+def pending(entity: str, expires_in_ms: int = 30_000, by: str = "coder-1") -> dict[str, Any]:
+    """A finding against a teammate's write still reserved."""
+    return {
+        "entity": entity,
+        "seen": 1,
+        "latest": 2,
+        "by": by,
+        "pending": True,
+        "expires_in_ms": expires_in_ms,
+    }

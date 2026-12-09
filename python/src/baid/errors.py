@@ -8,9 +8,13 @@ answer from BAiD at all.
 
 from __future__ import annotations
 
+import random
+
 from .models import ErrorDetail, StaleWrite
 
 __all__ = [
+    "BACKOFF_FIRST",
+    "BACKOFF_LONGEST",
     "ERROR_TYPES",
     "BackendError",
     "BackendUnavailable",
@@ -64,12 +68,21 @@ class BaidUnavailable(BaidError):
         super().__init__("baid_unavailable", message, retryable=True, status=status)
 
 
+BACKOFF_FIRST = 0.01
+"""Seconds: the longest first wait `StaleWriteError.backoff` gives for a pending refusal."""
+BACKOFF_LONGEST = 1.0
+"""Seconds: once `StaleWriteError.backoff`'s doubling wait reaches this, it waits for the
+blocking reservations to expire instead."""
+
+
 class StaleWriteError(BaidError):
     """`409 stale_write` (guard = protect): another session changed one or more entities
     after this session last read them. Nothing was written.
 
     Never retried by the SDK (ADR-015). Recall `entities`, rebuild the fact from what they
-    say now, and write again, or use `remember_or_rebuild`.
+    say now, and write again, or use `remember_or_rebuild`. When the refusal is `pending`
+    (a teammate's write is reserved but not in the store yet, ADR-017), wait
+    `backoff(attempt)` seconds before reading again.
     """
 
     def __init__(
@@ -90,6 +103,33 @@ class StaleWriteError(BaidError):
     def entities(self) -> list[str]:
         """Every entity that changed, from `stale_writes` then `stale_reads`, without repeats."""
         return list(dict.fromkeys(s.entity for s in [*self.stale_writes, *self.stale_reads]))
+
+    @property
+    def pending(self) -> bool:
+        """True if every finding is a teammate's reserved write not yet in the store
+        (ADR-017): reading again at once would most likely read the old version."""
+        found = [*self.stale_writes, *self.stale_reads]
+        return bool(found) and all(s.pending for s in found)
+
+    def backoff(self, attempt: int) -> float:
+        """Seconds to wait before reading again and retrying, after the `attempt`-th refusal
+        (from 1) of the same update (ADR-017).
+
+        Zero unless the refusal is `pending`: then a random wait between half and all of
+        10 ms, doubling with each attempt (`BACKOFF_FIRST`). Once that would reach 1 s
+        (`BACKOFF_LONGEST`), the wait is instead until the longest `expires_in_ms` among the
+        findings has passed, since by then the blocking reservation is most likely held by
+        an agent that stopped. The waits before that add up to about 1.3 s at most.
+        """
+        if attempt < 1:
+            raise ValueError("attempt counts from 1")
+        if not self.pending:
+            return 0.0
+        wait = BACKOFF_FIRST * 2 ** (attempt - 1)
+        if wait >= BACKOFF_LONGEST:
+            found = [*self.stale_writes, *self.stale_reads]
+            return max((s.expires_in_ms or 0) for s in found) / 1000
+        return random.uniform(wait / 2, wait)
 
 
 class Unauthorized(BaidError):

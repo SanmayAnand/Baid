@@ -18,6 +18,17 @@ BAiD's ledger what this agent's session did, through the ledger API:
   `StaleWriteError` and is not written. Otherwise the write is made, then reported.
 - `list_namespaces` reads no items and is not reported.
 
+**Reservations** (ADR-017). The check also reserves the write it lets through, so a
+teammate's check finds it (`pending`) before it reaches the store, and the report confirms
+it. Pass `reserve=False` for the behaviour before ADR-017. After a reservation, the store
+write is bounded: `store_timeout` (10 s), and never more than half the time the reservation
+has left. If the store raises in time, the reservation is released and the error re-raised.
+If the bound passes first, `TimeoutError` is raised and the reservation is left to expire,
+since the write may still land; such writes are counted in `stats.store_timeouts`. A sync
+store write runs on a worker thread then, so it can be bounded; one that is abandoned keeps
+running there. A refused write is never retried here: catch `StaleWriteError`, wait
+`backoff(attempt)` (more than zero when the refusal is `pending`), read again and retry.
+
 Every other attribute is the wrapped store's (its `setup()`, `index_config` and so on);
 calls to those go straight to it, unreported.
 
@@ -38,15 +49,20 @@ BAiD answers again.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_for_future
 from dataclasses import dataclass
 from time import monotonic
 from types import TracebackType
 from typing import Any, TypeVar
 from urllib.parse import quote
+
+import anyio
 
 try:
     from langgraph.store.base import BaseStore, GetOp, Op, PutOp, Result, SearchOp
@@ -57,12 +73,13 @@ except ImportError as e:  # pragma: no cover - depends on the install
 
 from .client import AsyncClient, Retry
 from .errors import BaidError, StaleWriteError
-from .models import LedgerCheckResponse
+from .models import LedgerCheckResponse, Reservation
 from .session import new_session_id
 from .sync import Client
 
 __all__ = [
     "MAX_ENTITY_ID",
+    "STORE_TIMEOUT",
     "SUMMARY_EVERY",
     "WRAPPER_RETRY",
     "WRAPPER_TIMEOUT",
@@ -81,6 +98,9 @@ WRAPPER_TIMEOUT = 2.0
 operation waits on it."""
 WRAPPER_RETRY = Retry(attempts=2, base_delay=0.05, max_delay=0.2, total=0.5)
 """Retry policy of the clients a `BaidStore` makes itself."""
+
+STORE_TIMEOUT = 10.0
+"""Default bound, in seconds, on a store write after BAiD reserved it (ADR-017)."""
 
 SUMMARY_EVERY = 60.0
 """Seconds between summary lines while BAiD stays unreachable."""
@@ -112,6 +132,9 @@ class Stats:
     """Gets and searches whose report to BAiD failed."""
     stale_writes: int = 0
     """Writes BAiD reported as made on an outdated view, and that went ahead (shadow mode)."""
+    store_timeouts: int = 0
+    """Store writes that outran their bound after a reservation: `TimeoutError` was raised
+    and the reservation left to expire, since the write may still land (ADR-017)."""
 
 
 class BaidStore(BaseStore):
@@ -125,6 +148,9 @@ class BaidStore(BaseStore):
 
     As a context manager (`with` or `async with`), leaving the block ends the BAiD session
     (best effort) and closes the clients this wrapper made.
+
+    `reserve` (default on) reserves each checked write until it is reported, and
+    `store_timeout` bounds the store write after a reservation (see the module docs).
     """
 
     def __init__(
@@ -136,8 +162,14 @@ class BaidStore(BaseStore):
         client: Client | None = None,
         async_client: AsyncClient | None = None,
         entity_id: Callable[[tuple[str, ...], str], str] = entity_id,
+        reserve: bool = True,
+        store_timeout: float = STORE_TIMEOUT,
     ) -> None:
+        if not store_timeout > 0:
+            raise ValueError("store_timeout must be more than 0 seconds")
         self.store = store
+        self.reserve = reserve
+        self.store_timeout = store_timeout
         self.session_id = session_id if session_id is not None else new_session_id(name)
         self.supports_ttl = store.supports_ttl
         self.ttl_config = store.ttl_config
@@ -173,13 +205,14 @@ class BaidStore(BaseStore):
         if plan.reads:
             failed = self._send(baid.record_reads, plan.reads, _READS_PER_CALL)
             self._done(failed, reads=plan.read_ops)
-        checked = not plan.writes or self._done(self._check(baid, plan))
-        results = self.store.batch(ops)
+        writes = _Writes(plan.writes)
+        checked = not plan.writes or self._done(self._check(baid, plan, writes))
+        results = self._bounded(baid, ops, writes) if writes.held() else self.store.batch(ops)
         if found := plan.found(results):
             failed = self._send(baid.record_reads, found, _READS_PER_CALL)
             self._done(failed, reads=plan.search_ops)
         if plan.writes:
-            failed = self._send(baid.record_write, plan.writes, _WRITES_PER_CALL)
+            failed = self._report(baid, writes)
             if not (self._done(failed) and checked):
                 self._count(writes=plan.write_ops)
         return results
@@ -191,16 +224,86 @@ class BaidStore(BaseStore):
         if plan.reads:
             failed = await self._asend(baid.record_reads, plan.reads, _READS_PER_CALL)
             self._done(failed, reads=plan.read_ops)
-        checked = not plan.writes or self._done(await self._acheck(baid, plan))
-        results = await self.store.abatch(ops)
+        writes = _Writes(plan.writes)
+        checked = not plan.writes or self._done(await self._acheck(baid, plan, writes))
+        if writes.held():
+            results = await self._abounded(baid, ops, writes)
+        else:
+            results = await self.store.abatch(ops)
         if found := plan.found(results):
             failed = await self._asend(baid.record_reads, found, _READS_PER_CALL)
             self._done(failed, reads=plan.search_ops)
         if plan.writes:
-            failed = await self._asend(baid.record_write, plan.writes, _WRITES_PER_CALL)
+            failed = await self._areport(baid, writes)
             if not (self._done(failed) and checked):
                 self._count(writes=plan.write_ops)
         return results
+
+    # --- The store write after a reservation (ADR-017) -------------------------------------
+
+    def _bounded(self, baid: Client, ops: list[Op], writes: _Writes) -> list[Result]:
+        """`store.batch(ops)` on a worker thread, waited for at most the bound."""
+        limit = writes.bound(self.store_timeout)
+        done: Future[list[Result]] = Future()
+        context = contextvars.copy_context()
+
+        def run() -> None:
+            try:
+                done.set_result(context.run(self.store.batch, ops))
+            except BaseException as e:  # handed to the waiting thread
+                done.set_exception(e)
+
+        threading.Thread(target=run, name="baid-store-write", daemon=True).start()
+        if not wait_for_future([done], timeout=limit).done:
+            raise self._timed_out(limit)
+        try:
+            return done.result()
+        except Exception:
+            self._release(baid, writes)
+            raise
+
+    async def _abounded(self, baid: AsyncClient, ops: list[Op], writes: _Writes) -> list[Result]:
+        """`store.abatch(ops)`, cancelled if it outruns the bound."""
+        limit = writes.bound(self.store_timeout)
+        failed: Exception | None = None
+        with anyio.move_on_after(limit):
+            try:
+                return await self.store.abatch(ops)
+            except Exception as e:
+                failed = e
+        if failed is None:
+            raise self._timed_out(limit)
+        # Outside the time limit: releasing must not be cut short by it.
+        await self._arelease(baid, writes)
+        raise failed
+
+    def _timed_out(self, limit: float) -> TimeoutError:
+        with self._lock:
+            self.stats.store_timeouts += 1
+        log.warning(
+            "store write of BAiD session %r took over %.3g s after its reservation; the "
+            "reservation is left to expire, since the write may still land",
+            self.session_id,
+            limit,
+        )
+        return TimeoutError(
+            f"the store write took over {limit:.3g} s after BAiD reserved it; it may still "
+            "land, and its reservation is left to expire"
+        )
+
+    def _release(self, baid: Client, writes: _Writes) -> None:
+        try:
+            for reservation in writes.held():
+                baid.release(self.session_id, reservation.id)
+        except BaidError as e:
+            self._done(e)  # the reservations expire instead
+
+    async def _arelease(self, baid: AsyncClient, writes: _Writes) -> None:
+        try:
+            for reservation in writes.held():
+                await baid.release(self.session_id, reservation.id)
+        except BaidError as e:
+            self._done(e)
 
     # --- Session and clients -----------------------------------------------------------------
 
@@ -292,22 +395,47 @@ class BaidStore(BaseStore):
             return e
         return None
 
-    def _check(self, baid: Client, plan: _Plan) -> BaidError | None:
+    # A refusal of a later chunk releases the reservations of the chunks before it: the
+    # batch is not run, so none of its writes happen.
+
+    def _check(self, baid: Client, plan: _Plan, writes: _Writes) -> BaidError | None:
         try:
-            for chunk in _chunks(plan.writes, _WRITES_PER_CALL):
-                self._note_findings(plan, baid.check_write(self.session_id, chunk))
+            for i, chunk in enumerate(writes.chunks):
+                found = baid.check_write(self.session_id, chunk, reserve=self.reserve)
+                writes.reserved[i] = found.reservation
+                self._note_findings(plan, found)
         except StaleWriteError:
+            self._release(baid, writes)
             raise
         except BaidError as e:
             return e
         return None
 
-    async def _acheck(self, baid: AsyncClient, plan: _Plan) -> BaidError | None:
+    async def _acheck(self, baid: AsyncClient, plan: _Plan, writes: _Writes) -> BaidError | None:
         try:
-            for chunk in _chunks(plan.writes, _WRITES_PER_CALL):
-                self._note_findings(plan, await baid.check_write(self.session_id, chunk))
+            for i, chunk in enumerate(writes.chunks):
+                found = await baid.check_write(self.session_id, chunk, reserve=self.reserve)
+                writes.reserved[i] = found.reservation
+                self._note_findings(plan, found)
         except StaleWriteError:
+            await self._arelease(baid, writes)
             raise
+        except BaidError as e:
+            return e
+        return None
+
+    def _report(self, baid: Client, writes: _Writes) -> BaidError | None:
+        try:
+            for chunk, reservation in writes.reports():
+                baid.record_write(self.session_id, chunk, reservation=reservation)
+        except BaidError as e:
+            return e
+        return None
+
+    async def _areport(self, baid: AsyncClient, writes: _Writes) -> BaidError | None:
+        try:
+            for chunk, reservation in writes.reports():
+                await baid.record_write(self.session_id, chunk, reservation=reservation)
         except BaidError as e:
             return e
         return None
@@ -397,6 +525,28 @@ class _Plan:
             if isinstance(items, list):
                 ids.extend(self._entity(item.namespace, item.key) for item in items)  # type: ignore[union-attr]
         return _unique(ids)
+
+
+class _Writes:
+    """A batch's written entities, in chunks of what one ledger call takes, with the
+    reservation each chunk's check made, if any."""
+
+    def __init__(self, entities: list[str]) -> None:
+        self.chunks = list(_chunks(entities, _WRITES_PER_CALL))
+        self.reserved: list[Reservation | None] = [None] * len(self.chunks)
+
+    def held(self) -> list[Reservation]:
+        return [r for r in self.reserved if r is not None]
+
+    def bound(self, store_timeout: float) -> float:
+        """Seconds the store write may take: `store_timeout`, and at most half the time the
+        shortest reservation had left."""
+        shortest = min(r.expires_in_ms for r in self.held()) / 1000
+        return min(store_timeout, shortest / 2)
+
+    def reports(self) -> Iterable[tuple[list[str], str | None]]:
+        for chunk, reservation in zip(self.chunks, self.reserved, strict=True):
+            yield chunk, reservation.id if reservation is not None else None
 
 
 def _unique(ids: Iterable[str]) -> list[str]:

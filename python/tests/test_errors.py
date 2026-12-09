@@ -54,3 +54,46 @@ def test_unavailable_is_retryable_and_says_there_was_no_answer() -> None:
     e = errors.BaidUnavailable("could not reach BAiD")
     assert (e.code, e.retryable, e.status) == ("baid_unavailable", True, None)
     assert str(e) == "baid_unavailable (no response): could not reach BAiD"
+
+
+def refusal(*findings: StaleWrite) -> errors.StaleWriteError:
+    return errors.StaleWriteError(
+        "stale_write", "m", retryable=False, status=409, stale_writes=[*findings], stale_reads=[]
+    )
+
+
+def pending(entity: str, expires_in_ms: int) -> StaleWrite:
+    return StaleWrite(
+        entity=entity, seen=1, latest=2, by="coder-1", pending=True, expires_in_ms=expires_in_ms
+    )
+
+
+def test_a_refusal_is_pending_only_if_every_finding_is() -> None:
+    confirmed = StaleWrite(entity="b", seen=1, latest=2, by="coder-1")
+    assert refusal(pending("a", 100)).pending
+    assert not refusal(pending("a", 100), confirmed).pending
+    assert not refusal(confirmed).pending
+    assert not refusal().pending
+
+
+def test_backoff_is_zero_when_not_pending() -> None:
+    confirmed = StaleWrite(entity="b", seen=1, latest=2, by="coder-1")
+    assert [refusal(confirmed).backoff(a) for a in (1, 5, 20)] == [0.0, 0.0, 0.0]
+
+
+def test_backoff_doubles_from_10_ms_with_jitter_then_waits_for_the_reservation() -> None:
+    e = refusal(pending("a", 2_000), pending("b", 7_500))
+    for attempt in range(1, 8):
+        top = 0.01 * 2 ** (attempt - 1)
+        for _ in range(50):
+            assert top / 2 <= e.backoff(attempt) <= top
+    # 10 ms doubled seven times reaches 1.28 s: from then on, the longest reservation's time.
+    assert e.backoff(8) == 7.5
+    assert e.backoff(30) == 7.5
+    worst = sum(0.01 * 2 ** (a - 1) for a in range(1, 8))
+    assert worst < 1.3
+
+
+def test_backoff_counts_attempts_from_one() -> None:
+    with pytest.raises(ValueError, match="from 1"):
+        refusal(pending("a", 100)).backoff(0)

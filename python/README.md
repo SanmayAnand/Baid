@@ -18,8 +18,9 @@ So far: the package (S1), the request and response models with their contract te
 see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4),
 the sync client (S5), the protect helper (S6) and the LangGraph store wrapper (I1), with an
 example of five LangGraph agents on one store in [`examples/`](examples/README.md) (I3), and
-integration tests against a real `baid` (S7), including stopping it mid-run (I4). It
-follows the behaviour set in ADR-015 (`docs/adr/015-sdk-behaviour.md`).
+integration tests against a real `baid` (S7), including stopping it mid-run (I4), and the
+wrapper reserving its writes (I5, ADR-017). It follows the behaviour set in ADR-015
+(`docs/adr/015-sdk-behaviour.md`). Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 ```python
 from baid import AsyncClient, StaleWriteError
@@ -96,6 +97,25 @@ graph = builder.compile(store=planner)
 - Item `("memories", "acme")` / `"renewal"` is entity `memories/acme/renewal` in BAiD.
 - Shadow mode: stale writes are written, logged and counted (`store.stats.stale_writes`).
   Protect mode: a stale `put` or `delete` raises `StaleWriteError` and is not written.
+- Each checked write is reserved until it is reported (ADR-017), so a teammate writing the
+  same item meanwhile is refused with `pending`, instead of both writes going through. A
+  refusal is never retried for you: wait `backoff(attempt)`, read again and retry.
+  `reserve=False` turns reserving off. After a reservation the store write is bounded
+  (`store_timeout`, 10 s, at most half the reservation's time left): a store error
+  releases the reservation; a write past the bound raises `TimeoutError` and is counted in
+  `store.stats.store_timeouts`.
+
+```python
+for attempt in range(1, 11):
+    item = await store.aget(ns, key)
+    try:
+        await store.aput(ns, key, updated(item))
+        break
+    except StaleWriteError as refused:
+        if attempt == 10:
+            raise
+        await asyncio.sleep(refused.backoff(attempt))  # 0 unless a teammate's write is pending
+```
 - If BAiD is unreachable, the store carries on: writes go through unchecked and reads are
   not recorded. They are counted in `store.stats.unguarded_writes` and
   `store.stats.unrecorded_reads`, and logged once per outage with a summary each minute.
@@ -118,7 +138,8 @@ From the repository root, `just py-check` runs the same four checks. CI runs the
 changes. The dev tools are pinned in `pyproject.toml` so results do not drift.
 
 The integration tests in `tests/integration/` run the SDK against a real `baid` (memory
-backend, one shadow and one protect tenant, free loopback ports). They are skipped unless
+backend, a shadow tenant and two protect tenants, one with a one-second `reservation_ttl`,
+on free loopback ports). They are skipped unless
 `BAID_BIN` names the binary:
 
 ```sh

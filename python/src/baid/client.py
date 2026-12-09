@@ -9,7 +9,8 @@ async with AsyncClient() as baid:          # BAID_URL and BAID_API_KEY from the 
 Retries: only errors whose body says `retryable: true`, and no answer from BAiD
 (`BaidUnavailable`), with jittered exponential backoff bounded in attempts and total time.
 Every call here is safe to repeat: `remember` always sends an idempotency key. A refused write
-(`StaleWriteError`) is never retried, whatever its body says.
+(`StaleWriteError`) is never retried, whatever its body says. The one exception is a reserving
+`check_write`, which is retried only when BAiD never received it (ADR-017).
 
 The module-level helpers below are shared with `baid.sync`, so both clients build the same
 requests, read answers the same way and retry on the same errors.
@@ -37,13 +38,16 @@ from ._version import __version__
 from .errors import BaidError, BaidUnavailable, StaleWriteError, error_from_body
 from .models import (
     ErrorBody,
+    LedgerCheckRequest,
     LedgerCheckResponse,
     LedgerReadRequest,
+    LedgerReleaseRequest,
     LedgerWriteRequest,
     RecallRequest,
     RecallResponse,
     RememberRequest,
     RememberResponse,
+    StaleWrite,
     WhoAmI,
 )
 from .session import AsyncSession, new_session_id
@@ -207,14 +211,25 @@ class AsyncClient:
         entities: Sequence[str],
         *,
         based_on: Sequence[str] | None = None,
+        reserve: bool = False,
     ) -> LedgerCheckResponse:
         """The stale check `remember` runs, for a write the caller is about to make itself.
 
         Raises `StaleWriteError` if BAiD refuses it (guard = protect): do not write then. In
         shadow mode the findings come back on the result and are logged as a warning.
+
+        With `reserve` (ADR-017), a write the check lets through is also reserved, and the
+        result's `reservation` says for how long: teammates' checks find it `pending` until
+        it ends. End it with `record_write(..., reservation=)` once the write is applied, or
+        `release` if the store write failed; otherwise it expires and BAiD assumes the write
+        was made. No reservation comes back when the guard is off or BAiD could not make one.
+        A reserving check is retried only after errors that show BAiD never acted on it, so
+        a lost answer never leaves a second reservation behind.
         """
-        body = _ledger_write_body(session_id, entities, based_on)
-        result = await self._call("POST", "/v1/ledger/check", body, LedgerCheckResponse)
+        body = _check_body(session_id, entities, based_on, reserve)
+        result = await self._call(
+            "POST", "/v1/ledger/check", body, LedgerCheckResponse, repeatable=not reserve
+        )
         _log_findings(session_id, result, "check")
         return result
 
@@ -224,11 +239,20 @@ class AsyncClient:
         entities: Sequence[str],
         *,
         based_on: Sequence[str] | None = None,
+        reservation: str | None = None,
     ) -> None:
         """Tell BAiD that session `session_id` applied a write about `entities` to the team's
-        own store. Send it after every applied write; repeating it is harmless."""
-        body = _ledger_write_body(session_id, entities, based_on)
+        own store. Send it after every applied write; repeating it is harmless. Name the
+        `reservation` its check made, if any: this confirms and ends it."""
+        body = _ledger_write_body(session_id, entities, based_on, reservation)
         await self._call_empty("POST", "/v1/ledger/writes", body)
+
+    async def release(self, session_id: str, reservation: str) -> None:
+        """End `reservation` because its store write failed and was not applied (ADR-017).
+        Its entities become an assumed write, and teammates' reads are no longer held back.
+        Releasing a reservation that already ended is not an error."""
+        body = _json(LedgerReleaseRequest(session_id=session_id, reservation=reservation))
+        await self._call_empty("POST", "/v1/ledger/release", body)
 
     # --- Transport, errors and retries -----------------------------------------------------
 
@@ -238,9 +262,14 @@ class AsyncClient:
         path: str,
         payload: dict[str, Any] | None,
         model: type[_Model],
+        *,
+        repeatable: bool = True,
     ) -> _Model:
         result = await _with_retries(
-            self.retry, f"{method} {path}", lambda: self._send(method, path, payload, model)
+            self.retry,
+            f"{method} {path}",
+            lambda: self._send(method, path, payload, model),
+            repeatable=repeatable,
         )
         assert result is not None  # a model was asked for, so a success parsed into one
         return result
@@ -264,13 +293,15 @@ class AsyncClient:
         return _parse(response, method, path, model)
 
 
-async def _with_retries(policy: Retry, what: str, send: Callable[[], Awaitable[_T]]) -> _T:
+async def _with_retries(
+    policy: Retry, what: str, send: Callable[[], Awaitable[_T]], *, repeatable: bool = True
+) -> _T:
     deadline = time.monotonic() + policy.total
     for attempt in range(1, policy.attempts + 1):
         try:
             return await send()
         except BaidError as e:
-            wait = _retry_wait(policy, attempt, deadline, what, e)
+            wait = _retry_wait(policy, attempt, deadline, what, e, repeatable=repeatable)
             if wait is None:
                 raise
             await anyio.sleep(wait)
@@ -346,11 +377,32 @@ def _remember_body(
     )
 
 
-def _ledger_write_body(
-    session_id: str, entities: Sequence[str], based_on: Sequence[str] | None
+def _check_body(
+    session_id: str, entities: Sequence[str], based_on: Sequence[str] | None, reserve: bool
 ) -> dict[str, Any]:
     return _json(
-        LedgerWriteRequest(session_id=session_id, entities=_ids(entities), based_on=_list(based_on))
+        LedgerCheckRequest(
+            session_id=session_id,
+            entities=_ids(entities),
+            based_on=_list(based_on),
+            reserve=reserve or None,
+        )
+    )
+
+
+def _ledger_write_body(
+    session_id: str,
+    entities: Sequence[str],
+    based_on: Sequence[str] | None,
+    reservation: str | None = None,
+) -> dict[str, Any]:
+    return _json(
+        LedgerWriteRequest(
+            session_id=session_id,
+            entities=_ids(entities),
+            based_on=_list(based_on),
+            reservation=reservation,
+        )
     )
 
 
@@ -375,10 +427,21 @@ def _log_findings(
         session_id,
         ", ".join(
             dict.fromkeys(
-                [s.entity for s in [*result.stale_writes, *result.stale_reads]] + result.unchecked
+                [_finding(s) for s in [*result.stale_writes, *result.stale_reads]]
+                + result.unchecked
             )
         ),
     )
+
+
+def _finding(s: StaleWrite) -> str:
+    """An entity in a shadow-mode warning, marked when the write it is stale against is a
+    teammate's reservation: still `pending`, or `assumed` (it ended without a report)."""
+    if s.pending:
+        return f"{s.entity} (pending)"
+    if s.assumed:
+        return f"{s.entity} (assumed)"
+    return s.entity
 
 
 def _unreachable(url: str, e: httpx.TransportError) -> BaidUnavailable:
@@ -413,12 +476,21 @@ def _parse(
 
 
 def _retry_wait(
-    policy: Retry, attempt: int, deadline: float, what: str, error: BaidError
+    policy: Retry,
+    attempt: int,
+    deadline: float,
+    what: str,
+    error: BaidError,
+    *,
+    repeatable: bool = True,
 ) -> float | None:
     """Seconds to wait before trying `what` again after try `attempt` failed, or `None` to
-    give up and raise `error`."""
+    give up and raise `error`. A call that is not `repeatable` is tried again only if BAiD
+    certainly did not act on it."""
     if isinstance(error, StaleWriteError) or not error.retryable:
         return None  # ADR-015: a refused write is never retried silently.
+    if not repeatable and not _not_received(error):
+        return None
     if attempt >= policy.attempts:
         return None
     wait = policy.delay(attempt)
@@ -426,6 +498,14 @@ def _retry_wait(
         return None
     log.debug("retrying %s in %.3f s after %r", what, wait, error)
     return wait
+
+
+def _not_received(error: BaidError) -> bool:
+    """True if BAiD certainly did not act on the request that failed with `error`: it could
+    not be connected to, or it refused the request for its rate before handling it."""
+    if error.code == "rate_limited":
+        return True
+    return isinstance(error.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
 def _json(body: BaseModel) -> dict[str, Any]:

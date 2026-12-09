@@ -15,7 +15,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from real_baid import PROTECT_KEY, SHADOW_KEY, BaidServer, Tenant, binary
+from real_baid import PROTECT_KEY, SHADOW_KEY, SHORT_TTL_KEY, BaidServer, Tenant, binary
 
 
 @pytest.fixture(scope="session")
@@ -36,3 +36,9 @@ def shadow(baid_server: BaidServer) -> Tenant:
 @pytest.fixture
 def protect(baid_server: BaidServer) -> Tenant:
     return Tenant("protect", PROTECT_KEY, baid_server)
+
+
+@pytest.fixture
+def short_ttl(baid_server: BaidServer) -> Tenant:
+    """Protect mode, with reservations that expire after `real_baid.SHORT_TTL`."""
+    return Tenant("protect", SHORT_TTL_KEY, baid_server)
