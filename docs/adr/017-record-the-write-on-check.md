@@ -116,11 +116,13 @@ wrapper's report confirms the reservation. This ADR covers wrapper mode only.
   - findings against them carry `assumed: true`, so shadow mode reports a stale write
     against an assumed write as such, in the response, the SDK's warning and BAiD's log;
   - `/metrics` counts reservations by how they ended
-    (`baid_reservations_ended_total{ending="confirmed|released|expired"}`) and counts late
-    reports (`baid_late_reports_total`), along with reservations made
-    (`baid_reservations_total`), checks that could not reserve
-    (`baid_reservations_skipped_total`) and retried reports
-    (`baid_duplicate_reports_total`);
+    (`baid_reservations_ended_total{source,ending="confirmed|released|expired"}`) and
+    counts late reports (`baid_late_reports_total`), along with reservations made
+    (`baid_reservations_total{source}`), checks that could not reserve
+    (`baid_reservations_skipped_total{source}`) and retried reports
+    (`baid_duplicate_reports_total`). `source` is `wrapper` for a store wrapper's check
+    and `proxy` for a `remember`'s own reservation (C8, "Proxy mode"), so the wrapper
+    series keep the meaning they had before C8;
   - a late report turns the assumed write into a confirmed one with a new write number.
 - **Retried reports.** A wrapper whose report's answer was lost sends it again. BAiD
   remembers each ended reservation (its id, its session, and whether it was reported) for
@@ -186,14 +188,23 @@ a wrapper's check does, under the tenant's lock, for the length of its backend c
   failure that may have applied it (a timeout, a dropped connection), which BAiD already
   treated as written. A rejection was certainly not applied, but the reservation is
   released and leaves an assumed write, the rule for every reservation: teammates who read
-  before it re-read once.
+  before it re-read once. BAiD does not restore the previous newest writer on a rejection
+  (owner, 2026-12-09): the cost is the safe one this ADR already accepts (a needless
+  refusal and one re-read), and rolling the entity back could undo a teammate's write
+  recorded in between. Rejected `remember` calls are counted
+  (`baid_remembers_rejected_total`, with the guard on or off) and the reservations they
+  released are `baid_reservations_ended_total{source="proxy",ending="released"}`; if
+  the count shows rejections are common, restoring is reconsidered.
 - A request dropped during its backend call (a client that hung up) used to leave a write
   that may have landed unrecorded. Its reservation now stands for it: it has already
   invalidated BAiD's cached results and holds teammates' reads until it expires, then
   stays an assumed write.
-- Cost: two write numbers per `remember` instead of one, one reservation each, counted
-  with the wrappers' (`baid_reservations_total`, `baid_reservations_ended_total`), and
-  the tenant's lock around the check. Nothing is reserved with the guard off, for a
+- Cost: two write numbers per `remember` instead of one (one at the reservation, one
+  when the write is recorded), one reservation each, and the tenant's lock around the
+  check. Write numbers are only ever compared, never counted, so the gaps mean nothing;
+  clients see them only as a finding's `latest`. The reservations are counted apart from the wrappers'
+  (`source="proxy"` on `baid_reservations_total`, `baid_reservations_skipped_total` and
+  `baid_reservations_ended_total`). Nothing is reserved with the guard off, for a
   `remember` naming no entities, or once the tenant's pending limit is reached (the write
   then goes ahead unreserved, as before). Entities the backend links to the write that
   the client did not name are recorded, not reserved.
@@ -311,7 +322,8 @@ whose wrappers reserve (reproduced in `crates/server/tests/mixed_tenant.rs`):
   BAiD per tenant (ADR-012).
 - A `remember` the backend rejected leaves an assumed write like any released reservation,
   though it was certainly not applied: a teammate who read before it is refused (or, in
-  shadow, reported) once, and re-reads.
+  shadow, reported) once, and re-reads. Restoring the previous writer was not built
+  ("Proxy mode"); `baid_remembers_rejected_total` shows how often this happens.
 
 ## Status
 
@@ -320,4 +332,5 @@ contract; the SDK side is I5). This text matches the build: session end leaves r
 to expire, a late report turns an assumed write into a confirmed one, and a retried report
 is a duplicate, not a late report. C8 (2026-12-07) added "Proxy mode": `remember` reserves
 its own write, and recalls take the tenant's lock to number their loads and record their
-reads.
+reads. The C8 follow-up (2026-12-09) split the reservation counters by `source` and added
+`baid_remembers_rejected_total`; a rejected `remember` keeps its assumed write.

@@ -18,9 +18,17 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > **Status: pre-alpha.** `recall` and `remember` work end to end over HTTP against Neo4j (the
 > `bolt` adapter), S3 and S3-compatible stores (`s3`), or the in-process `memory` adapter,
 > with the RAM cache, API-key auth, retries and a circuit breaker. Stale writes and stale
-> reads are reported (shadow mode) or refused (protect mode). Next: a Python SDK with a
-> LangGraph store wrapper (ADR-014), exported metrics and an audit report; then prefetch and
-> ranked packing. See the [build plan](docs/guard-build-plan.md).
+> reads are reported (shadow mode) or refused (protect mode), and writes the check cannot
+> cover are counted. Store wrappers reach BAiD through a ledger API (ADR-014) and can
+> reserve the write they are about to make (ADR-017); in proxy mode a `remember` reserves
+> its own. Every counter is exported in Prometheus format on `/metrics`. The Python SDK
+> ([`python/`](python/README.md), not yet on PyPI) has async and sync clients, sessions,
+> typed errors, a protect helper and a LangGraph store wrapper.
+>
+> Next: the SDK's LangGraph wrapper reserves its writes, aiming at no lost updates in the
+> LangGraph example at any think time; then a release-ready SDK package, a live run of the
+> Neo4j demo, an audit report and an MCP server; then prefetch and ranked packing. See the
+> [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
 
@@ -46,8 +54,8 @@ to 5 tasks lost 482 of them (`docs/demo-neo4j.md`).
 
 - **Two calls.** Agents `recall` (read) and `remember` (write). Each agent run uses its own
   `session_id`. `DELETE /v1/sessions/{id}` ends a session.
-- **Write numbers.** BAiD gives every write a number per tenant, in the order the store
-  acknowledges writes (ADR-011).
+- **Write numbers.** BAiD gives every write a number per tenant, in the order writes are
+  recorded (ADR-011); a reserved write gets its number when it is reserved (ADR-017).
 - **The ledger.** For each session, BAiD keeps the newest write number of each entity it has
   seen, on recall and on its own writes. For each entity, it keeps the newest write and which
   session made it.
@@ -74,8 +82,9 @@ Details in [ADR-012](docs/adr/012-guard-stale-writes-shadow.md):
 - entities the session never read through BAiD, and writes that name no entities (these are
   reported in `unchecked` and counted, so you can see how much of your traffic was checked);
 - writes that bypass BAiD and go straight to the store;
-- in protect mode, two writes whose checks both run within one store round trip (the check
-  runs before the write, not inside the store's transaction);
+- in protect mode, two writes whose checks both run within one store round trip, unless
+  the first reserved its write (ADR-017): a `remember` does while the guard is on, and
+  a store wrapper's check does when it asks to (the SDK's wrapper does not ask yet);
 - dependencies the agent relied on but did not name in `based_on`.
 
 The ledger lives in the BAiD process's memory: it starts empty after a restart, and each
@@ -83,10 +92,10 @@ tenant must be served by one BAiD process.
 
 ### Two ways to reach your store
 
-- **Proxy (today).** Agents call BAiD over HTTP (and later MCP); BAiD reads and writes the
+- **Proxy.** Agents call BAiD over HTTP (and later MCP); BAiD reads and writes the
   store through an adapter (Neo4j, S3, in-memory) and checks every write inline.
-- **Wrapper (next, ADR-014).** The SDK wraps the store client your agents already use, such
-  as a LangGraph store. The wrapper reads and writes your store itself and tells BAiD what it
+- **Wrapper (ADR-014).** The SDK wraps the store client your agents already use; today, a
+  LangGraph store. The wrapper reads and writes your store itself and tells BAiD what it
   read and what it is about to write. BAiD is never inline on production writes in this mode.
 
 ## Memory acceleration
@@ -131,7 +140,7 @@ A failure **inside** BAiD does not block your agents (ADR-009, ADR-013):
 It stops there. A panic no inner guard catches returns HTTP 500. And when the BAiD process
 itself is down or unreachable, an agent that calls BAiD over HTTP cannot read or write through
 it. The SDK's plain client raises a clear error in that case; the store wrappers fall back to
-the wrapped store and count those writes as unguarded (ADR-015, planned).
+the wrapped store and count those writes as unguarded (ADR-015).
 
 `/readyz` says `degraded` (still 200) while a store's breaker is open or a tenant's cache is
 bypassed; the admin listener's `/readyz` says which tenants and why.
@@ -153,7 +162,7 @@ crates/
   mcp/, telemetry/   planned: MCP server, tracing and OTLP export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
 api/            OpenAPI contract for the HTTP API (the boundary with the SDK)
-python/         Python SDK (planned)
+python/         Python SDK (`baid`): clients, sessions, LangGraph store wrapper, examples
 deploy/         docker-compose for Neo4j, SeaweedFS (S3), Prometheus, Grafana
 bench/          benchmark dataset manifests
 docs/adr/       architecture decision records

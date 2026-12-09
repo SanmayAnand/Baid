@@ -154,6 +154,9 @@ paths:
         point every cached result depending on its entities is invalidated. Send an
         `idempotency_key` to make retries safe: a repeated key returns the first answer
         (with `replayed: true`) instead of writing twice. Keys are kept for 24 hours.
+        Unless the tenant's guard is off, the write is reserved while the backend call runs
+        (ADR-017): another session writing the same entities meanwhile gets a finding marked
+        `pending`.
       requestBody:
         required: true
         content:
@@ -828,7 +831,9 @@ components:
           type: boolean
           description: |
             True when that newest write is another session's reservation not yet confirmed
-            (ADR-017): the write may not be in the store yet. Omitted otherwise.
+            (ADR-017): a store wrapper's checked write not yet reported, or a `remember`
+            still waiting for its backend. The write may not be in the store yet. Omitted
+            otherwise.
         expires_in_ms:
           type: integer
           minimum: 0
