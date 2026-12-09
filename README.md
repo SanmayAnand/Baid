@@ -22,12 +22,13 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > cover are counted. Store wrappers reach BAiD through a ledger API (ADR-014) and
 > reserve the write they are about to make (ADR-017); in proxy mode a `remember` reserves
 > its own. Every counter is exported in Prometheus format on `/metrics`. The Python SDK
-> ([`python/`](python/README.md), not yet on PyPI) has async and sync clients, sessions,
-> typed errors, a protect helper and a LangGraph store wrapper that reserves its writes:
-> in protect mode, five LangGraph agents sharing one store lost no updates at think times
-> from 0 to 400 ms ([`python/examples/`](python/examples/README.md)).
+> ([`python/`](python/README.md), version 0.1.0 ready to publish, not yet on PyPI) has a
+> quick start, async and sync clients, sessions, typed errors, a protect helper and a
+> LangGraph store wrapper that reserves its writes: in protect mode, five LangGraph agents
+> sharing one store lost no updates at think times from 0 to 400 ms
+> ([`python/examples/`](python/examples/README.md)).
 >
-> Next: a release-ready SDK package, a live run of the Neo4j demo, an audit report and an
+> Next: a live run of the Neo4j demo, an audit report and an
 > MCP server; then prefetch and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 

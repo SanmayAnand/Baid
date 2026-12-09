@@ -4,16 +4,30 @@ build-backend = "hatchling.build"
 
 [project]
 name = "baid"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Python SDK for BAiD: fast, safe shared memory for teams of AI agents."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
+# Copies of the repository's, so the package carries them on its own (tests/test_package.py).
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Froth Labs" }]
+keywords = ["agents", "multi-agent", "memory", "lost update", "langgraph", "llm"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 dependencies = [
@@ -27,7 +41,10 @@ dependencies = [
 langgraph = ["langgraph-checkpoint>=2.1,<5"]
 
 [project.urls]
-Source = "https://github.com/froth-labs/BAiD"
+Homepage = "https://github.com/froth-labs/BAiD"
+Source = "https://github.com/froth-labs/BAiD/tree/main/python"
+Changelog = "https://github.com/froth-labs/BAiD/blob/main/python/CHANGELOG.md"
+Issues = "https://github.com/froth-labs/BAiD/issues"
 
 # Development tools, pinned so lint and type results do not change under us.
 # Not part of the published metadata (PEP 735; needs pip 25.1 or later).
@@ -40,9 +57,30 @@ dev = [
     "ruff==0.17.4",
     "types-pyyaml==6.0.12.20261103",
 ]
+# Building and checking the sdist and wheel (RELEASING.md).
+release = [
+    "build==1.6.1",
+    "twine==7.0.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/baid"]
+
+# The sdist holds what is needed to build the wheel and run the unit tests (the integration
+# tests are skipped without a `baid` binary). Listed, so nothing else in python/ slips in.
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/examples/*.py",
+    "/examples/*.toml",
+    "/examples/README.md",
+    "/contract",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE",
+]
 
 [tool.ruff]
 line-length = 100

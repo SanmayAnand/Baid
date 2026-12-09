@@ -1,11 +1,32 @@
 # Changelog
 
-Notable changes to the `baid` Python SDK. Nothing is released yet; the first release will be
-0.1.0, and these notes go into its release notes.
+Notable changes to the `baid` Python SDK. Versions follow [Semantic Versioning](https://semver.org);
+before 1.0 a minor version (0.2, 0.3, ...) may change the API, and the changes are listed here.
 
-## Unreleased
+## 0.1.0 (not released yet)
 
-### Changed
+The first release. Its date goes here when it is published (`RELEASING.md`).
+
+### In this release
+
+- `AsyncClient` and `Client` (sync): `recall`, `remember`, the ledger calls for wrappers
+  (`record_reads`, `check_write`, `record_write`, `release`), `whoami` and ending a session,
+  configured from `BAID_URL` and `BAID_API_KEY`.
+- Sessions, one per agent, ended on leaving their block (also on error or cancellation).
+- An exception for each API error code, all `BaidError`; `StaleWriteError` with the entities
+  that changed. Retries only of `retryable` errors and of no answer, with jittered backoff;
+  a refused write is never retried. `remember` sends an idempotency key.
+- `remember_or_rebuild`: an explicit retry of a refused write, from a rebuilt fact.
+- Shadow-mode findings on results, and logged as a warning on the `baid` logger.
+- `baid.langgraph.BaidStore` (`pip install "baid[langgraph]"`), a LangGraph `BaseStore`
+  wrapper that checks each write with BAiD and keeps going, unguarded and counted, while
+  BAiD is unreachable.
+- Typed (`py.typed`), Python 3.10 or later, written against the pinned
+  `contract/openapi.yaml`.
+
+### Changed since the SDK's first builds
+
+For teams that used the SDK from the repository before this release.
 
 - **`BaidStore` reserves its writes by default** (ADR-017). Each write the check lets through
   is reserved in BAiD until the wrapper reports it. A teammate who checks a write to the same
@@ -26,7 +47,7 @@ Notable changes to the `baid` Python SDK. Nothing is released yet; the first rel
 - Shadow-mode warnings mark findings against a teammate's reserved write as `(pending)` or
   `(assumed)`.
 
-### Added
+### Added since the SDK's first builds
 
 - `check_write(..., reserve=True)`, whose result carries the `reservation`;
   `record_write(..., reservation=)`; and `release(session_id, reservation)`, on `AsyncClient`
@@ -37,5 +58,7 @@ Notable changes to the `baid` Python SDK. Nothing is released yet; the first rel
   Zero unless `pending`; then 10 ms doubling with jitter, and from 1 s on, until the
   blocking reservation expires.
 - `Stats.store_timeouts`.
+- The quick start (`examples/quickstart.py`, in the README and run against a real BAiD in CI),
+  and `LICENSE` and `NOTICE` in the sdist and wheel.
 - The example's `--crash-at N` (an agent dies between its check and its store write) and
   its refusal and waiting figures.

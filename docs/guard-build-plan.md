@@ -132,7 +132,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | S5 | Sync wrapper | `sync.py` | S4 | same suite passes on both | S | [x] |
 | S6 | Protect helper: `remember_or_rebuild(fact, rebuild)`, bounded attempts | `guard.py` | S3 | succeeds after one rebuild; gives up after N with the last error | S | [x] |
 | S7 | Integration tests against a real `baid` (memory adapter) in CI | `python/tests/integration/`, workflow | S4, C4 | 409 in protect and `stale_writes` in shadow, end to end | M | [[x] |
-| S8 | Package readiness: version, README quick start, sdist and wheel (publishing is the owner's) | `python/` | S5 | `python -m build` works; quick start runs | S | [ ] |
+| S8 | Package readiness: version, README quick start, sdist and wheel (publishing is the owner's) | `python/` | S5 | `python -m build` works; quick start runs | S | [x] **Done (2026-12-10):** version 0.1.0; README rewritten as the PyPI page with a quick start (`examples/quickstart.py`, run against a real BAiD in both modes by the integration tests); `LICENSE`/`NOTICE` copies in both builds; CI job `sdist and wheel` builds, runs `twine check --strict` and the unit tests from the sdist against the installed wheel; `RELEASING.md` for the owner |
 
 ### I: integrations
 
@@ -214,7 +214,7 @@ SDK builds on is fixed: `stale_write` 409 with `retryable: false`, `stale_writes
 installable `baid` package with sessions, typed errors and the protect helper, tested against
 a mock.
 
-After that: C5, then I1, I3, I4, then P1. Since 2026-12-03: I3, then S7, C6 (ADR only), I4. After C6 is accepted: C7 (openapi diff first), then C8 and I5.
+After that: C5, then I1, I3, I4, then P1. Since 2026-12-03: I3, then S7, C6 (ADR only), I4. After C6 is accepted: C7 (openapi diff first), then C8 and I5. Then S8, R5, P1, P3.
 
 ## Appendix: splitting `fa5469f`
 
