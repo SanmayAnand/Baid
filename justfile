@@ -29,6 +29,13 @@ py-check:
     mypy
     pytest
 
+# Python SDK: build the sdist and the wheel into python/dist/ and check them as PyPI will
+# (needs `pip install --group release`; publishing is the owner's, see python/RELEASING.md)
+[working-directory: 'python']
+py-build:
+    python -m build
+    twine check --strict dist/*
+
 # Licences, advisories, bans and sources (needs cargo-deny)
 deny:
     cargo deny check

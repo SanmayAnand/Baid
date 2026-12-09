@@ -1,26 +1,81 @@
-# python/
+# baid
 
-Holds the BAiD Python SDK: the `baid` package (distribution name `baid`, import name
-`baid`). It is built as its own package, with its own `pyproject.toml`, CI job and pinned
-copy of the API contract, so it can move to its own repository later without changes.
+The Python SDK for [BAiD](https://github.com/froth-labs/BAiD): fast, safe shared memory for teams of AI
+agents. BAiD records what each agent read, and catches the write that would undo a
+teammate's: a lost update. In shadow mode it reports the write, in protect mode it refuses it.
 
-Planned (see the S and I tracks in `docs/guard-build-plan.md`):
+- An async client and a sync client with the same methods, results, errors and retries.
+- One session per agent, typed errors, and `StaleWriteError` naming the entities that changed.
+- A LangGraph store wrapper (`baid[langgraph]`) that keeps the team's own store and checks
+  each write with BAiD first.
 
-- Python 3.10+, built with hatchling; httpx; hand-written pydantic v2 models; ruff and mypy.
-- An async client first (`recall`, `remember`, ending a session), with a sync wrapper.
-- One session per agent, with typed errors, including `StaleWriteError` with the entities
-  that changed. A refused write is never retried silently.
-- A LangGraph `BaseStore` wrapper (optional extra) that keeps using the team's own store and
-  reports reads and writes to BAiD (ADR-014).
-- A contract test against a pinned copy of `api/openapi.yaml`.
+Status: alpha. The API may change before 1.0; see the
+[changelog](https://github.com/froth-labs/BAiD/blob/main/python/CHANGELOG.md).
 
-So far: the package (S1), the request and response models with their contract test (S2,
-see [`contract/`](contract/README.md)), the async client with typed errors (S3), sessions (S4),
-the sync client (S5), the protect helper (S6) and the LangGraph store wrapper (I1), with an
-example of five LangGraph agents on one store in [`examples/`](examples/README.md) (I3), and
-integration tests against a real `baid` (S7), including stopping it mid-run (I4), and the
-wrapper reserving its writes (I5, ADR-017). It follows the behaviour set in ADR-015
-(`docs/adr/015-sdk-behaviour.md`). Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
+## Install
+
+```sh
+pip install baid                # Python 3.10 or later
+pip install "baid[langgraph]"   # with the LangGraph store wrapper
+```
+
+## Quick start
+
+You need a BAiD server. Run one locally from a checkout of
+[the repository](https://github.com/froth-labs/BAiD) (needs Rust), with two tenants on the
+in-process memory backend, one per mode ([`baid.toml`](https://github.com/froth-labs/BAiD/blob/main/python/examples/baid.toml)):
+
+```sh
+export BAID_KEY_SHADOW=sk-example-shadow-key BAID_KEY_PROTECT=sk-example-protect-key
+cargo run -p server --release -- -c python/examples/baid.toml
+```
+
+In another shell, point the SDK at the protect tenant and run the quick start
+([`examples/quickstart.py`](https://github.com/froth-labs/BAiD/blob/main/python/examples/quickstart.py)):
+
+```sh
+export BAID_URL=http://127.0.0.1:7070 BAID_API_KEY=sk-example-protect-key
+python quickstart.py
+```
+
+In PowerShell, set the variables with `$env:BAID_URL = "http://127.0.0.1:7070"` and so on.
+
+```python
+from baid import Client, StaleWriteError
+
+# BAID_URL and BAID_API_KEY come from the environment.
+with Client() as baid, baid.session("planner") as planner, baid.session("writer") as writer:
+    # Both agents read what the team knows about Acme.
+    planner.recall("Acme", entity_ids=["acme"])
+    writer.recall("Acme", entity_ids=["acme"])
+
+    # The planner writes first; the writer then writes from its old read: a lost update.
+    planner.remember("Acme renews on 1 March.", entities=["acme"])
+    try:
+        written = writer.remember("Acme renews on 1 May.", entities=["acme"])
+    except StaleWriteError as refused:  # guard = protect: refused, nothing was written
+        print("refused:", refused.entities, "changed since the writer read them")
+        now = writer.recall("Acme", entity_ids=refused.entities)
+        print("the writer reads again:", [item.text for item in now.items])
+    else:  # guard = shadow: written, and reported
+        print("written, but stale:", [s.entity for s in written.stale_writes])
+```
+
+The planner's write goes through. The writer's is refused, since the planner changed `acme`
+after the writer read it; the writer reads again and sees the planner's fact. On a fresh
+server it prints:
+
+```text
+refused: ['acme'] changed since the writer read them
+the writer reads again: ['Acme renews on 1 March.']
+```
+
+With `sk-example-shadow-key` both writes go through, and the writer's comes back with
+`stale_writes`.
+
+## Sessions and errors
+
+The async client is the same, with `await`:
 
 ```python
 from baid import AsyncClient, StaleWriteError
@@ -53,23 +108,13 @@ async def rebuild(refused: StaleWriteError) -> Fact:
 await planner.remember_or_rebuild(Fact("Acme renews on 1 March 2027.", entities=["acme"]), rebuild)
 ```
 
-Without async, `Client` and `Session` have the same methods, results, errors and retries:
-
-```python
-from baid import Client
-
-with Client() as baid, baid.session("planner") as planner:
-    found = planner.recall("When does Acme renew?", entity_ids=["acme"])
-    planner.remember("Acme renews on 1 March 2027.", entities=["acme"])
-```
-
-It needs no event loop. Ending a session on leaving the block takes at most about 5 seconds,
-as in the async client.
+`Client` needs no event loop. Ending a session on leaving the block takes at most about
+5 seconds, in either client. The SDK's behaviour is set in
+[ADR-015](https://github.com/froth-labs/BAiD/blob/main/docs/adr/015-sdk-behaviour.md).
 
 - One session per agent: never share a session between agents running at the same time, and
   keep the recall and the remember that depends on it in one session. An ended session
   refuses further calls.
-
 - Every API error code raises its own exception, all subclasses of `BaidError`;
   `BaidUnavailable` means no answer from BAiD.
 - Retries: only errors marked `retryable`, and no answer from BAiD, with jittered backoff
@@ -82,7 +127,7 @@ as in the async client.
 
 `pip install "baid[langgraph]"`. `BaidStore` wraps the team's own LangGraph store (any
 `BaseStore`: in-memory, Postgres, ...). The store keeps every row; BAiD only hears which
-items each agent read and wrote, and checks each write first (ADR-014).
+items each agent read and wrote, and checks each write first ([ADR-014](https://github.com/froth-labs/BAiD/blob/main/docs/adr/014-ledger-api-for-wrappers.md)).
 
 ```python
 from langgraph.store.memory import InMemoryStore
@@ -97,7 +142,7 @@ graph = builder.compile(store=planner)
 - Item `("memories", "acme")` / `"renewal"` is entity `memories/acme/renewal` in BAiD.
 - Shadow mode: stale writes are written, logged and counted (`store.stats.stale_writes`).
   Protect mode: a stale `put` or `delete` raises `StaleWriteError` and is not written.
-- Each checked write is reserved until it is reported (ADR-017), so a teammate writing the
+- Each checked write is reserved until it is reported ([ADR-017](https://github.com/froth-labs/BAiD/blob/main/docs/adr/017-record-the-write-on-check.md)), so a teammate writing the
   same item meanwhile is refused with `pending`, instead of both writes going through. A
   refusal is never retried for you: wait `backoff(attempt)`, read again and retry.
   `reserve=False` turns reserving off. After a reservation the store write is bounded
@@ -121,9 +166,17 @@ for attempt in range(1, 11):
   `store.stats.unrecorded_reads`, and logged once per outage with a summary each minute.
 - LangGraph's own store tests (vendored in `tests/langgraph_store/`) pass on the wrapper.
 
+## More
+
+- [Five LangGraph agents on one store](https://github.com/froth-labs/BAiD/blob/main/python/examples/README.md), with and without
+  BAiD, and what each mode does to their lost updates.
+- How BAiD works, and what it does not catch: [the BAiD README](https://github.com/froth-labs/BAiD/blob/main/README.md).
+- [Changelog](https://github.com/froth-labs/BAiD/blob/main/python/CHANGELOG.md).
+
 ## Development
 
-Needs Python 3.10 or later and pip 25.1 or later (for `--group`). From this directory:
+Needs Python 3.10 or later and pip 25.1 or later (for `--group`). From `python/` in the
+repository:
 
 ```sh
 python -m venv .venv
@@ -149,3 +202,19 @@ BAID_BIN=../target/debug/baid pytest tests/integration  # from python/
 
 CI runs them in `.github/workflows/integration.yml` whenever the SDK, the server or the API
 contract changes.
+
+To build the sdist and the wheel into `dist/` and check them as PyPI will:
+
+```sh
+pip install --group release
+python -m build && twine check --strict dist/*   # or `just py-build` from the root
+```
+
+CI builds both on every SDK change, installs the wheel and runs the unit tests from the sdist
+against it. Releasing (publishing to PyPI) is the owner's: see
+[`RELEASING.md`](https://github.com/froth-labs/BAiD/blob/main/python/RELEASING.md).
+
+## Licence
+
+Apache-2.0: see [`LICENSE`](https://github.com/froth-labs/BAiD/blob/main/python/LICENSE) and
+[`NOTICE`](https://github.com/froth-labs/BAiD/blob/main/python/NOTICE).
