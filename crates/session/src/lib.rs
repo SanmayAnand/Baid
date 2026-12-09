@@ -2,7 +2,7 @@
 //!
 //! So far: the last write each session made (for read-your-writes), when it was last seen
 //! (for idle expiry), what it has seen of each entity (for stale-write detection,
-//! [`guard`]), and store wrappers' reservations (ADR-017). The recall window and think-time estimate come with plan T22.
+//! [`guard`]), and reservations made by store wrappers and by `remember` (ADR-017). The recall window and think-time estimate come with plan T22.
 
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,9 @@ use dashmap::DashMap;
 pub mod guard;
 
 pub use guard::{
-    Ending, Ledger, Report, ReservationId, Reserved, StaleWrite, WriteState, ENDED_KEPT_FOR_TTLS,
-    MAX_ENDED_PER_TENANT, MAX_PENDING_PER_TENANT, MAX_RESERVATION_ID, MAX_SEEN_PER_SESSION,
+    Ending, Expired, Ledger, Report, ReservationId, Reserved, Source, StaleWrite, WriteState,
+    ENDED_KEPT_FOR_TTLS, MAX_ENDED_PER_TENANT, MAX_PENDING_PER_TENANT, MAX_RESERVATION_ID,
+    MAX_SEEN_PER_SESSION,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +118,7 @@ impl Sessions {
     }
 
     /// Reserves a write by the session (see [`Ledger::reserve`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         &self,
         tenant: &TenantId,
@@ -124,10 +126,11 @@ impl Sessions {
         entities: &[EntityId],
         now: Instant,
         ttl: Duration,
+        source: Source,
         alloc: impl FnOnce() -> Option<WriteSeq>,
     ) -> Option<Reserved> {
         self.guard
-            .reserve(tenant, session, entities, now, ttl, alloc)
+            .reserve(tenant, session, entities, now, ttl, source, alloc)
     }
 
     /// Ends the session's reservation because its write was reported (see
@@ -174,7 +177,7 @@ impl Sessions {
 
     /// Removes reservations that expired by `now`, and forgets ended ones past their time
     /// (see [`Ledger::expire`]).
-    pub fn expire_reservations(&self, now: Instant) -> usize {
+    pub fn expire_reservations(&self, now: Instant) -> Expired {
         self.guard.expire(now)
     }
 

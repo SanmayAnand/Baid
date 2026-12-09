@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 use baid_core::{MemoryItem, PackedContext, TenantId, TokenBudget};
 use dashmap::DashMap;
 use futures::FutureExt;
-use session::Ending;
+use session::{Ending, Source};
 use tracing::{error, warn};
 
 /// A part of BAiD whose failures are caught and counted.
@@ -237,22 +237,45 @@ pub struct Counters {
     stale_reads: AtomicU64,
     unchecked_writes: AtomicU64,
     unchecked_entities: AtomicU64,
-    reservations_made: AtomicU64,
-    reservations_skipped: AtomicU64,
-    reservations_ended: [AtomicU64; 3],
+    reservations_made: [AtomicU64; 2],
+    reservations_skipped: [AtomicU64; 2],
+    reservations_ended: [[AtomicU64; 3]; 2],
     late_reports: AtomicU64,
     duplicate_reports: AtomicU64,
     reservation_evictions: AtomicU64,
+    remembers_rejected: AtomicU64,
 }
 
 /// The ways a reservation ends, in [`Counters::reservations_ended`]'s label order.
 const ENDINGS: [Ending; 3] = [Ending::Confirmed, Ending::Released, Ending::Expired];
+
+/// A counter read by reservation source.
+type BySource = fn(&Counters, Source) -> u64;
+
+/// Who makes reservations, in the `source` label's order.
+const SOURCES: [Source; 2] = [Source::Wrapper, Source::Proxy];
 
 fn ending_idx(e: Ending) -> usize {
     match e {
         Ending::Confirmed => 0,
         Ending::Released => 1,
         Ending::Expired => 2,
+    }
+}
+
+fn source_idx(s: Source) -> usize {
+    match s {
+        Source::Wrapper => 0,
+        Source::Proxy => 1,
+    }
+}
+
+/// The `source` label of the reservation counters: `wrapper` for a store wrapper's
+/// reserving check, `proxy` for a `remember`'s own reservation (C8).
+pub fn source_label(s: Source) -> &'static str {
+    match s {
+        Source::Wrapper => "wrapper",
+        Source::Proxy => "proxy",
     }
 }
 
@@ -331,23 +354,36 @@ impl Counters {
         self.unchecked_entities.load(Ordering::Relaxed)
     }
 
-    /// `baid_reservations_total`: writes reserved by a ledger check, or by a `remember` for
-    /// its backend call (ADR-017).
-    pub fn reservations_made(&self) -> u64 {
-        self.reservations_made.load(Ordering::Relaxed)
+    /// `baid_reservations_total{source}`: writes reserved (ADR-017), by a store wrapper's
+    /// check asked to reserve (`wrapper`) or by a `remember` for its backend call (`proxy`).
+    pub fn reservations_made(&self, s: Source) -> u64 {
+        self.reservations_made[source_idx(s)].load(Ordering::Relaxed)
     }
 
-    /// `baid_reservations_skipped_total`: checks asked to reserve that let the write through
-    /// without a reservation (the tenant's pending limit, or a ledger failure).
-    pub fn reservations_skipped(&self) -> u64 {
-        self.reservations_skipped.load(Ordering::Relaxed)
+    /// `baid_reservations_skipped_total{source}`: reserving checks and `remember` calls that
+    /// let the write through without a reservation (the tenant's pending limit, or a ledger
+    /// failure).
+    pub fn reservations_skipped(&self, s: Source) -> u64 {
+        self.reservations_skipped[source_idx(s)].load(Ordering::Relaxed)
     }
 
-    /// `baid_reservations_ended_total{ending}`: reservations that ended, by how: the write
-    /// was reported (`confirmed`), the store write failed (`released`), or neither before
-    /// the reservation's time ran out (`expired`).
-    pub fn reservations_ended(&self, e: Ending) -> u64 {
-        self.reservations_ended[ending_idx(e)].load(Ordering::Relaxed)
+    /// `baid_reservations_ended_total{source,ending}`: reservations that ended, by how: the
+    /// write was reported or recorded (`confirmed`), the store or backend write failed
+    /// without applying (`released`), or neither before the reservation's time ran out
+    /// (`expired`).
+    pub fn reservations_ended(&self, s: Source, e: Ending) -> u64 {
+        self.reservations_ended[source_idx(s)][ending_idx(e)].load(Ordering::Relaxed)
+    }
+
+    /// `baid_remembers_rejected_total`: `remember` calls the backend rejected, so not
+    /// applied. With the guard on, a rejected `remember` was reserved and its release leaves
+    /// an assumed write (ADR-017): teammates who read its entities before it re-read once.
+    pub fn remembers_rejected(&self) -> u64 {
+        self.remembers_rejected.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_remember_rejected(&self) {
+        self.remembers_rejected.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `baid_late_reports_total`: write reports naming a reservation BAiD no longer held
@@ -363,9 +399,10 @@ impl Counters {
         self.duplicate_reports.load(Ordering::Relaxed)
     }
 
-    /// `baid_reservation_evictions_total`: cached recall results evicted because a
-    /// reservation took a write number for an entity they depend on. Each is reloaded from
-    /// the backend on its next recall.
+    /// `baid_reservation_evictions_total`: cached recall results evicted because a store
+    /// wrapper's reservation took a write number for an entity they depend on. Each is
+    /// reloaded from the backend on its next recall. A `remember`'s reservation evicts
+    /// nothing itself: its recorded write does, as before C8.
     pub fn reservation_evictions(&self) -> u64 {
         self.reservation_evictions.load(Ordering::Relaxed)
     }
@@ -379,18 +416,18 @@ impl Counters {
         self.reservation_evictions.fetch_add(n, Ordering::Relaxed);
     }
 
-    pub(crate) fn count_reservation(&self, made: bool) {
+    pub(crate) fn count_reservation(&self, s: Source, made: bool) {
         let c = if made {
             &self.reservations_made
         } else {
             &self.reservations_skipped
         };
-        c.fetch_add(1, Ordering::Relaxed);
+        c[source_idx(s)].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn count_reservations_ended(&self, e: Ending, n: usize) {
+    pub(crate) fn count_reservations_ended(&self, s: Source, e: Ending, n: usize) {
         let n = u64::try_from(n).unwrap_or(u64::MAX);
-        self.reservations_ended[ending_idx(e)].fetch_add(n, Ordering::Relaxed);
+        self.reservations_ended[source_idx(s)][ending_idx(e)].fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn count_late_report(&self) {
@@ -427,21 +464,49 @@ impl Counters {
                 self.trips(c),
             );
         }
-        header(
-            &mut out,
-            "baid_reservations_ended_total",
-            "Reservations that ended, by how: reported, released, or expired.",
-        );
-        for e in ENDINGS {
+        {
             use std::fmt::Write as _;
-            let _ = writeln!(
-                out,
-                "baid_reservations_ended_total{{ending=\"{}\"}} {}",
-                ending_label(e),
-                self.reservations_ended(e)
+            let by_source: [(&str, &str, BySource); 2] = [
+                (
+                    "baid_reservations_total",
+                    "Writes reserved, by a store wrapper's check (wrapper) or by a remember for its backend call (proxy).",
+                    Self::reservations_made,
+                ),
+                (
+                    "baid_reservations_skipped_total",
+                    "Reserving checks (wrapper) and remembers (proxy) that let the write through without a reservation.",
+                    Self::reservations_skipped,
+                ),
+            ];
+            for (name, help, value) in by_source {
+                header(&mut out, name, help);
+                for s in SOURCES {
+                    let _ = writeln!(
+                        out,
+                        "{name}{{source=\"{}\"}} {}",
+                        source_label(s),
+                        value(self, s)
+                    );
+                }
+            }
+            header(
+                &mut out,
+                "baid_reservations_ended_total",
+                "Reservations that ended, by source and how: reported, released, or expired.",
             );
+            for s in SOURCES {
+                for e in ENDINGS {
+                    let _ = writeln!(
+                        out,
+                        "baid_reservations_ended_total{{source=\"{}\",ending=\"{}\"}} {}",
+                        source_label(s),
+                        ending_label(e),
+                        self.reservations_ended(s, e)
+                    );
+                }
+            }
         }
-        let plain: [(&str, &str, u64); 14] = [
+        let plain: [(&str, &str, u64); 13] = [
             (
                 "baid_stale_served_total",
                 "Recalls answered from an expired entry while the backend failed.",
@@ -488,14 +553,9 @@ impl Counters {
                 self.unchecked_entities(),
             ),
             (
-                "baid_reservations_total",
-                "Writes reserved: by a ledger check asked to reserve, or by a remember for its backend call.",
-                self.reservations_made(),
-            ),
-            (
-                "baid_reservations_skipped_total",
-                "Reserving checks and remembers that let the write through without a reservation.",
-                self.reservations_skipped(),
+                "baid_remembers_rejected_total",
+                "Remembers the backend rejected. With the guard on, each leaves an assumed write: teammates who read before it re-read once.",
+                self.remembers_rejected(),
             ),
             (
                 "baid_late_reports_total",
@@ -509,7 +569,7 @@ impl Counters {
             ),
             (
                 "baid_reservation_evictions_total",
-                "Cached recall results evicted by a reservation; each reloads on its next recall.",
+                "Cached recall results evicted by a store wrapper's reservation; each reloads on its next recall.",
                 self.reservation_evictions(),
             ),
         ];

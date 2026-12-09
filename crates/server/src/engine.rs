@@ -62,7 +62,7 @@ use dashmap::DashMap;
 use exec::{Role, SingleFlight};
 use futures::FutureExt;
 use invalidate::EntityIndex;
-use session::{Ending, Report, ReservationId, Sessions, StaleWrite};
+use session::{Ending, Report, ReservationId, Sessions, Source, StaleWrite};
 use tracing::{debug, error, warn};
 
 use crate::auth::Tenant;
@@ -800,7 +800,8 @@ impl Engine {
         // Refused before the backend sees it: nothing to record or invalidate. Otherwise
         // the write is reserved for the length of the backend call (C8), so a teammate's
         // check in the meantime finds it, and the reservation ends when it is recorded.
-        let reserve = t.config.guard != GuardMode::Off && !fact.entities.is_empty();
+        let reserve = (t.config.guard != GuardMode::Off && !fact.entities.is_empty())
+            .then_some(Source::Proxy);
         let ttl = t.config.reservation_ttl.get().max(backstop(t));
         let checked =
             self.check_and_reserve(t, session, &fact.entities, based_on, reserve, ttl, now)?;
@@ -824,13 +825,14 @@ impl Engine {
                 // released, which leaves an assumed write (ADR-017): teammates who read
                 // before it re-read once.
                 if matches!(e, BackendError::Rejected(_)) {
+                    self.fo.counters().count_remember_rejected();
                     if let Some(id) = &reservation {
-                        self.ledger_release(t, session, id);
+                        self.release_reservation(t, session, id, Source::Proxy);
                     }
                 } else {
                     self.record_write(t, session, &fact.entities, now).await;
                     if let Some(id) = &reservation {
-                        self.confirm_reservation(t, session, id);
+                        self.confirm_reservation(t, session, id, Source::Proxy);
                     }
                     warn!(tenant = %t.id, error = %e, "write failed; its entities are treated as written");
                 }
@@ -845,7 +847,7 @@ impl Engine {
         self.record_write(t, session, &entities, now).await;
         if let Some(id) = &reservation {
             // After the write is recorded, so its entities never look unwritten in between.
-            self.confirm_reservation(t, session, id);
+            self.confirm_reservation(t, session, id, Source::Proxy);
         }
 
         let r = Remembered {
@@ -951,7 +953,7 @@ impl Engine {
         self.fo.run(Component::Sessions, || {
             self.sessions.touch(&t.id, session, now);
         });
-        let reserve = reserve && t.config.guard != GuardMode::Off;
+        let reserve = (reserve && t.config.guard != GuardMode::Off).then_some(Source::Wrapper);
         let ttl = t.config.reservation_ttl.get();
         let checked = self.check_and_reserve(t, session, entities, based_on, reserve, ttl, now)?;
         if checked.reservation.is_some() {
@@ -962,9 +964,10 @@ impl Engine {
         Ok(checked)
     }
 
-    /// The check and reservation of [`Engine::ledger_check`] and [`Engine::remember`]. A
-    /// reserving check holds the tenant's lock from the check to the reservation, so of two
-    /// reserving checks on one entity only the first passes.
+    /// The check and reservation of [`Engine::ledger_check`] and [`Engine::remember`],
+    /// reserving for `reserve` if given. A reserving check holds the tenant's lock from the
+    /// check to the reservation, so of two reserving checks on one entity only the first
+    /// passes.
     #[allow(clippy::too_many_arguments)]
     fn check_and_reserve(
         &self,
@@ -972,12 +975,12 @@ impl Engine {
         session: &SessionId,
         entities: &[EntityId],
         based_on: &[EntityId],
-        reserve: bool,
+        reserve: Option<Source>,
         ttl: Duration,
         now: Instant,
     ) -> Result<Checked, ApiError> {
         let basis = basis(entities, based_on);
-        let lock = reserve.then(|| self.ledger_lock(&t.id));
+        let lock = reserve.map(|_| self.ledger_lock(&t.id));
         let _held = lock
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
@@ -989,11 +992,8 @@ impl Engine {
                 self.unchecked(t, session, entities, &basis).entities
             }
         };
-        let reservation = if reserve {
-            self.reserve(t, session, entities, ttl, now)
-        } else {
-            None
-        };
+        let reservation =
+            reserve.and_then(|source| self.reserve(t, session, entities, ttl, source, now));
         Ok(Checked {
             stale_writes,
             stale_reads,
@@ -1002,7 +1002,8 @@ impl Engine {
         })
     }
 
-    /// Reserves a write the check let through, for `ttl`: takes a write number for its
+    /// Reserves a write the check let through, for `ttl`, made by `source`: takes a write
+    /// number for its
     /// entities (which stamps them in the cache: only extra misses, see
     /// [`Engine::evict_reserved`]) and records the reservation. `None` if either fails or
     /// the tenant's pending limit is reached; never a reason for bypass.
@@ -1012,20 +1013,21 @@ impl Engine {
         session: &SessionId,
         entities: &[EntityId],
         ttl: Duration,
+        source: Source,
         now: Instant,
     ) -> Option<Reservation> {
         let made = self
             .fo
             .run(Component::Sessions, || {
                 self.sessions
-                    .reserve(&t.id, session, entities, now, ttl, || {
+                    .reserve(&t.id, session, entities, now, ttl, source, || {
                         self.fo.run(Component::Cache, || {
                             self.cache.mark_written(&t.id, entities)
                         })
                     })
             })
             .flatten();
-        self.fo.counters().count_reservation(made.is_some());
+        self.fo.counters().count_reservation(source, made.is_some());
         match made {
             Some(r) => {
                 debug!(tenant = %t.id, reservation = %r.id, seq = r.seq, "write reserved");
@@ -1110,13 +1112,21 @@ impl Engine {
         }
         if let Some(id) = reservation {
             // After the write is recorded, so its entities never look unwritten in between.
-            self.confirm_reservation(t, session, id);
+            self.confirm_reservation(t, session, id, Source::Wrapper);
         }
         Ok(())
     }
 
-    /// Ends `session`'s reservation `id` because its write was recorded, and counts how.
-    fn confirm_reservation(&self, t: &Tenant, session: &SessionId, id: &ReservationId) {
+    /// Ends `session`'s reservation `id` because its write was recorded, and counts how,
+    /// under `source`. A `remember`'s reservation id never leaves the engine, so the caller
+    /// knows who made it: `remember` confirms its own, the ledger API a wrapper's.
+    fn confirm_reservation(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        id: &ReservationId,
+        source: Source,
+    ) {
         let report = self.fo.run(Component::Sessions, || {
             self.sessions
                 .confirm_reservation(&t.id, session, id, clock_now())
@@ -1125,11 +1135,11 @@ impl Engine {
             Some(Report::Confirmed) => {
                 self.fo
                     .counters()
-                    .count_reservations_ended(Ending::Confirmed, 1);
+                    .count_reservations_ended(source, Ending::Confirmed, 1);
             }
             Some(Report::Late { ended }) => {
                 if let Some(how) = ended {
-                    self.fo.counters().count_reservations_ended(how, 1);
+                    self.fo.counters().count_reservations_ended(source, how, 1);
                 }
                 self.late_report(t, id);
             }
@@ -1154,6 +1164,18 @@ impl Engine {
     /// sessions' reads of them are no longer held back. A reservation the session does not
     /// hold (ended, never known) is ignored, so a release can be retried.
     pub fn ledger_release(&self, t: &Tenant, session: &SessionId, id: &ReservationId) {
+        self.release_reservation(t, session, id, Source::Wrapper);
+    }
+
+    /// Ends `session`'s reservation `id` without a write, and counts how, under `source`
+    /// (see [`Engine::confirm_reservation`] for why the caller knows it).
+    fn release_reservation(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        id: &ReservationId,
+        source: Source,
+    ) {
         let now = clock_now();
         let ended = self
             .fo
@@ -1163,7 +1185,7 @@ impl Engine {
             })
             .flatten();
         if let Some(how) = ended {
-            self.fo.counters().count_reservations_ended(how, 1);
+            self.fo.counters().count_reservations_ended(source, how, 1);
             debug!(tenant = %t.id, reservation = %id, ending = crate::failopen::ending_label(how), "reservation released");
         }
     }
@@ -1363,17 +1385,17 @@ impl Engine {
 
     /// Periodic cleanup: idle sessions, old idempotency keys, expired reservations.
     pub fn housekeeping(&self, now: Instant, session_idle: Duration) -> Housekeeping {
-        let reservations_expired = self
+        let expired = self
             .fo
             .run(Component::Sessions, || {
                 self.sessions.expire_reservations(now)
             })
-            .unwrap_or(0);
-        self.fo
-            .counters()
-            .count_reservations_ended(Ending::Expired, reservations_expired);
+            .unwrap_or_default();
+        let counters = self.fo.counters();
+        counters.count_reservations_ended(Source::Wrapper, Ending::Expired, expired.wrapper);
+        counters.count_reservations_ended(Source::Proxy, Ending::Expired, expired.proxy);
         Housekeeping {
-            reservations_expired,
+            reservations_expired: expired.total(),
             sessions_expired: self
                 .fo
                 .run(Component::Sessions, || {
