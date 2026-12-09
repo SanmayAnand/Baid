@@ -19,15 +19,16 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > `bolt` adapter), S3 and S3-compatible stores (`s3`), or the in-process `memory` adapter,
 > with the RAM cache, API-key auth, retries and a circuit breaker. Stale writes and stale
 > reads are reported (shadow mode) or refused (protect mode), and writes the check cannot
-> cover are counted. Store wrappers reach BAiD through a ledger API (ADR-014) and can
+> cover are counted. Store wrappers reach BAiD through a ledger API (ADR-014) and
 > reserve the write they are about to make (ADR-017); in proxy mode a `remember` reserves
 > its own. Every counter is exported in Prometheus format on `/metrics`. The Python SDK
 > ([`python/`](python/README.md), not yet on PyPI) has async and sync clients, sessions,
-> typed errors, a protect helper and a LangGraph store wrapper.
+> typed errors, a protect helper and a LangGraph store wrapper that reserves its writes:
+> in protect mode, five LangGraph agents sharing one store lost no updates at think times
+> from 0 to 400 ms ([`python/examples/`](python/examples/README.md)).
 >
-> Next: the SDK's LangGraph wrapper reserves its writes, aiming at no lost updates in the
-> LangGraph example at any think time; then a release-ready SDK package, a live run of the
-> Neo4j demo, an audit report and an MCP server; then prefetch and ranked packing. See the
+> Next: a release-ready SDK package, a live run of the Neo4j demo, an audit report and an
+> MCP server; then prefetch and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
@@ -84,7 +85,8 @@ Details in [ADR-012](docs/adr/012-guard-stale-writes-shadow.md):
 - writes that bypass BAiD and go straight to the store;
 - in protect mode, two writes whose checks both run within one store round trip, unless
   the first reserved its write (ADR-017): a `remember` does while the guard is on, and
-  a store wrapper's check does when it asks to (the SDK's wrapper does not ask yet);
+  a store wrapper's check does when it asks to (the SDK's LangGraph wrapper does by
+  default);
 - dependencies the agent relied on but did not name in `based_on`.
 
 The ledger lives in the BAiD process's memory: it starts empty after a restart, and each

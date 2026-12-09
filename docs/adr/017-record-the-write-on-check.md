@@ -301,6 +301,19 @@ whose wrappers reserve (reproduced in `crates/server/tests/mixed_tenant.rs`):
     with `pending`;
   - let a reservation expire and show the write reported as `assumed`;
   - time out a store write and show the reservation kept until expiry.
+
+  Measured in I5 (2026-12-09, release build, same flags, details in
+  `python/examples/README.md`): 0 lost in all 18 protect runs.
+
+  | `--think-ms` | Updates lost | Refused (pending) | Worst update | Give-ups | Time |
+  | --- | --- | --- | --- | --- | --- |
+  | 400 | 0 | 70 to 83 (7 to 16) | 4 to 7 refusals, 0.8 to 2.1 s | 0 | 10 to 13 s |
+  | 40 | 0 | 56 to 84 (28 to 48) | 5 to 9 refusals, 0.2 to 0.6 s | 0 | 3 to 5 s |
+  | 0 | 0 | 60 to 96 (26 to 43) | 5 to 10 refusals, 0.3 to 0.8 s | 1 in one run | 4 to 6 s |
+
+  The killed-agent run (400 ms, `reservation_ttl` 30 s): 0 lost; teammates blocked on the
+  task for 30.1 s and refused 38 times meanwhile; `expired` up by one; two of their updates
+  gave up after 10 refusals. The four integration tests above pass against a real BAiD.
 - ADR-014 is amended, not superseded: the ledger-only API stands, and its "wider window" is
   closed for key reads when the wrapper reserves. ADR-012's limit on two checks before
   either write is recorded applies in wrapper mode only to writes made without a
@@ -328,7 +341,8 @@ whose wrappers reserve (reproduced in `crates/server/tests/mixed_tenant.rs`):
 ## Status
 
 Accepted (2026-12-06). Amends ADR-014. Proposed on 2026-12-05 and built in C7 (server and
-contract; the SDK side is I5). This text matches the build: session end leaves reservations
+contract) and I5 (2026-12-09, the SDK: wrappers reserve by default, `backoff()`, the
+store-write bound; measured above). This text matches the build: session end leaves reservations
 to expire, a late report turns an assumed write into a confirmed one, and a retried report
 is a duplicate, not a late report. C8 (2026-12-07) added "Proxy mode": `remember` reserves
 its own write, and recalls take the tenant's lock to number their loads and record their
