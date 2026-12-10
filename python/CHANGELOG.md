@@ -3,6 +3,26 @@
 Notable changes to the BAiD Python SDK (`baid-sdk` on PyPI, `import baid`). Versions follow [Semantic Versioning](https://semver.org);
 before 1.0 a minor version (0.2, 0.3, ...) may change the API, and the changes are listed here.
 
+## 0.1.1 (2026-12-10)
+
+### Changed
+
+- **`StaleWriteError.backoff(attempt, previous=None)`**: pass the update's previous refusal.
+  Once the doubling wait reaches 1 s (about 1.3 s of waits in all), it now waits until the
+  blocking reservation expires only when the same reservation refused the previous attempt
+  too, meaning its holder most likely stopped. Otherwise the wait stays between 0.5 and 1 s.
+  Before, it waited for expiry at that point whatever the reservation, up to the tenant's
+  `reservation_ttl` (30 s by default), though under contention each refusal is usually a
+  different, live teammate's write that lands in a moment. In BAiD's Neo4j demo this took
+  runs with 50 agents from 63 to 92 s down to 8 to 9 s; more updates use up their tries
+  under that much contention. Without `previous`, it never waits for expiry: pass it to keep
+  an agent that died from costing its teammates their tries.
+- **Clearer error when nothing answers at `BAID_URL`**: a refused or timed-out connection
+  raises `BaidUnavailable` saying it could not connect and asking whether BAiD is running
+  at that address. Before, a connection that timed out said only "timed out", as Windows
+  reports a closed local port. A slow answer from a running BAiD says it timed out waiting
+  for the answer.
+
 ## 0.1.0 (2026-12-10)
 
 The first release.

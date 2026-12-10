@@ -146,13 +146,14 @@ graph = builder.compile(store=planner)
   Protect mode: a stale `put` or `delete` raises `StaleWriteError` and is not written.
 - Each checked write is reserved until it is reported ([ADR-017](https://github.com/froth-labs/BAiD/blob/main/docs/adr/017-record-the-write-on-check.md)), so a teammate writing the
   same item meanwhile is refused with `pending`, instead of both writes going through. A
-  refusal is never retried for you: wait `backoff(attempt)`, read again and retry.
+  refusal is never retried for you: wait `backoff(attempt, previous)`, read again and retry.
   `reserve=False` turns reserving off. After a reservation the store write is bounded
   (`store_timeout`, 10 s, at most half the reservation's time left): a store error
   releases the reservation; a write past the bound raises `TimeoutError` and is counted in
   `store.stats.store_timeouts`.
 
 ```python
+previous = None
 for attempt in range(1, 11):
     item = await store.aget(ns, key)
     try:
@@ -161,7 +162,10 @@ for attempt in range(1, 11):
     except StaleWriteError as refused:
         if attempt == 10:
             raise
-        await asyncio.sleep(refused.backoff(attempt))  # 0 unless a teammate's write is pending
+        # 0 unless a teammate's write is pending; past 1 s, until that write's reservation
+        # expires only if the same one blocked the previous attempt too.
+        await asyncio.sleep(refused.backoff(attempt, previous))
+        previous = refused
 ```
 - If BAiD is unreachable, the store carries on: writes go through unchecked and reads are
   not recorded. They are counted in `store.stats.unguarded_writes` and

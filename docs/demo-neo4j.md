@@ -28,15 +28,16 @@ Flags: `--agents` (5), `--rounds` (20 updates each), `--tasks` (3 shared tasks),
 
 In protect mode a refused agent reads again and retries, up to 10 tries per update. When the
 refusal is against a teammate's write that is still pending (reserved, not yet in the store,
-ADR-017), it first waits as the Python SDK's `StaleWriteError.backoff(attempt)` says: 10 ms
-doubling, and once that reaches 1 s, until the reservation expires. `--retry-at-once` skips
-the wait.
+ADR-017), it first waits as the Python SDK's `StaleWriteError.backoff(attempt, previous)`
+says: 10 ms doubling up to 1 s; from then on, until the reservation expires if the same one
+refused the previous try too, otherwise 0.5 to 1 s. `--retry-at-once` skips the wait.
 
 ## What you see
 
 Live on Neo4j 5.26 (Docker, `deploy/docker-compose.yml`) on a Windows laptop, release build,
 2026-12-10: three runs of each mode with the defaults and two with 50 agents, other flags at
-their defaults. Ranges are across runs. "Time" is the run's wall time.
+their defaults; protect re-run the same day with the SDK 0.1.1 waiting rule. Ranges are
+across runs. "Time" is the run's wall time.
 
 **Neo4j, 5 agents × 20 updates on 3 tasks:**
 
@@ -44,7 +45,7 @@ their defaults. Ranges are across runs. "Time" is the run's wall time.
 | --- | --- | --- | --- | --- |
 | off | 100 | 64 to 70 | | 1.7 to 1.8 s |
 | shadow | 100 | 65 to 69 | reported 73 to 80 stale writes, all written; all but 0 to 3 of the lost updates among them | 1.4 to 1.7 s |
-| protect | 100 | **0** | refused 89 to 98 (38 to 53 pending); none gave up | 2.8 s, or 32 s (below) |
+| protect | 99 to 100 | **0** | refused 89 to 133 (46 to 73 pending); 0 to 1 gave up | 3.3 to 4.8 s |
 | protect, `--retry-at-once` | 95 to 96 | **0** | refused 168 to 204; 4 to 5 updates gave up | 2.5 to 3.2 s |
 
 **Neo4j, 50 agents × 10 updates on 5 tasks:**
@@ -53,7 +54,7 @@ their defaults. Ranges are across runs. "Time" is the run's wall time.
 | --- | --- | --- | --- | --- |
 | off | 500 | 488 to 490 | | 4.6 to 4.7 s |
 | shadow | 500 | 487 to 490 | reported 490 to 493, all written; all but 1 to 2 of the lost updates among them | 4.6 to 5.5 s |
-| protect | 483 to 484 | **0** | refused 1,153 to 1,213 (615 to 633 pending); 16 to 17 updates gave up | 63 to 92 s |
+| protect | 431 to 435 | **0** | refused 1,849 to 1,942 (1,118 to 1,190 pending); 65 to 69 updates gave up | 8.0 to 8.9 s |
 | protect, `--retry-at-once` | 196 to 228 | **0** | refused 3,577 to 3,824; 272 to 304 updates gave up | 4.6 to 6.2 s |
 
 A `remember` that went through took 27 to 38 ms at the median with 5 agents, 200 to 240 ms
@@ -65,10 +66,10 @@ with 50 (p99 up to 0.9 s): that is Neo4j under the load, not BAiD.
 | --- | --- | --- | --- | --- | --- |
 | 5 × 20 on 3 | off | 100 | 57 to 63 | | 0.6 to 0.7 s |
 | 5 × 20 on 3 | shadow | 100 | 57 to 60 | reported 60; all but 1 to 4 of the lost updates among them | 0.7 s |
-| 5 × 20 on 3 | protect | 99 to 100 | **0** | refused 67 to 84 (6 to 11 pending); 0 to 1 gave up | 1.4 to 1.6 s |
+| 5 × 20 on 3 | protect | 100 | **0** | refused 72 to 84 (5 to 9 pending); none gave up | 1.5 to 1.6 s |
 | 50 × 10 on 5 | off | 500 | 476 to 484 | | 0.4 s |
 | 50 × 10 on 5 | shadow | 500 | 482 | reported 484 to 486; all but 1 of the lost updates among them | 0.4 s |
-| 50 × 10 on 5 | protect | 457 to 460 | **0** | refused 1,360 to 1,415 (141 to 160 pending); 40 to 43 gave up | 32 s |
+| 50 × 10 on 5 | protect | 443 to 445 | **0** | refused 1,636 to 1,643 (169 to 209 pending); 55 to 57 gave up | 3.0 to 3.2 s |
 | 50 × 10 on 5 | protect, `--retry-at-once` | 387 to 389 | **0** | refused 2,323 to 2,379; 111 to 113 gave up | 2.0 s |
 
 How to read them:
@@ -89,13 +90,15 @@ How to read them:
   have missed it, and BAiD counts that read as the older version.
 - **The cost of protect is retries.** Refusing instead of overwriting means agents read
   again and retry; under heavy contention (50 agents on 5 tasks) some give up after 10
-  tries. Waiting on pending refusals cuts those give-ups from about 290 to 17 on Neo4j.
-- **The 32 s and 63 to 92 s runs** come from the waiting rule's last step: after about 1.3 s
-  of pending refusals for one update, the agent waits until the blocking reservation
-  expires, up to the tenant's `reservation_ttl` (30 s). That step is for an agent that died
-  holding a reservation (ADR-017). Here every holder is alive, and its write lands within
-  tens of milliseconds, but each refusal comes from a different teammate's write, so one
-  unlucky update waits the full 30 s.
+  tries. Waiting on pending refusals cuts those give-ups from about 290 to 65 to 69 on
+  Neo4j.
+- **The waiting rule's long wait** is for an agent that died holding a reservation: once
+  the same reservation has refused an update for over a second, the agent waits until it
+  expires, up to the tenant's `reservation_ttl` (30 s). The first rule (SDK 0.1.0) waited
+  for expiry after about 1.3 s of pending refusals whichever reservation it was. Here every
+  holder is alive and each refusal is a different teammate's write, so one unlucky update
+  waited the full 30 s: runs took 32 s instead of 3 with 5 agents, 63 to 92 s with 50 (and
+  gave up on only 16 to 17 updates, having waited so long). SDK 0.1.1 changed the rule.
 
 ## Explore it in Neo4j Browser
 

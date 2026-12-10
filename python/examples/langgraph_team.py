@@ -147,6 +147,8 @@ def agent(
     (the `store` parameter), as it would in any graph."""
     rng = random.Random(f"{s.seed}/{name}")
     task_ids = [f"task-{i + 1}" for i in range(s.tasks)]
+    # The current update's previous refusal, for `backoff` (one update at a time per agent).
+    previous: StaleWriteError | None = None
 
     async def read(state: Update, *, store: BaseStore) -> dict[str, Any]:
         task = state["task"] if state["tries"] else rng.choice(task_ids)
@@ -158,6 +160,7 @@ def agent(
         return {}
 
     async def write(state: Update, *, store: BaseStore) -> dict[str, Any]:
+        nonlocal previous
         notes = [*state["notes"], f"{name} #{state['round'] + 1}"]
         task = state["task"]
         try:
@@ -177,11 +180,14 @@ def agent(
             since = state["since"] or time.monotonic()
             if tries < s.tries:
                 # Zero unless a teammate's write is still on its way to the store.
-                await asyncio.sleep(e.backoff(tries))
+                await asyncio.sleep(e.backoff(tries, previous))
+                previous = e
                 return {"tries": tries, "since": since}
+            previous = None
             tally.gave_up += 1
             tally.done(task, tries, since)
         else:
+            previous = None
             tally.applied += 1
             tally.done(task, state["tries"], state["since"])
             if tally.crash:

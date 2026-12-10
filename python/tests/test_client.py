@@ -26,6 +26,7 @@ from baid import (
 from baid.client import DEFAULT_CONNECT_TIMEOUT, DEFAULT_TIMEOUT
 from fake_baid import (
     KEY,
+    URL,
     FakeBaid,
     error,
     pending,
@@ -34,6 +35,7 @@ from fake_baid import (
     remembered,
     reserved,
     time_out,
+    time_out_connecting,
 )
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("flavor")]
@@ -232,6 +234,32 @@ async def test_no_answer_raises_baid_unavailable_after_retrying(
     assert len(fake.requests) == 3
     assert isinstance(caught.value.__cause__, httpx.TransportError)
     assert caught.value.status is None
+
+
+@pytest.mark.parametrize(
+    ("fail", "why"),
+    [(refuse_to_connect, "connection refused"), (time_out_connecting, "timed out")],
+    ids=["refused", "connect-timeout"],
+)
+async def test_nothing_answering_asks_whether_baid_is_running_there(
+    fail: Callable[[httpx.Request], httpx.Response], why: str
+) -> None:
+    fake = FakeBaid(fail, fail, fail)
+    async with fake.client() as baid:
+        with pytest.raises(BaidUnavailable) as caught:
+            await baid.recall("s", "q")
+    assert str(caught.value) == (
+        f"baid_unavailable (no response): could not connect to BAiD at {URL} ({why}): "
+        "is BAiD running there, and is BAID_URL (or url=) the right address?"
+    )
+
+
+async def test_a_slow_answer_is_not_mistaken_for_baid_not_running() -> None:
+    fake = FakeBaid(time_out, time_out, time_out)
+    async with fake.client() as baid:
+        with pytest.raises(BaidUnavailable) as caught:
+            await baid.recall("s", "q")
+    assert str(caught.value).endswith(f"timed out waiting for BAiD's answer at {URL}")
 
 
 async def test_no_answer_then_an_answer_succeeds() -> None:

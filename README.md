@@ -22,7 +22,7 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > cover are counted. Store wrappers reach BAiD through a ledger API (ADR-014) and
 > reserve the write they are about to make (ADR-017); in proxy mode a `remember` reserves
 > its own. Every counter is exported in Prometheus format on `/metrics`. The Python SDK
-> ([`python/`](python/README.md); `pip install baid-sdk`, 0.1.0 released 2026-12-10) has a
+> ([`python/`](python/README.md); `pip install baid-sdk`, first released 2026-12-10) has a
 > quick start, async and sync clients, sessions, typed errors, a protect helper and a
 > LangGraph store wrapper that reserves its writes: in protect mode, five LangGraph agents
 > sharing one store lost no updates at think times from 0 to 400 ms

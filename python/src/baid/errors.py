@@ -71,8 +71,8 @@ class BaidUnavailable(BaidError):
 BACKOFF_FIRST = 0.01
 """Seconds: the longest first wait `StaleWriteError.backoff` gives for a pending refusal."""
 BACKOFF_LONGEST = 1.0
-"""Seconds: once `StaleWriteError.backoff`'s doubling wait reaches this, it waits for the
-blocking reservations to expire instead."""
+"""Seconds: `StaleWriteError.backoff`'s doubling wait stops growing here. Past it, the wait is
+until the blocking reservation expires if the same one blocked the previous attempt too."""
 
 
 class StaleWriteError(BaidError):
@@ -111,25 +111,36 @@ class StaleWriteError(BaidError):
         found = [*self.stale_writes, *self.stale_reads]
         return bool(found) and all(s.pending for s in found)
 
-    def backoff(self, attempt: int) -> float:
+    def backoff(self, attempt: int, previous: StaleWriteError | None = None) -> float:
         """Seconds to wait before reading again and retrying, after the `attempt`-th refusal
-        (from 1) of the same update (ADR-017).
+        (from 1) of the same update (ADR-017). Pass the update's previous refusal as
+        `previous`.
 
         Zero unless the refusal is `pending`: then a random wait between half and all of
-        10 ms, doubling with each attempt (`BACKOFF_FIRST`). Once that would reach 1 s
-        (`BACKOFF_LONGEST`), the wait is instead until the longest `expires_in_ms` among the
-        findings has passed, since by then the blocking reservation is most likely held by
-        an agent that stopped. The waits before that add up to about 1.3 s at most.
+        10 ms, doubling with each attempt (`BACKOFF_FIRST`), up to 1 s (`BACKOFF_LONGEST`);
+        the waits up to then add up to about 1.3 s. From then on, if `previous` was refused
+        by the same reservation (the same entity and write number, still pending), its
+        holder has had over half a second to write and most likely stopped: the wait is
+        until the longest `expires_in_ms` among the findings has passed. Otherwise each
+        refusal is a different teammate's write, which lands in a moment: the wait stays
+        between 0.5 and 1 s.
         """
         if attempt < 1:
             raise ValueError("attempt counts from 1")
         if not self.pending:
             return 0.0
         wait = BACKOFF_FIRST * 2 ** (attempt - 1)
-        if wait >= BACKOFF_LONGEST:
+        if wait < BACKOFF_LONGEST:
+            return random.uniform(wait / 2, wait)
+        if previous is not None and self._reservations() & previous._reservations():
             found = [*self.stale_writes, *self.stale_reads]
             return max((s.expires_in_ms or 0) for s in found) / 1000
-        return random.uniform(wait / 2, wait)
+        return random.uniform(BACKOFF_LONGEST / 2, BACKOFF_LONGEST)
+
+    def _reservations(self) -> set[tuple[str, int]]:
+        """The pending writes this refusal names, as (entity, write number)."""
+        found = [*self.stale_writes, *self.stale_reads]
+        return {(s.entity, s.latest) for s in found if s.pending}
 
 
 class Unauthorized(BaidError):

@@ -445,8 +445,16 @@ def _finding(s: StaleWrite) -> str:
 
 
 def _unreachable(url: str, e: httpx.TransportError) -> BaidUnavailable:
+    if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+        # Nothing answered at all. On Windows a closed local port times out rather than
+        # refusing, so a timeout here says no more than a refusal does.
+        why = "timed out" if isinstance(e, httpx.ConnectTimeout) else (str(e) or "refused")
+        return BaidUnavailable(
+            f"could not connect to BAiD at {url} ({why}): is BAiD running there, and is "
+            "BAID_URL (or url=) the right address?"
+        )
     if isinstance(e, httpx.TimeoutException):
-        return BaidUnavailable(f"timed out calling BAiD at {url}")
+        return BaidUnavailable(f"timed out waiting for BAiD's answer at {url}")
     return BaidUnavailable(f"could not reach BAiD at {url}: {type(e).__name__}")
 
 

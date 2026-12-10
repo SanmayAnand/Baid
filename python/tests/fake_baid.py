@@ -215,6 +215,10 @@ def time_out(request: httpx.Request) -> httpx.Response:
     raise httpx.ReadTimeout("timed out", request=request)
 
 
+def time_out_connecting(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectTimeout("timed out", request=request)
+
+
 def reserved(rid: str = "r-1", expires_in_ms: int = 30_000, **extra: Any) -> httpx.Response:
     """A check's answer that reserved the write (ADR-017)."""
     return httpx.Response(
