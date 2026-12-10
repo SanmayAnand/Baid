@@ -1,4 +1,4 @@
-# Releasing `baid`
+# Releasing `baid-sdk`
 
 Publishing to PyPI is the owner's. Everything before the upload can be done by anyone, and
 CI already does most of it on every SDK change (`.github/workflows/python.yml`, job
@@ -23,13 +23,13 @@ CI already does most of it on every SDK change (`.github/workflows/python.yml`, 
    start):
 
    ```sh
-   python -m venv /tmp/try && /tmp/try/bin/pip install dist/baid-*.whl
+   python -m venv /tmp/try && /tmp/try/bin/pip install dist/baid_sdk-*.whl
    /tmp/try/bin/python examples/quickstart.py
    ```
 
 6. **Upload** (owner): `twine upload dist/*` to PyPI, ideally first to TestPyPI
-   (`twine upload --repository testpypi dist/*`). The name `baid` was free on 2026-11-28; if
-   registration is refused, the fallback is `baid-sdk` (plan decision 6), with the import
-   name staying `baid`.
+   (`twine upload --repository testpypi dist/*`). The distribution is `baid-sdk`, the import
+   name `baid`: PyPI refused `baid` on 2026-12-10 as too close to the existing project `bald`
+   (it reads `i` and `l` alike), which TestPyPI does not check (plan decision 6).
 7. **Tag** the commit `python-v0.1.0` and push the tag, so the release can be found from the
    repository, which also holds the server.

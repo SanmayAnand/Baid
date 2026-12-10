@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to the `baid` Python SDK. Versions follow [Semantic Versioning](https://semver.org);
+Notable changes to the BAiD Python SDK (`baid-sdk` on PyPI, `import baid`). Versions follow [Semantic Versioning](https://semver.org);
 before 1.0 a minor version (0.2, 0.3, ...) may change the API, and the changes are listed here.
 
 ## 0.1.0 (2026-12-10)
@@ -18,7 +18,7 @@ The first release.
   a refused write is never retried. `remember` sends an idempotency key.
 - `remember_or_rebuild`: an explicit retry of a refused write, from a rebuilt fact.
 - Shadow-mode findings on results, and logged as a warning on the `baid` logger.
-- `baid.langgraph.BaidStore` (`pip install "baid[langgraph]"`), a LangGraph `BaseStore`
+- `baid.langgraph.BaidStore` (`pip install "baid-sdk[langgraph]"`), a LangGraph `BaseStore`
   wrapper that checks each write with BAiD and keeps going, unguarded and counted, while
   BAiD is unreachable.
 - Typed (`py.typed`), Python 3.10 or later, written against the pinned

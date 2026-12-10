@@ -12,7 +12,7 @@ README = PYTHON_DIR / "README.md"
 
 
 def test_version_matches_the_installed_metadata() -> None:
-    assert baid.__version__ == version("baid")
+    assert baid.__version__ == version("baid-sdk")
 
 
 def test_package_ships_its_type_marker() -> None:
