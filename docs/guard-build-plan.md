@@ -34,7 +34,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 3 | **C2:** a counter plus an `unchecked` entity list on the remember response, left out when empty. Additive only. |
 | 4 | **G29:** one PR, size explained in its description. Split exactly as the appendix. |
 | 5 | **R3:** `cargo update -p url` first; a scoped ignore only if no fixed version exists. (A fixed version exists: `url` 2.5.9.) |
-| 6 | **SDK tooling:** Python 3.10+, hatchling, httpx, pydantic v2, ruff, mypy, async first with a sync wrapper, hand-written models, contract test against `openapi.yaml`. Distribution and import name **`baid`** (free on PyPI when checked on 2026-11-28; fall back to `baid-sdk` if registration is refused). Never `baid-guard`: the SDK outlives Stage 1. |
+| 6 | **SDK tooling:** Python 3.10+, hatchling, httpx, pydantic v2, ruff, mypy, async first with a sync wrapper, hand-written models, contract test against `openapi.yaml`. Import name **`baid`**; distribution name **`baid-sdk`** (the fallback: PyPI refused `baid` on 2026-12-10 as too close to the existing `bald`). Never `baid-guard`: the SDK outlives Stage 1. |
 | 7 | **Fork `main`** = upstream `main` + the G29 fix. T19 (trace generator, replay, purge) lives only on its own branch until track A resumes. |
 | 8 | **ADR-016 (audit):** events go in an append-only per-tenant log on the BAiD host, with an admin export. Never written into the customer's store. |
 | 9 | **SDK location:** this repo, `python/`, built as its own package (own `pyproject.toml`, own CI job, contract test pinned to a copy of `openapi.yaml`). |

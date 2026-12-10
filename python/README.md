@@ -1,4 +1,4 @@
-# baid
+# baid-sdk
 
 The Python SDK for [BAiD](https://github.com/froth-labs/BAiD): fast, safe shared memory for teams of AI
 agents. BAiD records what each agent read, and catches the write that would undo a
@@ -15,13 +15,15 @@ Status: alpha. The API may change before 1.0; see the
 ## Install
 
 ```sh
-pip install baid                # Python 3.10 or later
-pip install "baid[langgraph]"   # with the LangGraph store wrapper
+pip install baid-sdk                # Python 3.10 or later
+pip install "baid-sdk[langgraph]"   # with the LangGraph store wrapper
 ```
+
+The package is `baid-sdk` on PyPI; in code it is `import baid`.
 
 ## Quick start
 
-You need a BAiD server. Run one locally from a checkout of
+You need a BAiD server. Run one locally, from the root folder of a checkout of
 [the repository](https://github.com/froth-labs/BAiD) (needs Rust), with two tenants on the
 in-process memory backend, one per mode ([`baid.toml`](https://github.com/froth-labs/BAiD/blob/main/python/examples/baid.toml)):
 
@@ -125,7 +127,7 @@ await planner.remember_or_rebuild(Fact("Acme renews on 1 March 2027.", entities=
 
 ## LangGraph
 
-`pip install "baid[langgraph]"`. `BaidStore` wraps the team's own LangGraph store (any
+`pip install "baid-sdk[langgraph]"`. `BaidStore` wraps the team's own LangGraph store (any
 `BaseStore`: in-memory, Postgres, ...). The store keeps every row; BAiD only hears which
 items each agent read and wrote, and checks each write first ([ADR-014](https://github.com/froth-labs/BAiD/blob/main/docs/adr/014-ledger-api-for-wrappers.md)).
 

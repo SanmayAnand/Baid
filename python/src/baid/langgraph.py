@@ -1,5 +1,5 @@
 """A LangGraph store that reports to BAiD: stale-write detection for agents that share a
-`BaseStore` (ADR-014, ADR-015). Install with `pip install "baid[langgraph]"`.
+`BaseStore` (ADR-014, ADR-015). Install with `pip install "baid-sdk[langgraph]"`.
 
 ```python
 from langgraph.store.memory import InMemoryStore  # or the team's Postgres store
@@ -68,7 +68,7 @@ try:
     from langgraph.store.base import BaseStore, GetOp, Op, PutOp, Result, SearchOp
 except ImportError as e:  # pragma: no cover - depends on the install
     raise ImportError(
-        'baid.langgraph needs LangGraph\'s store: pip install "baid[langgraph]"'
+        'baid.langgraph needs LangGraph\'s store: pip install "baid-sdk[langgraph]"'
     ) from e
 
 from .client import AsyncClient, Retry

@@ -165,7 +165,7 @@ crates/
   mcp/, telemetry/   planned: MCP server, tracing and OTLP export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
 api/            OpenAPI contract for the HTTP API (the boundary with the SDK)
-python/         Python SDK (`baid`): clients, sessions, LangGraph store wrapper, examples
+python/         Python SDK (`baid-sdk`, `import baid`): clients, sessions, LangGraph store wrapper, examples
 deploy/         docker-compose for Neo4j, SeaweedFS (S3), Prometheus, Grafana
 bench/          benchmark dataset manifests
 docs/adr/       architecture decision records

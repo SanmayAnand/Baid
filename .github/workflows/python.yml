@@ -82,10 +82,10 @@ jobs:
       - name: Unit tests from the sdist, against the installed wheel
         run: |
           mkdir ../sdist-test
-          tar xzf dist/baid-*.tar.gz -C ../sdist-test --strip-components=1
+          tar xzf dist/baid_sdk-*.tar.gz -C ../sdist-test --strip-components=1
           python -m venv ../wheel-venv
           cd ../sdist-test
           ../wheel-venv/bin/python -m pip install --upgrade "pip>=25.1"
-          ../wheel-venv/bin/python -m pip install "$(ls ../python/dist/baid-*.whl)[langgraph]" --group dev
+          ../wheel-venv/bin/python -m pip install "$(ls ../python/dist/baid_sdk-*.whl)[langgraph]" --group dev
           ../wheel-venv/bin/python -c "import baid; assert 'site-packages' in baid.__file__, baid.__file__"
           ../wheel-venv/bin/python -m pytest -p no:cacheprovider
