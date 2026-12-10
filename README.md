@@ -28,8 +28,7 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > sharing one store lost no updates at think times from 0 to 400 ms
 > ([`python/examples/`](python/examples/README.md)).
 >
-> Next: a live run of the Neo4j demo, an audit report and an
-> MCP server; then prefetch and ranked packing. See the
+> Next: an audit report and an MCP server; then prefetch and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
@@ -39,8 +38,8 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 Two agents read task 42 at version 3. Agent A writes version 4. Agent B, still working from
 version 3, writes its own version 4 and A's change is gone. Nothing fails, nobody is told, and
 the team's memory now says something no agent intended. The more agents share a store, the
-more often this happens: in BAiD's own demo (in-process store), 50 agents making 500 updates
-to 5 tasks lost 482 of them (`docs/demo-neo4j.md`).
+more often this happens: in BAiD's own demo on Neo4j, 50 agents making 500 updates to 5
+tasks lost 488 to 490 of them; with BAiD in protect mode, none (`docs/demo-neo4j.md`).
 
 ### How BAiD catches it
 
