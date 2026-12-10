@@ -3,9 +3,9 @@
 Notable changes to the `baid` Python SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0 a minor version (0.2, 0.3, ...) may change the API, and the changes are listed here.
 
-## 0.1.0 (not released yet)
+## 0.1.0 (2026-12-10)
 
-The first release. Its date goes here when it is published (`RELEASING.md`).
+The first release.
 
 ### In this release
 
