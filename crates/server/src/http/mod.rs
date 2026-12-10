@@ -1,6 +1,7 @@
 //! HTTP routers: the public API and the admin API, each on its own listener.
 
 pub mod api;
+pub mod audit;
 pub mod error;
 
 use std::any::Any;
@@ -69,13 +70,15 @@ impl ResponseForPanic for PanicTo500 {
     }
 }
 
-/// Admin API: health probes and Prometheus metrics; flush and reload come later. Bind it to
-/// loopback or a private network.
+/// Admin API: health probes, Prometheus metrics and the audit log ([`audit`]); flush and
+/// reload come later. Unauthenticated: bind it to loopback or a private network.
 pub fn admin_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(admin_readyz))
         .route("/metrics", get(metrics))
+        .route("/audit/{tenant}/events", get(audit::events))
+        .route("/audit/{tenant}/report", get(audit::report))
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
         .layer(TraceLayer::new_for_http())

@@ -61,7 +61,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 013 | Memory safety first, acceleration kept; scope of fail open (amends 009) | written |
 | 014 | Proxy for HTTP/MCP, ledger-only API for wrappers | written |
 | 015 | SDK behaviour: sessions, errors, no silent retry of 409, BAiD unreachable | written (S0) |
-| 016 | Audit log: append-only file per tenant and day on the BAiD host, admin export and report | proposed (P1), `docs/adr/016-audit-log.md` |
+| 016 | Audit log: append-only file per tenant and day on the BAiD host, admin export and report | accepted 2026-12-11, built in P1, `docs/adr/016-audit-log.md` |
 | 017 | Record the write on check: reservations close the wrapper's check-to-report window (amends 014) | accepted (C6), built in C7 |
 | 018 | In-transaction check for a Postgres wrapper | future |
 
@@ -150,7 +150,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 
 | ID | Goal | Touches | Depends on | Done when | Size | State |
 | --- | --- | --- | --- | --- | --- | --- |
-| P1 | TG6 audit report v0 (ADR-016): append-only per-tenant event log on the BAiD host, admin export, report of stale and unchecked writes per day by entity and session | `server`, `session`, admin API | C2, C3 | report from a demo run matches the demo's ground truth | L | [ ] |
+| P1 | TG6 audit report v0 (ADR-016): append-only per-tenant event log on the BAiD host, admin export, report of stale and unchecked writes per day by entity and session | `server`, `session`, admin API | C2, C3 | report from a demo run matches the demo's ground truth | L | [x] |
 | P2 | TG4 stale reads across several entities | — | — | built in PR #17 | — | [x] in #17 |
 | P3 | MCP server (T32): recall and remember tools, a short note when a write was stale | `crates/mcp`, `server` | C1, D1 | stdio bridge works from an MCP client | L | [ ] |
 | P4 | Stale-write overhead benchmark: added p50/p99 per call, memory per session, 5 and 50 agents; proxy and wrapper mode separately | `examples/guard_demo.rs` | R5, C5 | numbers in `docs/demo-neo4j.md` | M | [ ] |

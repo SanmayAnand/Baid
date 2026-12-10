@@ -5,12 +5,15 @@
 //!
 //! The demo keeps its own ground truth of every write, so it can tell how many updates
 //! were really lost, and compares that with what BAiD reported (shadow) or refused
-//! (protect). With `--audit-to-neo4j` it also writes the result to Neo4j as a graph.
+//! (protect). With `--audit-to-neo4j` it also writes the result to Neo4j as a graph. With
+//! `--audit-dir` BAiD keeps its audit log (ADR-016) there, and the demo checks the log's
+//! report against its own counts.
 //!
 //! ```text
 //! # in-process memory backend, no setup
 //! cargo run -p server --example guard_demo -- --agents 5 --mode shadow
 //! cargo run -p server --example guard_demo -- --agents 5 --mode protect
+//! cargo run -p server --example guard_demo -- --mode protect --audit-dir target/audit-demo
 //! # Neo4j (see docs/demo-neo4j.md)
 //! cargo run -p server --example guard_demo -- --backend bolt --audit-to-neo4j
 //! ```
@@ -22,10 +25,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use adapters::{Credentials, Registry};
+use baid_core::AuditConfig;
 use baid_core::{Config, EntityId, Fact, Filters, RecallRequest, SessionId, TokenBudget};
 use cache::{RamStore, SystemClock, TierConfig};
 use clap::{Parser, ValueEnum};
 use pack::TruncatingPacker;
+use server::audit::{report, AuditLog};
 use server::auth::Tenant;
 use server::engine::Engine;
 use server::http::error::ApiError;
@@ -78,6 +83,9 @@ struct Args {
     /// Write the run to Neo4j as a graph of agents, tasks and stale writes.
     #[arg(long)]
     audit_to_neo4j: bool,
+    /// Keep BAiD's audit log in this directory and check its report against the run.
+    #[arg(long)]
+    audit_dir: Option<std::path::PathBuf>,
     /// Seed for the agents' choices.
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -168,12 +176,30 @@ async fn main() {
     .expect("backend");
     let store = RamStore::new(Arc::new(SystemClock));
     store.add_tenant(t.id.clone(), TierConfig::with_capacity(64 << 20));
-    let engine = Arc::new(Engine::new(
-        Arc::new(store),
-        registry,
-        Arc::new(TruncatingPacker),
-        Arc::new(Sessions::new()),
-    ));
+    let mut audit_config = AuditConfig::default();
+    audit_config.dir.clone_from(&args.audit_dir);
+    let (audit_log, audit_writer) = AuditLog::open(&audit_config).expect("audit dir");
+    let engine = Arc::new(
+        Engine::new(
+            Arc::new(store),
+            registry,
+            Arc::new(TruncatingPacker),
+            Arc::new(Sessions::new()),
+        )
+        .with_audit(audit_log),
+    );
+    // What the log held for this tenant today before the run, so reruns can share a dir.
+    let audit_day = server::audit::today();
+    let audit_before = audit_writer
+        .as_ref()
+        .map(|w| report::build(w.dir(), &t.id, audit_day, audit_day).expect("audit report"));
+    let audit_stop = tokio_util::sync::CancellationToken::new();
+    let audit_task = audit_writer.clone().map(|w| {
+        let engine = Arc::clone(&engine);
+        let stop = audit_stop.clone();
+        // spawn-ok: demo binary; awaited below before the report is read
+        tokio::spawn(async move { w.run(engine.fail_open().counters(), stop).await })
+    });
 
     // A fresh namespace per run, so reruns against Neo4j don't see old versions.
     let now = std::time::SystemTime::now()
@@ -360,6 +386,26 @@ async fn main() {
         "  wall time ................. {:.2} s",
         elapsed.as_secs_f64()
     );
+
+    if let (Some(w), Some(task), Some(before)) = (&audit_writer, audit_task, &audit_before) {
+        audit_stop.cancel();
+        task.await.unwrap();
+        let after =
+            report::build(w.dir(), &t.id, audit_day, server::audit::today()).expect("audit report");
+        let (sw, b) = (after.total.stale_writes, before.total.stale_writes);
+        let (written, refused) = (sw.written - b.written, sw.refused - b.refused);
+        let matches = written == tl.reported as u64 && refused == tl.refused as u64;
+        println!(
+            "  audit log ................. {written} stale writes applied, {refused} refused, in {} ({})",
+            w.dir().display(),
+            if matches {
+                "matches the run"
+            } else {
+                "DOES NOT match the run"
+            }
+        );
+        assert!(matches, "audit report differs from the demo's own counts");
+    }
 
     if args.audit_to_neo4j {
         match audit_to_neo4j(&args, &run, &tasks, &tl.events).await {

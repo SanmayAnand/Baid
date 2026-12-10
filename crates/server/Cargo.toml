@@ -33,7 +33,7 @@ futures.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util"] }
 tokio-util.workspace = true
 tower-http = { workspace = true, features = ["trace", "catch-panic"] }
 tracing.workspace = true

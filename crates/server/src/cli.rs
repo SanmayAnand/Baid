@@ -31,6 +31,35 @@ pub enum Command {
     Serve(ServeArgs),
     /// Load and validate the config and its secrets, then exit.
     CheckConfig,
+    /// Read the audit log of stale and unchecked writes (ADR-016).
+    #[command(subcommand)]
+    Audit(AuditCommand),
+}
+
+/// `baid audit` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    /// Print a tenant's report as JSON, read straight from the day files: per UTC day, the
+    /// writes with stale writes, stale reads and unchecked entities, and the entities and
+    /// sessions with the most. Works with the server down, or on files copied off the host.
+    Report(AuditReportArgs),
+}
+
+/// Flags for `baid audit report`.
+#[derive(Debug, Args)]
+pub struct AuditReportArgs {
+    /// The tenant.
+    #[arg(long)]
+    pub tenant: String,
+    /// First day, YYYY-MM-DD (UTC), inclusive. Default: 6 days before `--to`.
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Last day, YYYY-MM-DD (UTC), inclusive. Default: today.
+    #[arg(long)]
+    pub to: Option<String>,
+    /// The audit directory. Default: `[audit] dir` from the config file.
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
 }
 
 /// Flags for `serve`; they override the config file and environment.
@@ -69,6 +98,33 @@ mod tests {
     #[test]
     fn bad_address_is_rejected() {
         assert!(Cli::try_parse_from(["baid", "serve", "--listen", "nope"]).is_err());
+    }
+
+    #[test]
+    fn audit_report_subcommand() {
+        let cli = Cli::try_parse_from([
+            "baid",
+            "audit",
+            "report",
+            "--tenant",
+            "acme",
+            "--from",
+            "2026-12-01",
+            "--dir",
+            "a",
+        ])
+        .unwrap();
+        let Some(Command::Audit(AuditCommand::Report(a))) = cli.command else {
+            panic!("expected audit report")
+        };
+        assert_eq!(a.tenant, "acme");
+        assert_eq!(a.from.as_deref(), Some("2026-12-01"));
+        assert_eq!(a.to, None);
+        assert_eq!(a.dir, Some(PathBuf::from("a")));
+        assert!(
+            Cli::try_parse_from(["baid", "audit", "report"]).is_err(),
+            "tenant required"
+        );
     }
 
     #[test]

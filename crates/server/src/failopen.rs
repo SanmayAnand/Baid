@@ -60,6 +60,8 @@ use futures::FutureExt;
 use session::{Ending, Source};
 use tracing::{error, warn};
 
+use crate::audit::DropReason;
+
 /// A part of BAiD whose failures are caught and counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Component {
@@ -244,6 +246,8 @@ pub struct Counters {
     duplicate_reports: AtomicU64,
     reservation_evictions: AtomicU64,
     remembers_rejected: AtomicU64,
+    audit_events: AtomicU64,
+    audit_dropped: [AtomicU64; DropReason::ALL.len()],
 }
 
 /// The ways a reservation ends, in [`Counters::reservations_ended`]'s label order.
@@ -260,6 +264,13 @@ fn ending_idx(e: Ending) -> usize {
         Ending::Confirmed => 0,
         Ending::Released => 1,
         Ending::Expired => 2,
+    }
+}
+
+fn drop_idx(r: DropReason) -> usize {
+    match r {
+        DropReason::QueueFull => 0,
+        DropReason::WriteError => 1,
     }
 }
 
@@ -430,6 +441,27 @@ impl Counters {
         self.reservations_ended[source_idx(s)][ending_idx(e)].fetch_add(n, Ordering::Relaxed);
     }
 
+    /// `baid_audit_events_total`: lines written to the audit log (ADR-016).
+    pub fn audit_events(&self) -> u64 {
+        self.audit_events.load(Ordering::Relaxed)
+    }
+
+    /// `baid_audit_dropped_total{reason}`: audit events dropped because the queue was full
+    /// (`queue_full`) or the append failed (`write_error`).
+    pub fn audit_dropped(&self, r: DropReason) -> u64 {
+        self.audit_dropped[drop_idx(r)].load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_audit_events(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.audit_events.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_audit_dropped(&self, r: DropReason, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.audit_dropped[drop_idx(r)].fetch_add(n, Ordering::Relaxed);
+    }
+
     pub(crate) fn count_late_report(&self) {
         self.late_reports.fetch_add(1, Ordering::Relaxed);
     }
@@ -491,6 +523,19 @@ impl Counters {
             }
             header(
                 &mut out,
+                "baid_audit_dropped_total",
+                "Audit events dropped: the queue was full, or appending to the day's file failed.",
+            );
+            for r in DropReason::ALL {
+                let _ = writeln!(
+                    out,
+                    "baid_audit_dropped_total{{reason=\"{}\"}} {}",
+                    r.as_str(),
+                    self.audit_dropped(r)
+                );
+            }
+            header(
+                &mut out,
                 "baid_reservations_ended_total",
                 "Reservations that ended, by source and how: reported, released, or expired.",
             );
@@ -506,7 +551,7 @@ impl Counters {
                 }
             }
         }
-        let plain: [(&str, &str, u64); 13] = [
+        let plain: [(&str, &str, u64); 14] = [
             (
                 "baid_stale_served_total",
                 "Recalls answered from an expired entry while the backend failed.",
@@ -571,6 +616,11 @@ impl Counters {
                 "baid_reservation_evictions_total",
                 "Cached recall results evicted by a store wrapper's reservation; each reloads on its next recall.",
                 self.reservation_evictions(),
+            ),
+            (
+                "baid_audit_events_total",
+                "Lines written to the audit log.",
+                self.audit_events(),
             ),
         ];
         for (name, help, value) in plain {

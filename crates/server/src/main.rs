@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::Parser;
-use server::cli::{Cli, Command, ServeArgs};
+use server::cli::{AuditCommand, AuditReportArgs, Cli, Command, ServeArgs};
 use server::config::{load, resolve_secrets, Overrides};
 use server::run::{serve, shutdown_on_signal};
 use server::state::{credentials, State};
@@ -43,8 +43,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 cli.config.display(),
                 config.tenants.len()
             );
+            match &config.audit.dir {
+                Some(d) => println!(
+                    "audit log: on, in {}, kept {} days",
+                    d.display(),
+                    config.audit.retention_days()
+                ),
+                None => println!("audit log: off (set [audit] dir to turn it on)"),
+            }
             return Ok(());
         }
+        Some(Command::Audit(AuditCommand::Report(a))) => return audit_report(&cli.config, a),
     };
     let overrides = Overrides {
         listen: args.listen,
@@ -75,5 +84,34 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         () = shutdown_on_signal(state, shutdown) => server.await?,
     }
     info!("stopped");
+    Ok(())
+}
+
+/// `baid audit report`: the report as JSON on stdout. With `--dir` the config file is not
+/// read, and the window may span the longest retention allowed.
+fn audit_report(config: &std::path::Path, a: AuditReportArgs) -> anyhow::Result<()> {
+    let (dir, max_days) = match a.dir {
+        Some(d) => (d, baid_core::MAX_AUDIT_RETENTION_DAYS),
+        None => {
+            let c = load(config, &Overrides::default())?;
+            let d = c
+                .audit
+                .dir
+                .clone()
+                .context("the audit log is off in the config ([audit] dir); pass --dir")?;
+            (d, c.audit.retention_days())
+        }
+    };
+    let tenant = baid_core::TenantId::new(&a.tenant).context("--tenant")?;
+    let (from, to) = server::audit::report::window(
+        a.from.as_deref(),
+        a.to.as_deref(),
+        max_days,
+        server::audit::today(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let r = server::audit::report::build(&dir, &tenant, from, to)
+        .with_context(|| format!("reading {}", dir.display()))?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
     Ok(())
 }

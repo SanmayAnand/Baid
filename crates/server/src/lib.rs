@@ -9,6 +9,7 @@
 #[cfg(panic = "abort")]
 compile_error!("BAiD's fail-open design requires panic = unwind");
 
+pub mod audit;
 pub mod auth;
 pub mod cli;
 pub mod config;

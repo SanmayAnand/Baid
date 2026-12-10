@@ -46,7 +46,19 @@ ever appended to; a day's file is deleted whole once it is older than `audit.ret
   named none (C2).
 
 An event is written only when one of the three lists is non-empty or `named_none` is true:
-clean writes leave no line. A refused write that is retried and refused again is two
+clean writes leave no line. Where each kind of event comes from:
+
+- A `remember` logs its findings once its write is recorded (`written`). A backend call that
+  failed ambiguously (a timeout, a dropped connection) is treated as written, so it is
+  logged as written too, without unchecked entities (those are counted only for
+  acknowledged writes, as `baid_unchecked_writes_total` does). A write the backend rejected
+  was not written and leaves no line.
+- A wrapper's check logs a line only when it found stale writes or stale reads
+  (`reported`). Its `unchecked` list is kept as the API returned it, but unchecked entities
+  are counted from the write report (`path: report`), where BAiD learns the write was
+  applied; a check with only unchecked entities leaves no line, so they are not logged twice.
+- A refusal (protect) logs the findings it was refused for (`refused`), from either path.
+  An idempotent replay of a `remember` leaves no line. A refused write that is retried and refused again is two
 events: the log counts refusals, not updates. **Never logged:** fact text, labels, recall
 queries, idempotency keys, API keys. Entity and session ids are the team's own, so the log
 stays on the BAiD host and is served only on the admin listener.
@@ -61,7 +73,10 @@ stays on the BAiD host and is served only on the admin listener.
   are counted (`baid_audit_dropped_total{reason="queue_full|write_error"}`) and logged once
   a minute. Neither ever fails, delays or changes a request. `baid_audit_events_total`
   counts the lines written.
-- Housekeeping (every 60 s) deletes day files older than `audit.retention`.
+- Housekeeping (every 60 s) deletes day files older than `audit.retention`: kept are the
+  `retention` days up to and including today (UTC), so `30d` keeps 30 files per tenant.
+- A day file that ends in a partial line (a crash mid-write) gets a newline before the next
+  append, and readers count lines they cannot parse (`unreadable_lines`) instead of failing.
 
 ### Configuration
 
@@ -72,19 +87,40 @@ retention = "30d"             # whole days; 1 day to 400 days
 ```
 
 The audit log is off unless `dir` is set, so a BAiD started without it writes nothing to
-disk. `baid check-config` says whether it is on and where.
+disk. With `dir` set, BAiD creates the directory at startup and refuses to start if it
+cannot. `baid check-config` says whether it is on, where, and for how long files are kept.
+Both settings can also come from `BAID_AUDIT__DIR` and `BAID_AUDIT__RETENTION`.
 
 ### Reading it back
 
 - `GET /audit/{tenant}/events?from=2026-12-01&to=2026-12-10` (admin listener):
   the raw lines of those days, `application/x-ndjson`, streamed. Inclusive UTC days; at
-  most `retention` days.
-- `GET /audit/{tenant}/report?from=...&to=...` (admin listener): per day, the number of
-  stale writes written, reported and refused, stale reads likewise, unchecked writes, and
-  the 20 entities and 20 sessions with the most stale writes and refusals, as JSON.
-- `baid audit report --tenant <id> --from ... --to ...` (CLI): the same report read
-  straight from the files, for when the server is down or the files were copied off the
-  host.
+  most `retention` days. `to` defaults to today, `from` to the 7 days ending at `to`.
+- `GET /audit/{tenant}/report?from=...&to=...` (admin listener): per day and in total, the
+  number of writes with stale writes by outcome (`written`, `reported`, `refused`), stale
+  reads likewise, and unchecked writes; and over the window, the 20 entities and 20
+  sessions with the most stale writes and reads, each with how many were refused. JSON.
+  Counts are writes (lines), not entities: a write stale for three entities is one.
+- Errors use the public API's error body: `invalid_argument` (400) for a bad window,
+  `not_found` (404) for an unknown tenant or when the audit log is off.
+- `baid audit report --tenant <id> --from ... --to ... [--dir <path>]` (CLI): the same
+  report read straight from the files, for when the server is down or the files were copied
+  off the host. Without `--dir` it reads `[audit] dir` from the config; with it the config
+  is not read and the window may be up to 400 days.
+
+Example report (a protect-mode `guard_demo` run, 8 agents x 20 updates; top lists cut to
+one entry each):
+
+```json
+{"tenant":"demo","from":"2026-12-10","to":"2026-12-10",
+ "total":{"events":198,"stale_writes":{"written":0,"reported":0,"refused":198},
+          "stale_reads":{"written":0,"reported":0,"refused":0},"unchecked_writes":0},
+ "days":[{"day":"2026-12-10","events":198,"stale_writes":{"written":0,"reported":0,"refused":198},
+          "stale_reads":{"written":0,"reported":0,"refused":0},"unchecked_writes":0}],
+ "top_entities":[{"id":"r6624cb64347da-task-3","stale_writes":90,"stale_reads":0,"refused":90}],
+ "top_sessions":[{"id":"agent-3","stale_writes":33,"stale_reads":0,"refused":33}],
+ "unreadable_lines":0}
+```
 
 ## Consequences
 
@@ -104,5 +140,10 @@ disk. `baid check-config` says whether it is on and where.
 
 ## Status
 
-Proposed (2026-12-10). To be built in P1 after the owner accepts it. Done when a
-`guard_demo` run's report matches the demo's own counts of reported and refused writes.
+Accepted (2026-12-11). Proposed 2026-12-10; the owner accepted the three open points: off
+unless `dir` is set, 30 days by default, and the report computed from the files with no
+index. Built in P1, which settled where each kind of event comes from, the retention
+boundary, the defaults of the window and the report's shape (all above). Done:
+`guard_demo --audit-dir` checks the log's report against its own counts; on the memory
+backend (8 agents x 20 updates) shadow 125 of 125 applied stale writes and protect 150 of
+150 refusals, and on Neo4j (10 x 10) 74 of 74 and 169 of 169.
