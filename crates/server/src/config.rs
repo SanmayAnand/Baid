@@ -6,7 +6,8 @@
 //! 3. environment variables `BAID_<SECTION>__<FIELD>`, e.g. `BAID_SERVER__LISTEN`;
 //! 4. command-line flags.
 //!
-//! Only the `server`, `cache` and `telemetry` sections can be set from the environment.
+//! Only the `server`, `cache`, `telemetry` and `audit` sections can be set from the
+//! environment.
 //! Tenants live in the file. This keeps variables such as `BAID_KEY_ACME`, which *hold* API
 //! keys, from being mistaken for config fields.
 
@@ -54,7 +55,7 @@ pub fn load(path: &Path, overrides: &Overrides) -> Result<Config, LoadError> {
         .merge(Env::prefixed("BAID_").split("__").filter(|k| {
             // Keys keep the variable's original (upper) case; compare case-insensitively.
             let k = k.as_str().to_ascii_lowercase();
-            ["server.", "cache.", "telemetry."]
+            ["server.", "cache.", "telemetry.", "audit."]
                 .iter()
                 .any(|section| k.starts_with(section))
         }));

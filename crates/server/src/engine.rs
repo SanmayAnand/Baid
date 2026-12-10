@@ -42,6 +42,9 @@
 //!   it. While any reservation is pending, a recall's read of its entities is held below it
 //!   and a result loaded then is never cached as current for them: loads take their write
 //!   number, and recalls record their reads, under the tenant's lock.
+//! - **Audit log** (ADR-016, [`crate::audit`]). With `[audit] dir` set, every write the
+//!   check found something about (stale writes, stale reads, unchecked entities, a refusal)
+//!   is queued as one line for the tenant's day file. Never waits and never fails a request.
 //! - **Stale-if-error** (G23). When the backend times out, is unavailable or its breaker is
 //!   open, an entry that expired less than the tenant's `stale_if_error` ago may be served,
 //!   marked `stale`. Only the TTL is relaxed: write invalidation, read-your-writes and the
@@ -65,6 +68,7 @@ use invalidate::EntityIndex;
 use session::{Ending, Report, ReservationId, Sessions, Source, StaleWrite};
 use tracing::{debug, error, warn};
 
+use crate::audit::{AuditLog, Event, Outcome, WritePath};
 use crate::auth::Tenant;
 use crate::failopen::{fallback_pack, Component, ComponentPolicy, FailOpen, TenantEpochs};
 use crate::http::error::ApiError;
@@ -452,6 +456,7 @@ pub struct Engine {
     fo: Arc<FailOpen>,
     /// One per tenant, around a reserving check and around a read report (ADR-017).
     ledger_locks: DashMap<TenantId, Arc<Mutex<()>>>,
+    audit: AuditLog,
 }
 
 impl std::fmt::Debug for Engine {
@@ -482,7 +487,20 @@ impl Engine {
             index,
             fo: Arc::new(FailOpen::default()),
             ledger_locks: DashMap::new(),
+            audit: AuditLog::default(),
         }
+    }
+
+    /// Sends events to this audit log (ADR-016). Without it, nothing is logged.
+    #[must_use]
+    pub fn with_audit(mut self, audit: AuditLog) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    /// The audit log.
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
     }
 
     /// Replaces the component breaker policy (see [`crate::failopen`]). For tests and tuning.
@@ -803,8 +821,9 @@ impl Engine {
         let reserve = (t.config.guard != GuardMode::Off && !fact.entities.is_empty())
             .then_some(Source::Proxy);
         let ttl = t.config.reservation_ttl.get().max(backstop(t));
-        let checked =
-            self.check_and_reserve(t, session, &fact.entities, based_on, reserve, ttl, now)?;
+        let checked = self
+            .check_and_reserve(t, session, &fact.entities, based_on, reserve, ttl, now)
+            .inspect_err(|e| self.audit_refused(t, session, WritePath::Remember, e))?;
         let reservation = checked.reservation.map(|r| r.id);
         // Counted only once the backend acknowledges the write.
         let unchecked = match t.config.guard {
@@ -813,6 +832,21 @@ impl Engine {
                 entities: checked.unchecked,
                 named_none: fact.entities.is_empty() && based_on.is_empty(),
             }),
+        };
+        let audit_written = |unchecked: &[EntityId], named_none: bool| {
+            self.audit_event(
+                t,
+                Event::new(
+                    WritePath::Remember,
+                    session,
+                    t.config.guard,
+                    Outcome::Written,
+                    &checked.stale_writes,
+                    &checked.stale_reads,
+                    unchecked,
+                    named_none,
+                ),
+            );
         };
         let result = call_backend(&self.fo, backstop(t), backend.write(&t.id, &fact)).await;
 
@@ -834,6 +868,9 @@ impl Engine {
                     if let Some(id) = &reservation {
                         self.confirm_reservation(t, session, id, Source::Proxy);
                     }
+                    // Treated as written, so logged as written; unchecked entities are
+                    // counted only for acknowledged writes, and so left out here.
+                    audit_written(&[], false);
                     warn!(tenant = %t.id, error = %e, "write failed; its entities are treated as written");
                 }
                 return Err(e.into());
@@ -850,6 +887,11 @@ impl Engine {
             self.confirm_reservation(t, session, id, Source::Proxy);
         }
 
+        let named_none = unchecked.as_ref().is_some_and(|u| u.named_none);
+        let unchecked = unchecked
+            .map(|u| self.count_unchecked(t, u))
+            .unwrap_or_default();
+        audit_written(&unchecked, named_none);
         let r = Remembered {
             node: ack.node,
             entities,
@@ -857,9 +899,7 @@ impl Engine {
             replayed: false,
             stale_writes: checked.stale_writes,
             stale_reads: checked.stale_reads,
-            unchecked: unchecked
-                .map(|u| self.count_unchecked(t, u))
-                .unwrap_or_default(),
+            unchecked,
         };
         if let Some(k) = fact.idempotency_key {
             self.idempotency.insert(t.id.clone(), k, r.clone(), now);
@@ -955,7 +995,25 @@ impl Engine {
         });
         let reserve = (reserve && t.config.guard != GuardMode::Off).then_some(Source::Wrapper);
         let ttl = t.config.reservation_ttl.get();
-        let checked = self.check_and_reserve(t, session, entities, based_on, reserve, ttl, now)?;
+        let checked = self
+            .check_and_reserve(t, session, entities, based_on, reserve, ttl, now)
+            .inspect_err(|e| self.audit_refused(t, session, WritePath::Check, e))?;
+        // Unchecked entities alone are logged when the write is reported (counted there).
+        if !(checked.stale_writes.is_empty() && checked.stale_reads.is_empty()) {
+            self.audit_event(
+                t,
+                Event::new(
+                    WritePath::Check,
+                    session,
+                    t.config.guard,
+                    Outcome::Reported,
+                    &checked.stale_writes,
+                    &checked.stale_reads,
+                    &checked.unchecked,
+                    false,
+                ),
+            );
+        }
         if checked.reservation.is_some() {
             // After the lock: eviction only frees memory and counts the reloads; the write
             // number already keeps every dependent entry from being served.
@@ -1108,7 +1166,21 @@ impl Engine {
         written.dedup();
         self.record_write(t, session, &written, now).await;
         if let Some(u) = unchecked {
-            self.count_unchecked(t, u);
+            let named_none = u.named_none;
+            let entities = self.count_unchecked(t, u);
+            self.audit_event(
+                t,
+                Event::new(
+                    WritePath::Report,
+                    session,
+                    t.config.guard,
+                    Outcome::Written,
+                    &[],
+                    &[],
+                    &entities,
+                    named_none,
+                ),
+            );
         }
         if let Some(id) = reservation {
             // After the write is recorded, so its entities never look unwritten in between.
@@ -1232,6 +1304,32 @@ impl Engine {
         Unchecked {
             entities,
             named_none: all.is_empty(),
+        }
+    }
+
+    /// Queues `event`, if any, for the tenant's audit log (ADR-016). Never waits or fails.
+    fn audit_event(&self, t: &Tenant, event: Option<Event>) {
+        if let Some(e) = event {
+            self.audit.record(&t.id, e, self.fo.counters());
+        }
+    }
+
+    /// Logs a write protect mode refused; any other error is not an audit event.
+    fn audit_refused(&self, t: &Tenant, session: &SessionId, path: WritePath, e: &ApiError) {
+        if let ApiError::StaleWrite { writes, reads } = e {
+            self.audit_event(
+                t,
+                Event::new(
+                    path,
+                    session,
+                    t.config.guard,
+                    Outcome::Refused,
+                    writes,
+                    reads,
+                    &[],
+                    false,
+                ),
+            );
         }
     }
 

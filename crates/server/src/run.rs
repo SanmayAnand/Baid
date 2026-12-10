@@ -28,6 +28,14 @@ pub async fn serve(
     let admin_srv = axum::serve(admin, admin_router(state.clone()))
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();
+    // The audit writer stops only once both listeners have drained, so the events of the
+    // last requests are written too.
+    let listeners_done = CancellationToken::new();
+    let listeners = async {
+        let r = tokio::try_join!(public_srv, admin_srv);
+        listeners_done.cancel();
+        r
+    };
     let chores = async {
         let counters = state.engine.fail_open();
         supervise("housekeeping", counters.counters(), &shutdown, || {
@@ -36,7 +44,17 @@ pub async fn serve(
         .await;
         Ok(())
     };
-    tokio::try_join!(public_srv, admin_srv, chores)?;
+    let audit = async {
+        if let Some(w) = state.audit_writer() {
+            let counters = state.engine.fail_open().counters();
+            supervise("audit", counters, &listeners_done, || {
+                w.run(counters, listeners_done.clone())
+            })
+            .await;
+        }
+        Ok(())
+    };
+    tokio::try_join!(listeners, chores, audit)?;
     Ok(())
 }
 

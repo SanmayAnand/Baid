@@ -10,6 +10,7 @@ use cache::RamStore;
 use pack::TruncatingPacker;
 use session::Sessions;
 
+use crate::audit::{AuditLog, AuditWriter};
 use crate::config::Secrets;
 use crate::engine::Engine;
 
@@ -28,6 +29,22 @@ pub fn credentials(secrets: &Secrets, tenant: &TenantId) -> Credentials {
 /// Handlers receive this; cloning is a reference-count bump.
 pub type AppState = Arc<State>;
 
+/// Why the state could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    /// A backend could not be set up.
+    #[error(transparent)]
+    Backend(#[from] BuildError),
+    /// The audit directory could not be created.
+    #[error("audit.dir {dir}: {source}")]
+    Audit {
+        /// The configured directory.
+        dir: String,
+        /// Why.
+        source: std::io::Error,
+    },
+}
+
 /// Configuration, secrets, the engine and readiness.
 #[derive(Debug)]
 pub struct State {
@@ -37,13 +54,26 @@ pub struct State {
     pub secrets: Secrets,
     /// The recall engine.
     pub engine: Engine,
+    audit: Option<AuditWriter>,
     tenants: HashMap<TenantId, Arc<TenantConfig>>,
     ready: AtomicBool,
 }
 
 impl State {
-    /// Assembles the state from an already-built engine. It starts ready.
+    /// Assembles the state from an already-built engine. It starts ready, with no audit
+    /// writer.
     pub fn new(config: Config, secrets: Secrets, engine: Engine) -> AppState {
+        Self::with_audit(config, secrets, engine, None)
+    }
+
+    /// [`State::new`] with the writer of the engine's audit log, which [`crate::run::serve`]
+    /// runs and the admin API reads from.
+    pub fn with_audit(
+        config: Config,
+        secrets: Secrets,
+        engine: Engine,
+        audit: Option<AuditWriter>,
+    ) -> AppState {
         let tenants = config
             .tenants
             .iter()
@@ -53,22 +83,39 @@ impl State {
             config,
             secrets,
             engine,
+            audit,
             tenants,
             ready: AtomicBool::new(true),
         })
     }
 
     /// Builds the production engine from config: a RAM tier per tenant, one backend per
-    /// tenant, the truncating packer and a session tracker.
-    pub async fn build(config: Config, secrets: Secrets) -> Result<AppState, BuildError> {
+    /// tenant, the truncating packer, a session tracker and, with `[audit] dir`, the audit
+    /// log (whose directory is created here).
+    pub async fn build(config: Config, secrets: Secrets) -> Result<AppState, StateError> {
         let backends = Registry::from_config(&config, |t| credentials(&secrets, t)).await?;
+        let (log, writer) = AuditLog::open(&config.audit).map_err(|source| StateError::Audit {
+            dir: config
+                .audit
+                .dir
+                .as_ref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+            source,
+        })?;
         let engine = Engine::new(
             Arc::new(RamStore::from_config(&config)),
             backends,
             Arc::new(TruncatingPacker),
             Arc::new(Sessions::new()),
-        );
-        Ok(Self::new(config, secrets, engine))
+        )
+        .with_audit(log);
+        Ok(Self::with_audit(config, secrets, engine, writer))
+    }
+
+    /// The audit log's writer, when the log is on.
+    pub fn audit_writer(&self) -> Option<&AuditWriter> {
+        self.audit.as_ref()
     }
 
     /// A tenant's configuration.

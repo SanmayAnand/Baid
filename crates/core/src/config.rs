@@ -30,6 +30,8 @@ pub struct Config {
     pub cache: CacheConfig,
     /// Metrics and traces.
     pub telemetry: TelemetryConfig,
+    /// The audit log of stale and unchecked writes (ADR-016).
+    pub audit: AuditConfig,
     /// One entry per tenant.
     pub tenants: Vec<TenantConfig>,
 }
@@ -81,6 +83,37 @@ impl Default for CacheConfig {
 pub struct TelemetryConfig {
     /// OTLP gRPC endpoint for traces; omit to turn tracing export off.
     pub otlp_endpoint: Option<String>,
+}
+
+/// The audit log (ADR-016): one JSON line per write the stale check found something about,
+/// in a file per tenant and UTC day on the BAiD host. Off unless `dir` is set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Directory for the log; omit to turn it off (the default).
+    pub dir: Option<PathBuf>,
+    /// How long a day's file is kept: whole days, 1 to 400.
+    pub retention: HumanDuration,
+}
+
+/// Longest audit retention, in days.
+pub const MAX_AUDIT_RETENTION_DAYS: u32 = 400;
+
+impl AuditConfig {
+    /// `retention` in whole days (a partial day counts as one).
+    pub fn retention_days(&self) -> u32 {
+        let d = self.retention.get().as_secs().div_ceil(86_400);
+        u32::try_from(d).unwrap_or(u32::MAX)
+    }
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        AuditConfig {
+            dir: None,
+            retention: HumanDuration::secs(30 * 86_400),
+        }
+    }
 }
 
 /// The kinds of memory backend BAiD can sit in front of.
@@ -307,6 +340,22 @@ impl Config {
                 self.cache.nvme_bytes >= ByteSize::mib(64),
                 "cache.nvme_bytes",
                 "must be at least 64MiB when the NVMe tier is on",
+            );
+        }
+
+        let r = self.audit.retention.get();
+        is.check(
+            r.as_secs().is_multiple_of(86_400)
+                && r.subsec_nanos() == 0
+                && (1..=MAX_AUDIT_RETENTION_DAYS).contains(&self.audit.retention_days()),
+            "audit.retention",
+            format!("must be whole days, 1d to {MAX_AUDIT_RETENTION_DAYS}d"),
+        );
+        if let Some(d) = &self.audit.dir {
+            is.check(
+                !d.as_os_str().is_empty(),
+                "audit.dir",
+                "must not be empty; omit it to turn the audit log off",
             );
         }
 
@@ -580,6 +629,31 @@ adapter_url = "s3://memories"
             "tokenizer = \"cl100k_base\"\nreservation_ttl = \"2m\"",
         ));
         assert_eq!(parsed.tenants[0].reservation_ttl, HumanDuration::secs(120));
+    }
+
+    #[test]
+    fn audit_is_off_by_default_and_retention_is_whole_days() {
+        let mut c = parse(EXAMPLE);
+        assert_eq!(c.audit.dir, None, "off unless dir is set");
+        assert_eq!(c.audit.retention_days(), 30);
+        for ok in ["1d", "30d", "400d", "48h"] {
+            c.audit.retention = ok.parse().unwrap();
+            assert!(fields(&c).is_empty(), "{ok} is allowed");
+        }
+        for bad in ["0s", "36h", "401d", "90m"] {
+            c.audit.retention = bad.parse().unwrap();
+            assert_eq!(fields(&c), ["audit.retention"], "{bad}");
+        }
+        let parsed = parse(&format!(
+            "[audit]\ndir = \"/var/lib/baid/audit\"\nretention = \"7d\"\n{EXAMPLE}"
+        ));
+        assert_eq!(
+            parsed.audit.dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/baid/audit"))
+        );
+        assert_eq!(parsed.audit.retention_days(), 7);
+        let r: Result<Config, _> = toml::from_str("[audit]\nkeep = \"7d\"\n");
+        assert!(r.is_err(), "typos are rejected");
     }
 
     #[test]

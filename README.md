@@ -21,14 +21,16 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > reads are reported (shadow mode) or refused (protect mode), and writes the check cannot
 > cover are counted. Store wrappers reach BAiD through a ledger API (ADR-014) and
 > reserve the write they are about to make (ADR-017); in proxy mode a `remember` reserves
-> its own. Every counter is exported in Prometheus format on `/metrics`. The Python SDK
+> its own. Every counter is exported in Prometheus format on `/metrics`, and an optional
+> audit log keeps each finding on the BAiD host, with a report per day, entity and session
+> (ADR-016). The Python SDK
 > ([`python/`](python/README.md); `pip install baid-sdk`, first released 2026-12-10) has a
 > quick start, async and sync clients, sessions, typed errors, a protect helper and a
 > LangGraph store wrapper that reserves its writes: in protect mode, five LangGraph agents
 > sharing one store lost no updates at think times from 0 to 400 ms
 > ([`python/examples/`](python/examples/README.md)).
 >
-> Next: an audit report and an MCP server; then prefetch and ranked packing. See the
+> Next: an MCP server; then prefetch and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
@@ -75,6 +77,17 @@ tasks lost 488 to 490 of them; with BAiD in protect mode, none (`docs/demo-neo4j
 Writes the check cannot cover are reported in `unchecked` and counted
 (`baid_unchecked_writes_total`). Every counter is exported in Prometheus format on the admin
 listener: `curl http://127.0.0.1:7071/metrics`.
+
+The counters say how many; the audit log (ADR-016) says which writes, on which entities, by
+which sessions. With `[audit] dir` set, each write the check found something about is one
+JSON line in `<dir>/<tenant>/<YYYY-MM-DD>.jsonl` (no fact text), kept for `retention` days.
+Read it on the admin listener or from the files:
+
+```bash
+curl "http://127.0.0.1:7071/audit/acme/report?from=2026-12-01&to=2026-12-07"  # per day, top entities and sessions
+curl "http://127.0.0.1:7071/audit/acme/events?from=2026-12-07"                # the raw lines (NDJSON)
+baid audit report --tenant acme --from 2026-12-01 --dir /var/lib/baid/audit    # server down, or copied files
+```
 
 ### What it does not catch
 
@@ -191,6 +204,7 @@ just load         # generate the small benchmark dataset and load it into Neo4j 
 cargo run -p server --example guard_demo -- --mode off
 cargo run -p server --example guard_demo -- --mode shadow
 cargo run -p server --example guard_demo -- --mode protect
+cargo run -p server --example guard_demo -- --mode protect --audit-dir target/audit  # + audit log check
 
 # run the server against a config (each tenant's API key comes from its api_key_env)
 cargo run -p server -- -c baid.toml check-config
@@ -213,6 +227,10 @@ admin_listen = "127.0.0.1:7071"
 
 [cache]
 ram_bytes = "2GiB"
+
+[audit]                 # optional: the audit log is off unless dir is set
+dir = "/var/lib/baid/audit"
+retention = "30d"       # whole days, 1d-400d
 
 [[tenants]]
 id = "acme"

@@ -21,5 +21,5 @@ next number; a changed decision gets a new ADR that supersedes the old one.
 | [013](013-direction-safety-and-speed.md) | Memory safety first, acceleration kept; BAiD Engine only after teams pay (amends 009) | Accepted |
 | [014](014-ledger-api-for-wrappers.md) | How BAiD reaches a team's store: proxy for HTTP and MCP, a ledger-only API for wrappers | Accepted |
 | [015](015-sdk-behaviour.md) | SDK behaviour: one session per agent, typed errors, no silent retry of a refused write, BAiD unreachable | Accepted |
-| [016](016-audit-log.md) | Audit log: an append-only file per tenant and day on the BAiD host, with a report | Proposed |
+| [016](016-audit-log.md) | Audit log: an append-only file per tenant and day on the BAiD host, with a report | Accepted |
 | [017](017-record-the-write-on-check.md) | Record the write on check: a reservation closes the wrapper's check-to-report window (amends 014) | Accepted |
