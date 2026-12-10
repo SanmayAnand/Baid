@@ -61,7 +61,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 013 | Memory safety first, acceleration kept; scope of fail open (amends 009) | written |
 | 014 | Proxy for HTTP/MCP, ledger-only API for wrappers | written |
 | 015 | SDK behaviour: sessions, errors, no silent retry of 409, BAiD unreachable | written (S0) |
-| 016 | Audit events: append-only per-tenant log on the BAiD host, admin export | P1 (decided) |
+| 016 | Audit log: append-only file per tenant and day on the BAiD host, admin export and report | proposed (P1), `docs/adr/016-audit-log.md` |
 | 017 | Record the write on check: reservations close the wrapper's check-to-report window (amends 014) | accepted (C6), built in C7 |
 | 018 | In-transaction check for a Postgres wrapper | future |
 
