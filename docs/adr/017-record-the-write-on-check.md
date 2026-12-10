@@ -162,8 +162,23 @@ wrapper's report confirms the reservation. This ADR covers wrapper mode only.
   `StaleWriteError` gains `pending` (every finding is pending) and `backoff(attempt)`, the
   wait before the caller re-reads and tries again:
   - Not pending: zero, re-read at once.
-  - Pending: a jittered wait starting at 10 ms and doubling each attempt. Once it reaches
-    1 s, it waits instead until the longest `expires_in_ms` among the findings has passed.
+  - Pending: a jittered wait starting at 10 ms and doubling each attempt, up to 1 s.
+  - From then on (about 1.3 s of waits in all), `backoff(attempt, previous)` waits until
+    the longest `expires_in_ms` among the findings has passed only if the same reservation
+    (entity and write number, still pending) refused the previous attempt too: its holder
+    has had over half a second to write and most likely stopped. Otherwise each refusal
+    is a different teammate's write, which lands in a moment, and the wait stays between
+    0.5 and 1 s.
+
+  Amended 2026-12-10 (S9, SDK 0.1.1). The first rule waited for expiry at that point
+  whatever the reservation. In the Neo4j demo (R5) under contention every holder was
+  alive, yet one update would hit the step and wait the full `reservation_ttl` (30 s):
+  2 of 3 runs with 5 agents took 32 s instead of 3 s, and runs with 50 agents 63 to 92 s.
+  With `previous` they take 3.3 to 4.8 s and 8 to 9 s, with no update lost. The cost: more
+  updates use up their tries under heavy contention (65 to 69 of 500 instead of 16 to 17 on
+  Neo4j with 50 agents on 5 tasks, 10 tries each). An agent that died still blocks its
+  teammates until expiry, as before (the LangGraph example's `--crash-at`: blocked
+  30.1 s, 0 lost).
 
   A wrapper user's retry loop calls it, and the example does.
 
@@ -347,4 +362,6 @@ to expire, a late report turns an assumed write into a confirmed one, and a retr
 is a duplicate, not a late report. C8 (2026-12-07) added "Proxy mode": `remember` reserves
 its own write, and recalls take the tenant's lock to number their loads and record their
 reads. The C8 follow-up (2026-12-09) split the reservation counters by `source` and added
-`baid_remembers_rejected_total`; a rejected `remember` keeps its assumed write.
+`baid_remembers_rejected_total`; a rejected `remember` keeps its assumed write. S9
+(2026-12-10, SDK 0.1.1) amended the backoff: past 1 s it waits for expiry only when the same
+reservation blocks again ("Backoff on `pending`").

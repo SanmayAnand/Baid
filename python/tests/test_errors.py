@@ -62,9 +62,14 @@ def refusal(*findings: StaleWrite) -> errors.StaleWriteError:
     )
 
 
-def pending(entity: str, expires_in_ms: int) -> StaleWrite:
+def pending(entity: str, expires_in_ms: int, latest: int = 2) -> StaleWrite:
     return StaleWrite(
-        entity=entity, seen=1, latest=2, by="coder-1", pending=True, expires_in_ms=expires_in_ms
+        entity=entity,
+        seen=1,
+        latest=latest,
+        by="coder-1",
+        pending=True,
+        expires_in_ms=expires_in_ms,
     )
 
 
@@ -81,17 +86,41 @@ def test_backoff_is_zero_when_not_pending() -> None:
     assert [refusal(confirmed).backoff(a) for a in (1, 5, 20)] == [0.0, 0.0, 0.0]
 
 
-def test_backoff_doubles_from_10_ms_with_jitter_then_waits_for_the_reservation() -> None:
+def test_backoff_doubles_from_10_ms_with_jitter_up_to_a_second() -> None:
     e = refusal(pending("a", 2_000), pending("b", 7_500))
     for attempt in range(1, 8):
         top = 0.01 * 2 ** (attempt - 1)
         for _ in range(50):
             assert top / 2 <= e.backoff(attempt) <= top
-    # 10 ms doubled seven times reaches 1.28 s: from then on, the longest reservation's time.
-    assert e.backoff(8) == 7.5
-    assert e.backoff(30) == 7.5
     worst = sum(0.01 * 2 ** (a - 1) for a in range(1, 8))
     assert worst < 1.3
+    # 10 ms doubled seven times would be 1.28 s: from then on, 0.5 to 1 s...
+    for attempt in (8, 9, 30):
+        for _ in range(50):
+            assert 0.5 <= e.backoff(attempt) <= 1.0
+
+
+def test_backoff_waits_for_the_reservation_when_the_same_one_blocks_again() -> None:
+    # A reservation still pending a second later: its holder most likely stopped.
+    before = refusal(pending("a", 2_600, latest=7))
+    again = refusal(pending("a", 2_000, latest=7), pending("b", 7_500, latest=9))
+    assert again.backoff(8, previous=before) == 7.5
+    assert again.backoff(30, previous=before) == 7.5
+    # Earlier attempts keep doubling, whatever the previous refusal was.
+    assert again.backoff(1, previous=before) <= 0.01
+
+
+def test_backoff_keeps_to_a_second_when_each_refusal_is_a_new_write() -> None:
+    # Under contention each refusal names a different teammate's write, landing in a moment.
+    before = refusal(pending("a", 29_000, latest=7))
+    newer_write = refusal(pending("a", 29_900, latest=8))
+    other_entity = refusal(pending("b", 29_900, latest=7))
+    for e in (newer_write, other_entity):
+        for _ in range(50):
+            assert 0.5 <= e.backoff(8, previous=before) <= 1.0
+    # The same write, confirmed by the previous refusal, is not a reservation still blocking.
+    confirmed = refusal(StaleWrite(entity="a", seen=1, latest=7, by="coder-1"))
+    assert 0.5 <= refusal(pending("a", 2_000, latest=7)).backoff(8, previous=confirmed) <= 1.0
 
 
 def test_backoff_counts_attempts_from_one() -> None:

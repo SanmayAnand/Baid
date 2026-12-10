@@ -27,7 +27,7 @@ If the bound passes first, `TimeoutError` is raised and the reservation is left 
 since the write may still land; such writes are counted in `stats.store_timeouts`. A sync
 store write runs on a worker thread then, so it can be bounded; one that is abandoned keeps
 running there. A refused write is never retried here: catch `StaleWriteError`, wait
-`backoff(attempt)` (more than zero when the refusal is `pending`), read again and retry.
+`backoff(attempt, previous)` (more than zero when the refusal is `pending`), read again and retry.
 
 Every other attribute is the wrapped store's (its `setup()`, `index_config` and so on);
 calls to those go straight to it, unreported.

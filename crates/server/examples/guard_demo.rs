@@ -222,6 +222,7 @@ async fn main() {
             for _ in 0..rounds {
                 let task = tasks[rng.below(tasks.len() as u64) as usize].clone();
                 let mut attempts = 0;
+                let mut previous: Vec<(String, u64)> = Vec::new();
                 loop {
                     attempts += 1;
                     engine
@@ -272,11 +273,12 @@ async fn main() {
                             if mode == Mode::Protect =>
                         {
                             let wait = if back_off {
-                                backoff(&stale, attempts, &mut rng)
+                                backoff(&stale, attempts, &previous, &mut rng)
                             } else {
                                 Duration::ZERO
                             };
                             let give_up = attempts >= 10;
+                            previous = reservations(&stale);
                             {
                                 let mut tl = tally.lock().unwrap();
                                 tl.refused += 1;
@@ -377,23 +379,41 @@ fn pending(stale: &[StaleWrite]) -> bool {
             .all(|s| matches!(s.state, WriteState::Pending { .. }))
 }
 
-/// The Python SDK's `StaleWriteError.backoff(attempt)`: nothing unless the refusal is
-/// pending; then a random wait between half and all of 10 ms, doubling per attempt, and from
-/// 1 s on, until the longest-lived reservation it was refused for has expired.
-fn backoff(stale: &[StaleWrite], attempt: u32, rng: &mut Rng) -> Duration {
+/// The pending writes a refusal names, as (entity, write number).
+fn reservations(stale: &[StaleWrite]) -> Vec<(String, u64)> {
+    stale
+        .iter()
+        .filter(|s| matches!(s.state, WriteState::Pending { .. }))
+        .map(|s| (s.entity.to_string(), s.latest))
+        .collect()
+}
+
+/// The Python SDK's `StaleWriteError.backoff(attempt, previous)`: nothing unless the refusal
+/// is pending; then a random wait between half and all of 10 ms, doubling per attempt up to
+/// 1 s. From then on, until the reservation expires if the same one (`previous`, the
+/// previous refusal's reservations) blocked again, otherwise 0.5 to 1 s.
+fn backoff(
+    stale: &[StaleWrite],
+    attempt: u32,
+    previous: &[(String, u64)],
+    rng: &mut Rng,
+) -> Duration {
     if !pending(stale) {
         return Duration::ZERO;
     }
     let wait_ms = 10u64.saturating_mul(1 << attempt.saturating_sub(1).min(20));
     if wait_ms >= 1000 {
-        return stale
-            .iter()
-            .filter_map(|s| match s.state {
-                WriteState::Pending { expires_in } => Some(expires_in),
-                _ => None,
-            })
-            .max()
-            .unwrap_or_default();
+        if reservations(stale).iter().any(|r| previous.contains(r)) {
+            return stale
+                .iter()
+                .filter_map(|s| match s.state {
+                    WriteState::Pending { expires_in } => Some(expires_in),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or_default();
+        }
+        return Duration::from_micros(500_000 + rng.below(500_001));
     }
     let half_us = wait_ms * 500;
     Duration::from_micros(half_us + rng.below(half_us + 1))
