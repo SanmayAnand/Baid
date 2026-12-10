@@ -23,25 +23,79 @@ Password defaults to the local stack's (`baid-dev-password`); set `NEO4J_PASSWOR
 memory backend.
 
 Flags: `--agents` (5), `--rounds` (20 updates each), `--tasks` (3 shared tasks),
-`--think-ms` (40, longest think time between read and write), `--seed`.
+`--think-ms` (40, longest think time between read and write), `--seed`, and
+`--retry-at-once` (below).
+
+In protect mode a refused agent reads again and retries, up to 10 tries per update. When the
+refusal is against a teammate's write that is still pending (reserved, not yet in the store,
+ADR-017), it first waits as the Python SDK's `StaleWriteError.backoff(attempt)` says: 10 ms
+doubling, and once that reaches 1 s, until the reservation expires. `--retry-at-once` skips
+the wait.
 
 ## What you see
 
-Results from the in-process backend on a laptop (2026-11-28):
+Live on Neo4j 5.26 (Docker, `deploy/docker-compose.yml`) on a Windows laptop, release build,
+2026-12-10: three runs of each mode with the defaults and two with 50 agents, other flags at
+their defaults. Ranges are across runs. "Time" is the run's wall time.
 
-| Agents × updates on tasks | Mode | Writes applied | Updates lost | guard |
-|---|---|---|---|---|
-| 5 × 20 on 3 | off | 100 | 64 | off |
-| 5 × 20 on 3 | shadow | 100 | 62 | reported 62: 61 lost, 1 extra; missed 1 |
-| 5 × 20 on 3 | protect | 100 | 2 | refused 95, agents re-read and retried |
-| 50 × 10 on 5 | shadow | 500 | 482 | reported 482, all lost; missed 0 |
-| 50 × 10 on 5 | protect | 443 | 23 | refused 1,768; 57 updates gave up after 10 tries |
+**Neo4j, 5 agents × 20 updates on 3 tasks:**
 
-"Lost" is counted against the demo's own ground truth: a write applied on a view older than
-a teammate's acknowledged change. Protect mode cannot stop two writes whose checks run in
-the same backend round trip (ADR-012), which is where the remaining few come from. Under
-heavy contention (50 agents on 5 tasks) some agents give up retrying: that is the cost of
-refusing instead of overwriting.
+| Mode | Writes applied | Updates lost | BAiD | Time |
+| --- | --- | --- | --- | --- |
+| off | 100 | 64 to 70 | | 1.7 to 1.8 s |
+| shadow | 100 | 65 to 69 | reported 73 to 80 stale writes, all written; all but 0 to 3 of the lost updates among them | 1.4 to 1.7 s |
+| protect | 100 | **0** | refused 89 to 98 (38 to 53 pending); none gave up | 2.8 s, or 32 s (below) |
+| protect, `--retry-at-once` | 95 to 96 | **0** | refused 168 to 204; 4 to 5 updates gave up | 2.5 to 3.2 s |
+
+**Neo4j, 50 agents × 10 updates on 5 tasks:**
+
+| Mode | Writes applied | Updates lost | BAiD | Time |
+| --- | --- | --- | --- | --- |
+| off | 500 | 488 to 490 | | 4.6 to 4.7 s |
+| shadow | 500 | 487 to 490 | reported 490 to 493, all written; all but 1 to 2 of the lost updates among them | 4.6 to 5.5 s |
+| protect | 483 to 484 | **0** | refused 1,153 to 1,213 (615 to 633 pending); 16 to 17 updates gave up | 63 to 92 s |
+| protect, `--retry-at-once` | 196 to 228 | **0** | refused 3,577 to 3,824; 272 to 304 updates gave up | 4.6 to 6.2 s |
+
+A `remember` that went through took 27 to 38 ms at the median with 5 agents, 200 to 240 ms
+with 50 (p99 up to 0.9 s): that is Neo4j under the load, not BAiD.
+
+**The in-process memory backend**, same runs, for comparison:
+
+| Agents × updates on tasks | Mode | Writes applied | Updates lost | BAiD | Time |
+| --- | --- | --- | --- | --- | --- |
+| 5 × 20 on 3 | off | 100 | 57 to 63 | | 0.6 to 0.7 s |
+| 5 × 20 on 3 | shadow | 100 | 57 to 60 | reported 60; all but 1 to 4 of the lost updates among them | 0.7 s |
+| 5 × 20 on 3 | protect | 99 to 100 | **0** | refused 67 to 84 (6 to 11 pending); 0 to 1 gave up | 1.4 to 1.6 s |
+| 50 × 10 on 5 | off | 500 | 476 to 484 | | 0.4 s |
+| 50 × 10 on 5 | shadow | 500 | 482 | reported 484 to 486; all but 1 of the lost updates among them | 0.4 s |
+| 50 × 10 on 5 | protect | 457 to 460 | **0** | refused 1,360 to 1,415 (141 to 160 pending); 40 to 43 gave up | 32 s |
+| 50 × 10 on 5 | protect, `--retry-at-once` | 387 to 389 | **0** | refused 2,323 to 2,379; 111 to 113 gave up | 2.0 s |
+
+How to read them:
+
+- **"Lost"** is counted against the demo's own ground truth: a write applied on a view
+  older than a teammate's acknowledged change, in the order the demo saw the
+  acknowledgements.
+- **Protect loses nothing**, on Neo4j as in memory, at both sizes. Until C8 (2026-12-09) it
+  lost 2 of 100 and 23 of 500 in these runs: two writes whose checks fell in the same backend
+  round trip both went through. Now a `remember` reserves its write for the backend call
+  (ADR-017), so the second is refused.
+- **Shadow's few unreported losses** are where two writes were acknowledged to the demo in
+  the other order from the one BAiD numbered them in. BAiD reported the second of its pair;
+  the demo counts the other one as lost. Every run with such a miss has at least as many
+  "reported, not lost" (3 to 11 a run), the other half of each pair. The other reports
+  are most likely losses the demo cannot see: its ground truth assumes a read returned
+  every write acknowledged before it, but a read that ran alongside a teammate's write may
+  have missed it, and BAiD counts that read as the older version.
+- **The cost of protect is retries.** Refusing instead of overwriting means agents read
+  again and retry; under heavy contention (50 agents on 5 tasks) some give up after 10
+  tries. Waiting on pending refusals cuts those give-ups from about 290 to 17 on Neo4j.
+- **The 32 s and 63 to 92 s runs** come from the waiting rule's last step: after about 1.3 s
+  of pending refusals for one update, the agent waits until the blocking reservation
+  expires, up to the tenant's `reservation_ttl` (30 s). That step is for an agent that died
+  holding a reservation (ADR-017). Here every holder is alive, and its write lands within
+  tens of milliseconds, but each refusal comes from a different teammate's write, so one
+  unlucky update waits the full 30 s.
 
 ## Explore it in Neo4j Browser
 
@@ -49,7 +103,8 @@ Open <http://localhost:7474> (user `neo4j`). The demo prints the run id; replace
 
 ```cypher
 // Who wrote on an outdated view, on which task, and whose change they had missed
-MATCH p=(:BaidAgent)-[:STALE_WRITE {run:'RUN'}]->(:BaidTask)<-[:CHANGED_FIRST {run:'RUN'}]-(:BaidAgent)
+MATCH p=(:BaidAgent)-[s:STALE_WRITE {run:'RUN'}]->(:BaidTask)<-[:CHANGED_FIRST {run:'RUN'}]-(b:BaidAgent)
+WHERE b.name = s.by
 RETURN p
 
 // The agents that most often worked on stale information
@@ -73,5 +128,8 @@ The memory itself lives in the same database under BAiD's own labels (`BaidMemor
 - `guard = "shadow"` (default) reports it in `stale_writes` and applies the write;
   `guard = "protect"` refuses it with `409 stale_write` and the entities that changed, and
   the agent reads again and retries. If the check fails, the write goes ahead (fail open).
+- A write the check lets through is reserved until the backend has it (ADR-017), so a
+  teammate's write to the same entity meanwhile is found stale too, marked `pending`.
 
-Details and limits: [ADR-012](adr/012-guard-stale-writes-shadow.md).
+Details and limits: [ADR-012](adr/012-guard-stale-writes-shadow.md) and
+[ADR-017](adr/017-record-the-write-on-check.md).

@@ -29,6 +29,7 @@ use pack::TruncatingPacker;
 use server::auth::Tenant;
 use server::engine::Engine;
 use server::http::error::ApiError;
+use session::guard::{StaleWrite, WriteState};
 use session::Sessions;
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq)]
@@ -80,6 +81,11 @@ struct Args {
     /// Seed for the agents' choices.
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// In protect mode, retry a refused update at once, even when the teammate's write it
+    /// was refused for is still pending. By default the agent first waits as the Python SDK's
+    /// `StaleWriteError.backoff(attempt)` says (ADR-017).
+    #[arg(long)]
+    retry_at_once: bool,
 }
 
 /// SplitMix64: small, deterministic, no dependency.
@@ -117,6 +123,8 @@ struct Tally {
     missed: usize,
     extra: usize,
     refused: usize,
+    pending: usize,
+    waited: Duration,
     gave_up: usize,
     latencies: Vec<Duration>,
     events: Vec<Event>,
@@ -168,9 +176,12 @@ async fn main() {
     ));
 
     // A fresh namespace per run, so reruns against Neo4j don't see old versions.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
     let run = format!(
-        "r{}",
-        args.seed ^ (Instant::now().elapsed().as_nanos() as u64) ^ std::process::id() as u64
+        "r{:x}",
+        (now.as_micros() as u64) ^ u64::from(std::process::id())
     );
     let tasks: Vec<String> = (1..=args.tasks)
         .map(|i| format!("{run}-task-{i}"))
@@ -202,6 +213,7 @@ async fn main() {
         let truth = Arc::clone(&truth);
         let tally = Arc::clone(&tally);
         let (rounds, think_ms, mode) = (args.rounds, args.think_ms, args.mode);
+        let back_off = !args.retry_at_once;
         let mut rng = Rng(args.seed.wrapping_add(a as u64 * 7919));
         // spawn-ok: demo binary; every task is awaited below before exit
         handles.push(tokio::spawn(async move {
@@ -259,23 +271,37 @@ async fn main() {
                         Err(ApiError::StaleWrite { writes: stale, .. })
                             if mode == Mode::Protect =>
                         {
-                            let mut tl = tally.lock().unwrap();
-                            tl.refused += 1;
-                            for s in stale {
-                                tl.events.push(Event {
-                                    agent: name.clone(),
-                                    task: s.entity.to_string(),
-                                    seen: s.seen,
-                                    latest: s.latest,
-                                    by: s.by.to_string(),
-                                    refused: true,
-                                });
+                            let wait = if back_off {
+                                backoff(&stale, attempts, &mut rng)
+                            } else {
+                                Duration::ZERO
+                            };
+                            let give_up = attempts >= 10;
+                            {
+                                let mut tl = tally.lock().unwrap();
+                                tl.refused += 1;
+                                tl.pending += usize::from(pending(&stale));
+                                tl.gave_up += usize::from(give_up);
+                                if !give_up {
+                                    tl.waited += wait;
+                                }
+                                for s in stale {
+                                    tl.events.push(Event {
+                                        agent: name.clone(),
+                                        task: s.entity.to_string(),
+                                        seen: s.seen,
+                                        latest: s.latest,
+                                        by: s.by.to_string(),
+                                        refused: true,
+                                    });
+                                }
                             }
-                            if attempts >= 10 {
-                                tl.gave_up += 1;
+                            if give_up {
                                 break;
                             }
-                            // Read again and retry.
+                            // Wait if the teammate's write is still pending, then read again
+                            // and retry.
+                            tokio::time::sleep(wait).await;
                         }
                         Err(e) => panic!("remember failed: {e}"),
                     }
@@ -311,6 +337,15 @@ async fn main() {
                 "  refused by BAiD ........... {} (agent read again and retried)",
                 tl.refused
             );
+            println!(
+                "    against a pending write . {} ({})",
+                tl.pending,
+                if args.retry_at_once {
+                    "retried at once".to_owned()
+                } else {
+                    format!("waited {:.2} s in all", tl.waited.as_secs_f64())
+                }
+            );
             println!("  gave up after 10 tries .... {}", tl.gave_up);
         }
     }
@@ -327,11 +362,41 @@ async fn main() {
     if args.audit_to_neo4j {
         match audit_to_neo4j(&args, &run, &tasks, &tl.events).await {
             Ok(n) => println!(
-                "\n  wrote {n} stale-write edges to Neo4j (run {run}). In Neo4j Browser:\n  MATCH p=(:BaidAgent)-[:STALE_WRITE {{run:'{run}'}}]->(:BaidTask)<-[:CHANGED_FIRST {{run:'{run}'}}]-(:BaidAgent) RETURN p"
+                "\n  wrote {n} stale-write edges to Neo4j (run {run}). In Neo4j Browser:\n  MATCH p=(:BaidAgent)-[s:STALE_WRITE {{run:'{run}'}}]->(:BaidTask)<-[:CHANGED_FIRST {{run:'{run}'}}]-(b:BaidAgent) WHERE b.name = s.by RETURN p"
             ),
             Err(e) => println!("\n  Neo4j audit failed: {e}"),
         }
     }
+}
+
+/// Every finding is a teammate's write reserved but not yet confirmed (ADR-017).
+fn pending(stale: &[StaleWrite]) -> bool {
+    !stale.is_empty()
+        && stale
+            .iter()
+            .all(|s| matches!(s.state, WriteState::Pending { .. }))
+}
+
+/// The Python SDK's `StaleWriteError.backoff(attempt)`: nothing unless the refusal is
+/// pending; then a random wait between half and all of 10 ms, doubling per attempt, and from
+/// 1 s on, until the longest-lived reservation it was refused for has expired.
+fn backoff(stale: &[StaleWrite], attempt: u32, rng: &mut Rng) -> Duration {
+    if !pending(stale) {
+        return Duration::ZERO;
+    }
+    let wait_ms = 10u64.saturating_mul(1 << attempt.saturating_sub(1).min(20));
+    if wait_ms >= 1000 {
+        return stale
+            .iter()
+            .filter_map(|s| match s.state {
+                WriteState::Pending { expires_in } => Some(expires_in),
+                _ => None,
+            })
+            .max()
+            .unwrap_or_default();
+    }
+    let half_us = wait_ms * 500;
+    Duration::from_micros(half_us + rng.below(half_us + 1))
 }
 
 fn about(session: &SessionId, task: &str) -> RecallRequest {
@@ -381,7 +446,7 @@ async fn audit_to_neo4j(
                 "MERGE (a:BaidAgent {name: $agent}) \
                  MERGE (b:BaidAgent {name: $by}) \
                  MERGE (t:BaidTask {id: $task, run: $run}) \
-                 CREATE (a)-[:STALE_WRITE {run: $run, seen: $seen, latest: $latest, refused: $refused}]->(t) \
+                 CREATE (a)-[:STALE_WRITE {run: $run, seen: $seen, latest: $latest, by: $by, refused: $refused}]->(t) \
                  MERGE (b)-[:CHANGED_FIRST {run: $run}]->(t)",
             )
             .param("agent", e.agent.as_str())
