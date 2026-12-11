@@ -34,6 +34,22 @@ pub enum Command {
     /// Read the audit log of stale and unchecked writes (ADR-016).
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Serve the `recall` and `remember` tools to an MCP client over stdin and stdout,
+    /// forwarding each call to a running BAiD (ADR-019). The API key is read from
+    /// `BAID_API_KEY`. One BAiD session per run, ended when the client disconnects.
+    Mcp(McpArgs),
+}
+
+/// Flags for `baid mcp`.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// BAiD's public API.
+    #[arg(long, env = "BAID_URL", default_value = "http://localhost:7070")]
+    pub url: String,
+    /// The session name: the session id is this name and 12 random hex digits, new on
+    /// every run, and is what other agents see in BAiD's reports (`by`).
+    #[arg(long, default_value = "mcp")]
+    pub session: String,
 }
 
 /// `baid audit` subcommands.
@@ -125,6 +141,21 @@ mod tests {
             Cli::try_parse_from(["baid", "audit", "report"]).is_err(),
             "tenant required"
         );
+    }
+
+    #[test]
+    fn mcp_subcommand() {
+        let cli = Cli::try_parse_from(["baid", "mcp", "--session", "planner"]).unwrap();
+        let Some(Command::Mcp(a)) = cli.command else {
+            panic!("expected mcp")
+        };
+        assert_eq!(a.session, "planner");
+        let cli = Cli::try_parse_from(["baid", "mcp", "--url", "http://h:1"]).unwrap();
+        let Some(Command::Mcp(a)) = cli.command else {
+            panic!("expected mcp")
+        };
+        assert_eq!(a.url, "http://h:1");
+        assert_eq!(a.session, "mcp");
     }
 
     #[test]
