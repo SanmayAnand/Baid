@@ -32,7 +32,10 @@ ADR-017), it first waits as the Python SDK's `StaleWriteError.backoff(attempt, p
 says: 10 ms doubling up to 1 s; from then on, until the reservation expires if the same one
 refused the previous try too, otherwise 0.5 to 1 s. `--retry-at-once` skips the wait.
 
-## What you see
+## Historical results
+
+These runs used the demo's earlier counter-based estimate of what an agent read. The
+revision-based counts below come from the corrected demo.
 
 Live on Neo4j 5.26 (Docker, `deploy/docker-compose.yml`) on a Windows laptop, release build,
 2026-12-10: three runs of each mode with the defaults and two with 50 agents, other flags at
@@ -99,6 +102,28 @@ How to read them:
   holder is alive and each refusal is a different teammate's write, so one unlucky update
   waited the full 30 s: runs took 32 s instead of 3 with 5 agents, 63 to 92 s with 50 (and
   gave up on only 16 to 17 updates, having waited so long). SDK 0.1.1 changed the rule.
+
+## Counting the revisions returned by recall
+
+The demo builds the next display version from the packed recall response. It records each
+successful write's backend ID and counts a lost update if the previous acknowledged ID for
+that task was absent from the response. The ID matters when two concurrent writers both
+produce, for example, `v1`. The count uses the order in which the demo records acknowledgements.
+
+One corrected run per configuration on Apple Silicon macOS with the in-process memory
+backend, 2026-12-11. The audit log matched the stale-write and refusal totals in every run.
+
+| Agents × updates on tasks | Mode | Writes applied | Lost updates |
+| --- | --- | ---: | ---: |
+| 5 × 20 on 3 | off | 100 | 65 |
+| 5 × 20 on 3 | shadow | 100 | 64 |
+| 5 × 20 on 3 | protect | 100 | 0 |
+| 50 × 10 on 5 | off | 500 | 479 |
+| 50 × 10 on 5 | shadow | 500 | 482 |
+| 50 × 10 on 5 | protect | 449 | 0 |
+
+Corrected protect-mode runs on Neo4j 5.26.0 also counted zero lost updates. The 5-agent
+run applied 100 writes; the 50-agent run applied 470 and 30 gave up after retries.
 
 ## Explore it in Neo4j Browser
 
