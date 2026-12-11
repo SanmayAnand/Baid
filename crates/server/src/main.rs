@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::Parser;
-use server::cli::{AuditCommand, AuditReportArgs, Cli, Command, ServeArgs};
+use server::cli::{AuditCommand, AuditReportArgs, Cli, Command, McpArgs, ServeArgs};
 use server::config::{load, resolve_secrets, Overrides};
 use server::run::{serve, shutdown_on_signal};
 use server::state::{credentials, State};
@@ -15,13 +15,19 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_env("BAID_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let cli = Cli::parse();
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_env("BAID_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    if matches!(cli.command, Some(Command::Mcp(_))) {
+        // stdout carries the MCP protocol: logs must not go there. MCP clients keep stderr
+        // as a plain log, so no colour codes.
+        logs.with_writer(std::io::stderr).with_ansi(false).init();
+    } else {
+        logs.init();
+    }
     server::failopen::install_panic_hook();
-    match run(Cli::parse()).await {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -54,6 +60,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             return Ok(());
         }
         Some(Command::Audit(AuditCommand::Report(a))) => return audit_report(&cli.config, a),
+        Some(Command::Mcp(a)) => return mcp_bridge(a).await,
     };
     let overrides = Overrides {
         listen: args.listen,
@@ -85,6 +92,23 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
     info!("stopped");
     Ok(())
+}
+
+/// `baid mcp`: the stdio bridge, until the MCP client disconnects or a signal arrives.
+async fn mcp_bridge(a: McpArgs) -> anyhow::Result<()> {
+    let key = std::env::var("BAID_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+        .context("set BAID_API_KEY to the tenant's API key")?;
+    let session = mcp::new_session_id(&a.session).map_err(anyhow::Error::msg)?;
+    let client =
+        mcp::Client::new(&mcp::Options::new(a.url, key), session).map_err(anyhow::Error::msg)?;
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    mcp::serve_stdio(client, stop)
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 /// `baid audit report`: the report as JSON on stdout. With `--dir` the config file is not

@@ -30,7 +30,10 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > sharing one store lost no updates at think times from 0 to 400 ms
 > ([`python/examples/`](python/examples/README.md)).
 >
-> Next: an MCP server; then prefetch and ranked packing. See the
+> MCP clients get the same memory through `baid mcp`, a stdio server with `recall` and
+> `remember` tools that tells the model when a write was stale (ADR-019).
+>
+> Next: the overhead benchmark, then prefetch and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
@@ -107,11 +110,44 @@ tenant must be served by one BAiD process.
 
 ### Two ways to reach your store
 
-- **Proxy.** Agents call BAiD over HTTP (and later MCP); BAiD reads and writes the
+- **Proxy.** Agents call BAiD over HTTP or MCP; BAiD reads and writes the
   store through an adapter (Neo4j, S3, in-memory) and checks every write inline.
 - **Wrapper (ADR-014).** The SDK wraps the store client your agents already use; today, a
   LangGraph store. The wrapper reads and writes your store itself and tells BAiD what it
   read and what it is about to write. BAiD is never inline on production writes in this mode.
+
+### From an MCP client
+
+`baid mcp` serves two tools, `recall` and `remember`, to any MCP client that launches
+local servers, and forwards each call to a running BAiD as one session
+([ADR-019](docs/adr/019-mcp-server.md)). The API key comes from `BAID_API_KEY` only; logs go
+to stderr.
+
+```json
+{
+  "mcpServers": {
+    "baid": {
+      "command": "baid",
+      "args": ["mcp", "--url", "http://localhost:7070", "--session", "planner"],
+      "env": { "BAID_API_KEY": "<the tenant's API key>" }
+    }
+  }
+}
+```
+
+The model reads plain text. In shadow mode a stale write is saved with a note:
+
+```text
+Saved (id 9f2c...).
+
+Note: acme changed after you last read it (by coder-4be1a07c9d2e). Your fact was saved
+anyway: recall acme and check it still holds.
+```
+
+In protect mode it is refused as a tool error that says what to do instead: `Not saved:
+acme changed after you last read it (by coder-4be1a07c9d2e). Recall acme, rebuild the fact
+from what it says now, then call remember again.` Give each agent its own `baid mcp`:
+agents behind one bridge share one session, and BAiD cannot tell them apart.
 
 ## Memory acceleration
 
@@ -174,7 +210,8 @@ crates/
   predict/      next-recall predictors (planned)
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
-  mcp/, telemetry/   planned: MCP server, tracing and OTLP export
+  mcp/          MCP server: the recall and remember tools, served by `baid mcp` over stdio
+  telemetry/    planned: tracing and OTLP export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
 api/            OpenAPI contract for the HTTP API (the boundary with the SDK)
 python/         Python SDK (`baid-sdk`, `import baid`): clients, sessions, LangGraph store wrapper, examples
@@ -209,6 +246,9 @@ cargo run -p server --example guard_demo -- --mode protect --audit-dir target/au
 # run the server against a config (each tenant's API key comes from its api_key_env)
 cargo run -p server -- -c baid.toml check-config
 cargo run -p server -- -c baid.toml
+
+# the MCP server for one agent, against that server
+BAID_API_KEY=... cargo run -p server -- mcp --session planner
 ```
 
 See [deploy/](deploy/README.md) for the local stack, [bench/](bench/README.md) for the
