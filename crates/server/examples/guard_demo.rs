@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use adapters::{Credentials, Registry};
 use baid_core::AuditConfig;
-use baid_core::{Config, EntityId, Fact, Filters, RecallRequest, SessionId, TokenBudget};
+use baid_core::{
+    Config, EntityId, Fact, Filters, MemoryItem, NodeId, RecallRequest, SessionId, TokenBudget,
+};
 use cache::{RamStore, SystemClock, TierConfig};
 use clap::{Parser, ValueEnum};
 use pack::TruncatingPacker;
@@ -213,17 +215,17 @@ async fn main() {
         .map(|i| format!("{run}-task-{i}"))
         .collect();
     let seed_session = SessionId::new("seed").unwrap();
+    let mut acknowledged = HashMap::new();
     for task in &tasks {
-        engine
+        let seed = engine
             .remember(&t, &seed_session, fact(task, 0, "seed"))
             .await
             .expect("seed write");
+        acknowledged.insert(task.clone(), seed.node);
     }
 
-    // Ground truth: the newest applied version of each task, in the order writes were
-    // acknowledged.
-    let truth: Arc<Mutex<HashMap<String, u64>>> =
-        Arc::new(Mutex::new(tasks.iter().map(|t| (t.clone(), 0)).collect()));
+    // Exact revisions, in the order the demo records write acknowledgements.
+    let acknowledged = Arc::new(Mutex::new(acknowledged));
     let tally = Arc::new(Mutex::new(Tally::default()));
 
     println!(
@@ -236,7 +238,7 @@ async fn main() {
         let engine = Arc::clone(&engine);
         let t = t.clone();
         let tasks = tasks.clone();
-        let truth = Arc::clone(&truth);
+        let acknowledged = Arc::clone(&acknowledged);
         let tally = Arc::clone(&tally);
         let (rounds, think_ms, mode) = (args.rounds, args.think_ms, args.mode);
         let back_off = !args.retry_at_once;
@@ -251,14 +253,12 @@ async fn main() {
                 let mut previous: Vec<(String, u64)> = Vec::new();
                 loop {
                     attempts += 1;
-                    engine
+                    let recall = engine
                         .recall(&t, about(&session, &task))
                         .await
                         .expect("recall");
-                    // Every write acknowledged before the recall returned is in what the
-                    // agent was shown (BAiD never serves pre-write data). So this is the
-                    // newest version the agent can possibly have built on.
-                    let seen = *truth.lock().unwrap().get(&task).unwrap();
+                    let seen = read_version(&task, &recall.packed.items)
+                        .expect("recall returned at least one demo version");
                     tokio::time::sleep(Duration::from_millis(1 + rng.below(think_ms.max(1)))).await;
                     let began = Instant::now();
                     let res = engine
@@ -267,13 +267,11 @@ async fn main() {
                     let took = began.elapsed();
                     match res {
                         Ok(w) => {
-                            let lost = {
-                                let mut tr = truth.lock().unwrap();
-                                let v = tr.get_mut(&task).unwrap();
-                                let lost = *v > seen;
-                                *v += 1;
-                                lost
-                            };
+                            let lost = record_ack(
+                                acknowledged.lock().unwrap().get_mut(&task).unwrap(),
+                                &recall.packed.items,
+                                w.node,
+                            );
                             let reported = !w.stale_writes.is_empty();
                             let mut tl = tally.lock().unwrap();
                             tl.applied += 1;
@@ -351,7 +349,10 @@ async fn main() {
     };
     println!();
     println!("  writes applied ............ {}", tl.applied);
-    println!("  updates lost .............. {} (written on a view older than a teammate's acknowledged change)", tl.lost);
+    println!(
+        "  updates lost .............. {} (previous acknowledged revision absent from the recall)",
+        tl.lost
+    );
     match args.mode {
         Mode::Off => println!("  BAiD guard ................ off"),
         Mode::Shadow => {
@@ -469,13 +470,34 @@ fn about(session: &SessionId, task: &str) -> RecallRequest {
     RecallRequest {
         session: session.clone(),
         query: task.into(),
-        budget: TokenBudget::default(),
+        // Keep as much task history visible as the recall contract allows. Equal scores
+        // need not sort by recency on every backend.
+        budget: TokenBudget::new(TokenBudget::MAX).unwrap(),
         filters: Filters {
             entity_ids: vec![ent(task)],
             ..Filters::default()
         },
         max_staleness: None,
     }
+}
+
+fn read_version(task: &str, items: &[MemoryItem]) -> Option<u64> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let rest = item.text.strip_prefix(task)?.strip_prefix(" v")?;
+            let (version, _) = rest.split_once(" by ")?;
+            version.parse().ok()
+        })
+        .max()
+}
+
+fn record_ack(previous: &mut NodeId, observed: &[MemoryItem], written: NodeId) -> bool {
+    // Concurrent writes from the same base can share a display version. The backend id
+    // distinguishes the exact revisions, including ones confirmed during this recall.
+    let lost = !observed.iter().any(|item| item.id == *previous);
+    *previous = written;
+    lost
 }
 
 fn fact(task: &str, version: u64, by: &str) -> Fact {
@@ -485,6 +507,65 @@ fn fact(task: &str, version: u64, by: &str) -> Fact {
         labels: vec!["guard-demo".into()],
         as_of: None,
         idempotency_key: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use baid_core::MemoryBackend;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn counts_an_acknowledgement_the_recall_did_not_contain() {
+        let args = Args::parse_from(["guard_demo", "--mode", "off"]);
+        let config = tenant_config(&args);
+        let tenant = Tenant {
+            id: config.tenants[0].id.clone(),
+            config: Arc::new(config.tenants[0].clone()),
+        };
+        let mut registry = Registry::new();
+        registry.insert(tenant.id.clone(), Arc::new(MemoryBackend::new()));
+        let store = RamStore::new(Arc::new(SystemClock));
+        store.add_tenant(tenant.id.clone(), TierConfig::with_capacity(16 << 20));
+        let engine = Engine::new(
+            Arc::new(store),
+            registry,
+            Arc::new(TruncatingPacker),
+            Arc::new(Sessions::new()),
+        );
+        let task = "task-one";
+        let reader = SessionId::new("reader").unwrap();
+        let teammate = SessionId::new("teammate").unwrap();
+        let write =
+            |session, version, by| engine.remember(&tenant, session, fact(task, version, by));
+
+        write(&teammate, 0, "seed").await.unwrap();
+        let earlier = engine.recall(&tenant, about(&reader, task)).await.unwrap();
+        let mut previous = write(&teammate, 1, "teammate").await.unwrap().node;
+        // Process the earlier snapshot after the teammate's acknowledgement.
+        let seen = read_version(task, &earlier.packed.items).unwrap();
+        assert_eq!(seen, 0);
+
+        let teammate_view = engine
+            .recall(&tenant, about(&teammate, task))
+            .await
+            .unwrap();
+        assert_eq!(read_version(task, &teammate_view.packed.items), Some(1));
+        let reader_write = write(&reader, seen + 1, "reader").await.unwrap().node;
+        assert!(record_ack(
+            &mut previous,
+            &earlier.packed.items,
+            reader_write
+        ));
+        // Both revisions display v1. A view containing only the first still missed the second.
+        let next = write(&teammate, 2, "teammate").await.unwrap().node;
+        assert!(record_ack(&mut previous, &teammate_view.packed.items, next));
+
+        let current = engine.recall(&tenant, about(&reader, task)).await.unwrap();
+        assert_eq!(read_version(task, &current.packed.items), Some(2));
+        let latest = write(&reader, 3, "reader").await.unwrap().node;
+        assert!(!record_ack(&mut previous, &current.packed.items, latest));
     }
 }
 
