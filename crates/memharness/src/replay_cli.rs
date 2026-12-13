@@ -11,10 +11,22 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::{Conn, DatasetSel, Target, CALL_DEADLINE, DRIVER_TIMEOUT};
 
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    CacheOnly,
+}
+
 #[derive(clap::Args)]
 pub(crate) struct ReplayArgs {
     #[command(flatten)]
     sel: DatasetSel,
+    /// Replay direct adapter calls or BAiD's public HTTP endpoints.
+    #[arg(long, value_enum, default_value = "off")]
+    mode: Mode,
+    /// BAiD executable to start fresh for each cache-only pass (default: sibling of memharness).
+    #[arg(long, value_name = "PATH")]
+    baid_bin: Option<PathBuf>,
     /// Directory containing the trace manifest and trace.jsonl.
     #[arg(long)]
     trace: PathBuf,
@@ -63,7 +75,6 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
     let sessions = trace.sessions()?;
     let expected = replay::expected_counts(&dataset, &sessions)?;
     let manifest = trace.manifest();
-    let scope = &dataset.manifest().tenants;
     let max_concurrent = a.max_concurrent.unwrap_or(manifest.model.max_concurrent);
     ensure!(
         (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&(max_concurrent as usize)),
@@ -77,54 +88,92 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
         progress: true,
     };
     let started = OffsetDateTime::now_utc();
+    let (git_rev, git_dirty) = git_info();
     let target = match a.target {
         Target::Bolt => "bolt",
         Target::S3 => "s3",
     };
+    let binary = match (a.mode, a.baid_bin.as_deref()) {
+        (Mode::Off, Some(_)) => bail!("--baid-bin requires --mode cache-only"),
+        (Mode::Off, None) => None,
+        (Mode::CacheOnly, path) => {
+            let path = match path {
+                Some(p) => p.to_owned(),
+                _ => std::env::current_exe()?
+                    .with_file_name(format!("baid{}", std::env::consts::EXE_SUFFIX)),
+            };
+            Some(
+                path.canonicalize()
+                    .with_context(|| format!("locating BAiD at {}", path.display()))?,
+            )
+        }
+    };
+    let fingerprint = |path: &Path| -> std::io::Result<blake3::Hash> {
+        Ok(blake3::Hasher::new()
+            .update_reader(std::fs::File::open(path)?)?
+            .finalize())
+    };
+    let initial_hash = binary.as_deref().map(fingerprint).transpose()?;
+    let mode = if binary.is_some() {
+        "cache-only"
+    } else {
+        "off"
+    };
     let outcome = match a.target {
         Target::Bolt => {
-            let backend = a.conn.bolt(opts.max_concurrent + 4).await?;
-            replay::replay(
-                Arc::new(backend),
+            let backend = Arc::new(a.conn.bolt(opts.max_concurrent + 4).await?);
+            run_backend(
+                backend,
+                &a,
+                binary.as_deref(),
                 trace.name(),
                 &sessions,
-                scope,
                 &expected,
                 &opts,
             )
             .await?
         }
         Target::S3 => {
-            let backend = a.conn.s3()?;
-            replay::replay(
-                Arc::new(backend),
+            let backend = Arc::new(a.conn.s3()?);
+            run_backend(
+                backend,
+                &a,
+                binary.as_deref(),
                 trace.name(),
                 &sessions,
-                scope,
                 &expected,
                 &opts,
             )
             .await?
         }
     };
-
-    let stem = report::report_stem(trace.name(), "off", target);
+    let stem = report::report_stem(trace.name(), mode, target);
     let mut notes = report::publication_problems(opts.runs, opts.warmup, opts.time_scale.0);
-    let (git_rev, git_dirty) = git_info();
     let mut backend = a.backend_settings;
     let version = a.backend_version.unwrap_or_else(|| "unrecorded".to_owned());
     backend.insert(0, ("version".into(), version));
-    let client = vec![
+    let mut client = vec![
         ("deadline".into(), format!("{} s", CALL_DEADLINE.as_secs())),
         (
             "driver timeout".into(),
             format!("{} s", DRIVER_TIMEOUT.as_secs()),
         ),
     ];
+    if let (Some(binary), Some(hash)) = (binary, initial_hash) {
+        if fingerprint(&binary)? != hash {
+            notes.push("BAiD executable changed during the replay".into());
+        }
+        client = vec![
+            ("transport".into(), "loopback HTTP".into()),
+            ("BAiD executable blake3".into(), hash.to_hex().to_string()),
+            ("RAM / TTL per tenant".into(), "256 MiB / 300 s".into()),
+            ("backend timeout".into(), "30 s".into()),
+        ];
+    }
     let raw_dir = PathBuf::from("raw")
         .join(&stem)
         .join(started.unix_timestamp_nanos().to_string());
-    let (warmup, runs, raw) = save_steps(&a.out, &raw_dir, &outcome)?;
+    let (warmup, runs, raw) = save_steps(mode, &a.out, &raw_dir, &outcome)?;
     let failed: u64 = warmup.iter().chain(&runs).map(|r| r.errors).sum();
     if failed > 0 {
         notes.push(format!("{failed} failed calls"));
@@ -132,7 +181,7 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
     let built = Report {
         header: Header {
             format: REPORT_FORMAT,
-            mode: "off".into(),
+            mode: mode.into(),
             target: target.into(),
             git_rev,
             git_dirty,
@@ -151,7 +200,7 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
             warmup: opts.warmup,
             time_scale_permille: opts.time_scale.0,
             max_concurrent,
-            assumptions: report::assumptions("off", opts.warmup, opts.time_scale.0, max_concurrent),
+            assumptions: report::assumptions(mode, opts.warmup, opts.time_scale.0, max_concurrent),
             not_for_publication: notes,
             raw,
         },
@@ -166,7 +215,46 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
     Ok(failed == 0)
 }
 
+async fn run_backend<T: replay::Target>(
+    backend: Arc<T>,
+    args: &ReplayArgs,
+    binary: Option<&Path>,
+    trace: &str,
+    sessions: &[memharness::trace::Session],
+    expected: &std::collections::BTreeMap<baid_core::TenantId, adapters::StoredCounts>,
+    opts: &ReplayOptions,
+) -> Result<ReplayOutcome> {
+    let scope: Vec<_> = expected.keys().cloned().collect();
+    if let Some(binary) = binary {
+        Ok(replay::replay_with(
+            backend.as_ref(),
+            trace,
+            sessions,
+            &scope,
+            expected,
+            opts,
+            |pass_opts| async {
+                crate::cache_only::pass(
+                    binary,
+                    &args.conn,
+                    args.target,
+                    &scope,
+                    trace,
+                    sessions,
+                    pass_opts,
+                )
+                .await
+                .map_err(|e| replay::ReplayError::Server(format!("{e:#}")))
+            },
+        )
+        .await?)
+    } else {
+        Ok(replay::replay(backend, trace, sessions, &scope, expected, opts).await?)
+    }
+}
+
 fn save_steps(
+    mode: &str,
     root: &Path,
     dir: &Path,
     outcome: &ReplayOutcome,
@@ -180,7 +268,7 @@ fn save_steps(
         let path = dir.join(format!("run-{run}.jsonl"));
         report::write_raw(&root.join(&path), steps)?;
         raw.push(path.to_string_lossy().replace('\\', "/"));
-        Ok::<_, std::io::Error>(report::summarise(run, steps))
+        Ok::<_, std::io::Error>(report::summarise_for(mode, run, steps))
     };
     let warmup = outcome
         .warmup

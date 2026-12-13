@@ -30,7 +30,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::dataset::{Dataset, DatasetError};
-use crate::report::{PurgeRecord, StepKind, StepOut};
+use crate::report::{CacheSource, PurgeRecord, StepKind, StepOut};
 use crate::trace::{purge_prefix, session_id, Action, Session};
 
 /// A backend replay can reset between runs.
@@ -207,8 +207,79 @@ fn describe(e: &BackendError) -> String {
     }
 }
 
+/// One successful recall as observed by the replay client.
+pub struct Answer {
+    /// Items in response order.
+    pub result: BackendResult,
+    /// Packed tokens from BAiD, or None for a direct backend answer.
+    pub tokens: Option<u64>,
+    /// The cache outcome for an HTTP recall.
+    pub cache: Option<CacheSource>,
+}
+
+/// The two agent operations driven by the shared pass scheduler.
+pub trait ReplayClient: Send + Sync + 'static {
+    /// Read for the authenticated tenant and session.
+    fn recall(
+        &self,
+        tenant: &TenantId,
+        sid: &SessionId,
+        r: &crate::trace::Recall,
+    ) -> impl Future<Output = Result<Answer, String>> + Send;
+    /// Apply the trace fact with its original idempotency key.
+    fn remember(
+        &self,
+        tenant: &TenantId,
+        sid: &SessionId,
+        m: &crate::trace::Remember,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+impl<B: Backend + 'static> ReplayClient for B {
+    async fn recall(
+        &self,
+        tenant: &TenantId,
+        sid: &SessionId,
+        r: &crate::trace::Recall,
+    ) -> Result<Answer, String> {
+        let req = r.request(sid.clone()).map_err(|e| e.to_string())?;
+        let mut results = self
+            .query_batch(tenant, &[req.backend_query()])
+            .await
+            .map_err(|e| describe(&e))?;
+        if results.len() != 1 {
+            return Err("expected one result for one backend query".into());
+        }
+        Ok(Answer {
+            result: results.pop().unwrap_or_default(),
+            tokens: None,
+            cache: None,
+        })
+    }
+    async fn remember(
+        &self,
+        tenant: &TenantId,
+        _: &SessionId,
+        m: &crate::trace::Remember,
+    ) -> Result<(), String> {
+        self.write(tenant, &m.fact)
+            .await
+            .map(|_| ())
+            .map_err(|e| describe(&e))
+    }
+}
+
+fn content_digest(result: &BackendResult) -> String {
+    let mut hash = blake3::Hasher::new();
+    for item in &result.items {
+        hash.update(&(item.text.len() as u64).to_le_bytes());
+        hash.update(item.text.as_bytes());
+    }
+    hash.finalize().to_hex()[..32].to_owned()
+}
+
 /// One session, as an agent runs it.
-async fn session<B: Backend + 'static>(
+async fn session<B: ReplayClient>(
     backend: Arc<B>,
     slots: Arc<Semaphore>,
     s: Session,
@@ -228,34 +299,33 @@ async fn session<B: Backend + 'static>(
         tokio::time::sleep(o.time_scale.of(st.think_ms)).await;
         let issued = Instant::now();
         let (kind, result) = match &st.action {
-            Action::Recall(r) => {
-                let result = match r.request(sid.clone()) {
-                    Ok(req) => backend
-                        .query_batch(&s.tenant, &[req.backend_query()])
-                        .await
-                        .map(|mut v| v.pop().unwrap_or_default()),
-                    Err(e) => Err(BackendError::Rejected(e.to_string())),
-                };
-                (StepKind::Recall, result.map(Some))
-            }
+            Action::Recall(r) => (
+                StepKind::Recall,
+                backend.recall(&s.tenant, &sid, r).await.map(Some),
+            ),
             Action::Remember(m) => (
                 StepKind::Remember,
-                backend.write(&s.tenant, &m.fact).await.map(|_| None),
+                backend.remember(&s.tenant, &sid, m).await.map(|_| None),
             ),
         };
         let latency_us = micros(issued.elapsed());
-        let (items, tokens, digest, error) = match result {
-            Ok(Some(r)) => (
-                r.items.len() as u64,
-                r.items
-                    .iter()
-                    .map(|i| u64::from(estimate_tokens(&i.text)))
-                    .sum(),
-                Some(result_digest(&r)),
+        let (items, tokens, digest, content_digest, cache, error) = match result {
+            Ok(Some(a)) => (
+                a.result.items.len() as u64,
+                a.tokens.unwrap_or_else(|| {
+                    a.result
+                        .items
+                        .iter()
+                        .map(|i| u64::from(estimate_tokens(&i.text)))
+                        .sum()
+                }),
+                Some(result_digest(&a.result)),
+                Some(content_digest(&a.result)),
+                a.cache,
                 None,
             ),
-            Ok(None) => (0, 0, None, None),
-            Err(e) => (0, 0, None, Some(describe(&e))),
+            Ok(None) => (0, 0, None, None, None, None),
+            Err(e) => (0, 0, None, None, None, Some(e)),
         };
         out.push(StepOut {
             run: o.run,
@@ -270,13 +340,15 @@ async fn session<B: Backend + 'static>(
             calls: 1,
             error,
             digest,
+            content_digest,
+            cache,
         });
     }
     out
 }
 
 /// Replays every session once. Returns the steps in (session, step) order.
-pub async fn pass<B: Backend + 'static>(
+pub async fn pass<B: ReplayClient>(
     backend: Arc<B>,
     trace: &str,
     sessions: &[Session],
@@ -370,6 +442,9 @@ pub fn expected_counts(
 /// Why a replay stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
+    /// A cache-only server could not complete the pass.
+    #[error("cache-only pass failed: {0}")]
+    Server(String),
     /// The dataset could not be read.
     #[error(transparent)]
     Dataset(#[from] DatasetError),
@@ -519,6 +594,36 @@ pub async fn replay<T: Target>(
     expected: &BTreeMap<TenantId, StoredCounts>,
     o: &ReplayOptions,
 ) -> Result<ReplayOutcome, ReplayError> {
+    replay_with(
+        target.as_ref(),
+        trace,
+        sessions,
+        dataset_tenants,
+        expected,
+        o,
+        |opts| {
+            let backend = target.clone();
+            async move { Ok(pass(backend, trace, sessions, &opts).await) }
+        },
+    )
+    .await
+}
+
+/// Run the same guarded purge and count checks around every pass of either replay mode.
+pub async fn replay_with<T, F, Fut>(
+    target: &T,
+    trace: &str,
+    sessions: &[Session],
+    dataset_tenants: &[TenantId],
+    expected: &BTreeMap<TenantId, StoredCounts>,
+    o: &ReplayOptions,
+    mut run_pass: F,
+) -> Result<ReplayOutcome, ReplayError>
+where
+    T: Target,
+    F: FnMut(PassOptions) -> Fut,
+    Fut: Future<Output = Result<Vec<StepOut>, ReplayError>>,
+{
     let guard = PurgeGuard::new(&purge_prefix(trace), dataset_tenants).map_err(|source| {
         ReplayError::Purge {
             stage: "the warm-up".into(),
@@ -539,7 +644,7 @@ pub async fn replay<T: Target>(
     let mut out = ReplayOutcome::default();
     let first = if o.warmup { 0 } else { 1 };
     for run in first..=o.runs {
-        let p = purge_and_check(target.as_ref(), &guard, expected, Some(run)).await?;
+        let p = purge_and_check(target, &guard, expected, Some(run)).await?;
         say(format!(
             "purged {} trace memories ({} scanned) in {} ms; counts match the dataset",
             p.deleted, p.scanned, p.ms
@@ -556,7 +661,7 @@ pub async fn replay<T: Target>(
             sessions.len()
         ));
         let started = Instant::now();
-        let steps = pass(target.clone(), trace, sessions, &pass_opts(run)).await;
+        let steps = run_pass(pass_opts(run)).await?;
         let errors = steps.iter().filter(|s| s.error.is_some()).count();
         say(format!(
             "  {} steps in {:.0} s, {errors} errors",
@@ -569,7 +674,7 @@ pub async fn replay<T: Target>(
             out.runs.push(steps);
         }
     }
-    let p = purge_and_check(target.as_ref(), &guard, expected, None).await?;
+    let p = purge_and_check(target, &guard, expected, None).await?;
     out.purges.push(p);
     Ok(out)
 }

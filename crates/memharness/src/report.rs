@@ -54,14 +54,38 @@ pub struct StepOut {
     pub items: u64,
     /// Estimated tokens of the items returned (recalls).
     pub tokens: u64,
-    /// Backend calls the step made (as the agent sees them; `Resilient`'s retries are
-    /// inside one call).
+    /// Client calls issued at the measured boundary (adapter or public HTTP).
     pub calls: u64,
     /// The error, if the call failed.
     pub error: Option<String>,
     /// blake3 of the returned item ids in order (recalls), so later modes can be checked
     /// against `off` for accuracy.
     pub digest: Option<String>,
+    /// Ordered digest of returned texts. Synthetic facts have a unique word that survives purge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
+    /// Cache source reported by BAiD. Direct reads have no cache source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheSource>,
+}
+
+/// The source of a successful cache-only recall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheSource {
+    /// BAiD served the complete reply from RAM.
+    Hit,
+    /// BAiD reported a miss, including callers joining a shared load.
+    Miss,
+}
+
+/// Cache sources reported in successful HTTP recalls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheCounts {
+    /// Answers served from cache.
+    pub hits: u64,
+    /// Answers classified as misses by BAiD.
+    pub misses: u64,
 }
 
 /// Per-task distribution: median, 95th percentile and mean.
@@ -86,6 +110,21 @@ pub struct Latency {
     pub p99: u64,
 }
 
+/// Calls observed at the boundary used for this replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Calls {
+    /// Calls issued directly to the adapter.
+    BackendCalls(Dist),
+    /// Requests issued to the BAiD HTTP API.
+    HttpCalls(Dist),
+}
+impl Default for Calls {
+    fn default() -> Self {
+        Self::BackendCalls(Dist::default())
+    }
+}
+
 /// One run, summarised.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSummary {
@@ -105,8 +144,12 @@ pub struct RunSummary {
     pub recall_wait_us: Dist,
     /// Tokens returned per task.
     pub tokens: Dist,
-    /// Backend calls per task.
-    pub backend_calls: Dist,
+    /// Calls per task at the observed boundary.
+    #[serde(flatten)]
+    pub calls: Calls,
+    /// Successful HTTP recalls, grouped by cache source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_recalls: Option<CacheCounts>,
     /// Errors per task.
     pub errors_per_task: Dist,
     /// Recall latency, µs.
@@ -139,6 +182,11 @@ fn latency(mut v: Vec<u64>) -> Latency {
 
 /// Summarises one run's steps (in any order).
 pub fn summarise(run: u32, steps: &[StepOut]) -> RunSummary {
+    summarise_for("off", run, steps)
+}
+
+/// Computes the distributions at the observation boundary of the given replay mode.
+pub fn summarise_for(mode: &str, run: u32, steps: &[StepOut]) -> RunSummary {
     use std::collections::BTreeMap;
     #[derive(Default)]
     struct Task {
@@ -152,6 +200,7 @@ pub fn summarise(run: u32, steps: &[StepOut]) -> RunSummary {
     let (mut recall_lat, mut remember_lat) = (Vec::new(), Vec::new());
     let mut s = RunSummary {
         run,
+        cache_recalls: (mode == "cache-only").then(CacheCounts::default),
         ..RunSummary::default()
     };
     for st in steps.iter().filter(|st| st.run == run) {
@@ -166,6 +215,13 @@ pub fn summarise(run: u32, steps: &[StepOut]) -> RunSummary {
         match st.kind {
             StepKind::Recall => {
                 s.recalls += 1;
+                if let Some(counts) = &mut s.cache_recalls {
+                    match st.cache {
+                        Some(CacheSource::Hit) => counts.hits += 1,
+                        Some(CacheSource::Miss) => counts.misses += 1,
+                        None => {}
+                    }
+                }
                 t.recall_wait += st.latency_us;
                 recall_lat.push(st.latency_us);
             }
@@ -182,7 +238,12 @@ pub fn summarise(run: u32, steps: &[StepOut]) -> RunSummary {
     s.memory_wait_us = dist(col(|t| t.wait));
     s.recall_wait_us = dist(col(|t| t.recall_wait));
     s.tokens = dist(col(|t| t.tokens));
-    s.backend_calls = dist(col(|t| t.calls));
+    let calls = dist(col(|t| t.calls));
+    s.calls = if mode == "cache-only" {
+        Calls::HttpCalls(calls)
+    } else {
+        Calls::BackendCalls(calls)
+    };
     s.errors_per_task = dist(col(|t| t.errors));
     s.recall_latency_us = latency(recall_lat);
     s.remember_latency_us = latency(remember_lat);
@@ -209,6 +270,14 @@ pub struct SpreadRow {
 /// The headline metrics over the measured runs (G31: median, min, max and every run).
 pub fn spread(runs: &[RunSummary]) -> Vec<SpreadRow> {
     type Get = fn(&RunSummary) -> u64;
+    let call_metric = if runs
+        .first()
+        .is_some_and(|r| matches!(r.calls, Calls::HttpCalls(_)))
+    {
+        "HTTP calls per task, mean"
+    } else {
+        "backend calls per task, mean"
+    };
     let metrics: [(&str, &str, Get); 17] = [
         ("memory wait per task, p50", "us", |r| r.memory_wait_us.p50),
         ("memory wait per task, p95", "us", |r| r.memory_wait_us.p95),
@@ -229,8 +298,8 @@ pub fn spread(runs: &[RunSummary]) -> Vec<SpreadRow> {
         ("remember latency, p50", "us", |r| r.remember_latency_us.p50),
         ("remember latency, p95", "us", |r| r.remember_latency_us.p95),
         ("remember latency, p99", "us", |r| r.remember_latency_us.p99),
-        ("backend calls per task, mean", "calls", |r| {
-            r.backend_calls.mean
+        (call_metric, "calls", |r| match r.calls {
+            Calls::BackendCalls(c) | Calls::HttpCalls(c) => c.mean,
         }),
         ("errors (all tasks)", "count", |r| r.errors),
     ];
@@ -366,21 +435,31 @@ pub fn assumptions(
     time_scale_permille: u64,
     max_concurrent: u32,
 ) -> Vec<String> {
-    let mut v = vec![
-        format!(
-            "Mode `{mode}`: the agent calls the backend itself, through the adapters and \
+    let cached = mode == "cache-only";
+    vec![
+        if cached {
+            "Cache-only requests use the public recall and remember APIs over loopback HTTP. Prefetch, the stale-write guard and stale-if-error are disabled.".into()
+        } else {
+            format!(
+                "Mode `{mode}`: the agent calls the backend itself, through the adapters and \
              `Resilient` with BAiD's defaults, sending exactly the query BAiD sends on a miss \
              (`RecallRequest::backend_query`). BAiD is not involved."
-        ),
+            )
+        },
         if warmup {
             "Backend caches are warm: one full pass of the trace ran first and was discarded."
                 .into()
         } else {
             "The replay skipped the warm-up pass.".into()
         },
-        "BAiD's cache is not involved in mode `off`; in later modes it is cold at the start \
+        if cached {
+            "A fresh BAiD process starts each pass with an empty RAM cache and idempotency table."
+                .into()
+        } else {
+            "BAiD's cache is not involved in mode `off`; in later modes it is cold at the start \
          of every run."
-            .into(),
+                .into()
+        },
         "Before every run the trace's own writes were purged and each tenant's memory and \
          entity counts were checked against the dataset (G32)."
             .into(),
@@ -396,17 +475,17 @@ pub fn assumptions(
                 fmt_permille(time_scale_permille)
             )
         },
-        "Tokens are `baid_core::estimate_tokens` (UTF-8 bytes / 4, rounded up) of every item \
+        if cached {
+            "Tokens are the packed token counts returned by BAiD. Calls count HTTP requests issued by the replay client. Concurrent misses can share a backend load.".into()
+        } else {
+            "Tokens are `baid_core::estimate_tokens` (UTF-8 bytes / 4, rounded up) of every item \
          returned, with no packing (G33). T29 moves to exact tiktoken counts."
-            .into(),
+                .into()
+        },
         "Percentiles are nearest-rank over integer microseconds; `memharness report --check` \
          recomputes this report from the raw files."
             .into(),
-    ];
-    if mode != "off" {
-        v[0] = format!("Mode `{mode}`.");
-    }
-    v
+    ]
 }
 
 /// Writes steps as JSONL.
@@ -450,6 +529,11 @@ pub fn write_report(dir: &Path, stem: &str, r: &Report) -> io::Result<(PathBuf, 
 /// Recomputes the run summaries and the spread of `r` from its raw files (paths relative
 /// to `root`). `Err` names the first difference.
 pub fn check_against_raw(r: &Report, root: &Path) -> Result<(), String> {
+    checked_steps(r, root).map(drop)
+}
+
+/// Loads the raw rows once and verifies the report against those exact rows.
+pub fn checked_steps(r: &Report, root: &Path) -> Result<Vec<StepOut>, String> {
     if r.header.format != REPORT_FORMAT
         || r.header.runs == 0
         || r.header.warmup != r.warmup.is_some()
@@ -464,25 +548,36 @@ pub fn check_against_raw(r: &Report, root: &Path) -> Result<(), String> {
         }
         steps.extend(read_raw(&root.join(path)).map_err(|e| format!("{p}: {e}"))?);
     }
+    if r.header.mode == "cache-only"
+        && steps.iter().any(|s| {
+            let successful_recall = s.kind == StepKind::Recall && s.error.is_none();
+            successful_recall != s.cache.is_some()
+                || (successful_recall && (s.digest.is_none() || s.content_digest.is_none()))
+        })
+    {
+        return Err("invalid cache source or digest on a cache-only step".into());
+    }
     let first = u32::from(!r.header.warmup);
     let seen: std::collections::BTreeSet<_> = steps.iter().map(|step| step.run).collect();
     if !seen.iter().copied().eq(first..=r.header.runs) {
         return Err("raw output is missing a run or includes an unexpected run".into());
     }
     if let Some(w) = &r.warmup {
-        let again = summarise(0, &steps);
+        let again = summarise_for(&r.header.mode, 0, &steps);
         if &again != w {
             return Err(format!("warm-up differs: report {w:?}, raw {again:?}"));
         }
     }
-    let runs: Vec<RunSummary> = (1..=r.header.runs).map(|n| summarise(n, &steps)).collect();
+    let runs: Vec<RunSummary> = (1..=r.header.runs)
+        .map(|n| summarise_for(&r.header.mode, n, &steps))
+        .collect();
     if runs != r.runs {
         return Err("run summaries differ from the raw output".into());
     }
     if spread(&runs) != r.spread {
         return Err("the spread differs from the raw output".into());
     }
-    Ok(())
+    Ok(steps)
 }
 
 fn fmt_unit(v: u64, unit: &str) -> String {
@@ -585,6 +680,15 @@ pub fn markdown(r: &Report) -> String {
         )
     {
         line(format!("| {k} | {v} |"));
+    }
+    if h.mode == "cache-only" {
+        line("\n## Cache responses\n".into());
+        line("| measured run | hits | misses |\n|---|---|---|".into());
+        for run in &r.runs {
+            if let Some(c) = run.cache_recalls {
+                line(format!("| {} | {} | {} |", run.run, c.hits, c.misses));
+            }
+        }
     }
     let q = &h.realised;
     line("\n## Realised locality (measured on the trace)\n".into());
@@ -698,6 +802,8 @@ mod tests {
             calls: 1,
             error: None,
             digest: None,
+            content_digest: None,
+            cache: None,
         }
     }
 

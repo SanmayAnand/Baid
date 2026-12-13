@@ -97,3 +97,46 @@ On Apple Silicon macOS, all four `small` profiles completed an accelerated smoke
 Neo4j 5.26.0 with 3,114 steps each and zero failed calls. A `tiny` high-locality trace also
 completed a warm-up and three measured passes on Neo4j and SeaweedFS 3.97. The Rust report
 command and the Lean check agreed with the raw results in every case.
+
+## T20 cache-only replay
+
+Build both executables together. Use the same loaded dataset, backend and replay flags as
+the direct run. Each pass starts a new BAiD process on loopback with a cold RAM cache.
+The harness authenticates as the trace tenant and calls the public recall and remember
+endpoints. It disables prefetch, stale-if-error and the write guard. Cleanup and store count
+checks use the same adapter and trace prefix as the direct replay.
+
+```sh
+cargo build --release -p server --bin baid -p memharness --bin memharness
+bench=target/release/memharness
+for profile in uniform low medium high; do
+  name="small-s42-v1.$profile-s1-v1"
+  for mode in off cache-only; do
+    "$bench" replay --mode "$mode" --dataset bench/datasets/small-s42-v1 \
+      --trace "bench/traces/$name" --target bolt --backend-version 5.26.0
+    report="bench/reports/$name-$mode-bolt.json"
+    "$bench" report --root bench --check "$report" > /dev/null
+    lean --run crates/memharness/tests/lean/ReplayReport.lean bench "$report"
+  done
+  off="bench/reports/$name-off-bolt.json"
+  cached="bench/reports/$name-cache-only-bolt.json"
+  comparison="bench/reports/$name-comparison-bolt.json"
+  "$bench" compare --off "$off" --cache-only "$cached" --root bench > "$comparison"
+  lean --run crates/memharness/tests/lean/CacheComparison.lean bench "$off" bench "$cached" "$comparison"
+done
+```
+
+Set the same `BAID_LOAD_*` connection variables used by `load`. Record the installed
+backend version and settings for both modes. Use `--baid-bin` for an executable outside the
+harness directory. Keep each trace on the same loaded store across modes so seeded facts
+keep their storage IDs. The reports include the BAiD executable hash and cold-cache settings.
+
+The comparison pairs measured steps by run, session and step. Each run shows memory wait
+per task in microseconds (p50, p95 and mean), total errors in each mode, and hits and misses
+reported by successful HTTP recalls. Ordered ID agreement uses recalls that succeeded in
+both modes. Ordered text agreement uses the subset with a text digest on both sides.
+Older T19 reports support ID agreement only. Purging and recreating a trace write can assign
+a new ID to the same text. Packing and concurrent writes can also change the delivered list.
+These numbers measure what the agent received. A mismatch needs inspection before it can
+be attributed to cache invalidation. HTTP request counts include hits and concurrent
+requests that share a backend load.

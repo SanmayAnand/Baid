@@ -1,0 +1,112 @@
+//! Exercise the actual CLI against a local Bolt backend. Set BAID_TEST_REPLAY_BIN to
+//! the BAiD executable and BAID_TEST_NEO4J_URL to a test database to enable this test.
+use std::path::Path;
+use std::process::{Command, Output};
+
+use memharness::datagen::{write_dataset, Scale};
+use memharness::dataset::Dataset;
+use memharness::tracegen::{write_trace, HIGH};
+use serde_json::Value;
+
+fn exec(cmd: &mut Command) -> Output {
+    let out = cmd.output().expect("launch memharness");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
+    let (Ok(bin), Ok(url)) = (
+        std::env::var("BAID_TEST_REPLAY_BIN"),
+        std::env::var("BAID_TEST_NEO4J_URL"),
+    ) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (ds, _) = write_dataset(root, Scale::Tiny, 2020).unwrap();
+    let (trace, manifest) = write_trace(root, &Dataset::open(&ds).unwrap(), &HIGH, 1).unwrap();
+    let cli = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_memharness"));
+        c.env("BAID_LOAD_NEO4J_URL", &url).env(
+            "BAID_LOAD_NEO4J_PASSWORD",
+            std::env::var("BAID_TEST_NEO4J_PASSWORD")
+                .unwrap_or_else(|_| "baid-dev-password".into()),
+        );
+        c
+    };
+    exec(
+        cli()
+            .args(["load", "--target", "bolt", "--dataset"])
+            .arg(&ds),
+    );
+    let report = |mode| {
+        root.join("reports")
+            .join(format!("{}-{mode}-bolt.json", manifest.name))
+    };
+    for mode in ["off", "cache-only"] {
+        let mut cmd = cli();
+        cmd.args([
+            "replay",
+            "--target",
+            "bolt",
+            "--runs",
+            "2",
+            "--time-scale",
+            "0.005",
+            "--mode",
+            mode,
+        ])
+        .arg("--dataset")
+        .arg(&ds)
+        .arg("--trace")
+        .arg(&trace)
+        .arg("--out")
+        .arg(root);
+        if mode == "cache-only" {
+            cmd.arg("--baid-bin").arg(Path::new(&bin));
+        }
+        exec(&mut cmd);
+        exec(
+            cli()
+                .arg("report")
+                .arg("--root")
+                .arg(root)
+                .arg("--check")
+                .arg(report(mode)),
+        );
+    }
+    let compare = || {
+        let mut cmd = cli();
+        cmd.arg("compare")
+            .arg("--off")
+            .arg(report("off"))
+            .arg("--cache-only")
+            .arg(report("cache-only"))
+            .arg("--root")
+            .arg(root);
+        cmd
+    };
+    let counts: Value = serde_json::from_slice(&exec(&mut compare()).stdout).unwrap();
+    let runs = counts["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    for r in runs {
+        assert_eq!(r["successful_pairs"], manifest.counts.recalls);
+        assert_eq!(r["comparable_text_pairs"], manifest.counts.recalls);
+        assert_eq!(
+            r["cache_hits"].as_u64().unwrap() + r["cache_misses"].as_u64().unwrap(),
+            manifest.counts.recalls
+        );
+        assert_eq!(r["cache_errors"], 0);
+        assert_eq!(r["off_errors"], 0);
+    }
+    let path = report("off");
+    let mut changed: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    changed["header"]["trace"]["blake3"] = "another trace".into();
+    std::fs::write(path, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(!compare().output().unwrap().status.success());
+}
