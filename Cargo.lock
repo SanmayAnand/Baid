@@ -2828,6 +2828,7 @@ dependencies = [
  "neo4rs",
  "pack",
  "proptest",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",
