@@ -125,6 +125,93 @@ backend, 2026-12-11. The audit log matched the stale-write and refusal totals in
 Corrected protect-mode runs on Neo4j 5.26.0 also counted zero lost updates. The 5-agent
 run applied 100 writes; the 50-agent run applied 470 and 30 gave up after retries.
 
+## What the guard costs
+
+`examples/guard_overhead.rs` (plan task P4) measures the time the guard adds to each call
+and the memory it keeps per session. Each run starts three BAiDs, with `guard = off`,
+`shadow` and `protect`, and three teams replay the same seeded workload against them at the
+same time, so whatever else the machine does falls on every mode alike. "Added" is a mode's
+percentile minus `off`'s in the same run. It measures two ways: **in process** (the engine
+called directly: the work BAiD itself does) and **over HTTP** (a real BAiD on loopback: what
+an agent on the same host sees).
+
+```bash
+cargo run --release -p server --example guard_overhead                          # 5 agents, memory
+cargo run --release -p server --example guard_overhead -- --agents 50 --rounds 40
+cargo run --release -p server --example guard_overhead -- --path proxy --via http --backend bolt
+```
+
+The workload: each agent picks one of 1,000 entities, reads it, thinks 1 to 10 ms, then
+writes it. **Proxy** agents `recall` and `remember` through BAiD. **Wrapper** agents (ADR-014)
+keep memory in their own store and call `ledger/reads` before a read, then `ledger/check`
+(reserving) and `ledger/writes` around a 2 ms store write; their "write" is the two calls
+together. Without the guard a wrapper makes none of these calls, so all their time is added.
+Refused writes are retried and left out of the write percentiles.
+
+Measured 2026-12-14 on a Windows 11 laptop (Intel i5-1235U, 12 threads, 16 GB), release
+build; agents, BAiDs and Neo4j 5.26 (Docker) on the one machine. Memory backend, five runs
+each; ranges are across runs, in µs.
+
+**Proxy path, added per call (p50 / p99):**
+
+| Agents | Call | `off` p50 | In process, shadow | In process, protect | HTTP, shadow | HTTP, protect |
+| --- | --- | --- | --- | --- | --- | --- |
+| 5 | recall | 87 to 120 (HTTP 810 to 940) | -7 to 0 / -34 to 120 | -1 to 4 / 46 to 700 | -46 to -1 / -150 to 180 | -26 to -12 / -470 to 160 |
+| 5 | remember | 47 to 58 (HTTP 1,070 to 1,280) | 20 to 33 / 44 to 3,350 | 25 to 35 / -1 to 2,320 | 25 to 66 / -110 to 120 | 13 to 110 / -81 to 330 |
+| 50 | recall | 190 to 210 (HTTP 960 to 1,170) | -10 to -4 / -92 to 130 | -6 to 7 / -7 to 260 | -32 to 16 / ±5,000 | -19 to 39 / ±10,000 |
+| 50 | remember | 160 to 180 (HTTP 880 to 1,030) | -52 to -17 / -850 to -370 | -22 to 2 / -490 to 250 | -44 to 6 / -1,270 to 590 | -23 to 68 / -1,740 to 2,670 |
+
+**Wrapper path, per call (p50 / p99).** Every call is added; the "guard" columns are the part
+that is the guard's own work (the difference from `off`):
+
+| Agents | Call | `off`, in process | `off`, HTTP | Guard, in process (shadow; protect) | Guard, HTTP (shadow; protect) |
+| --- | --- | --- | --- | --- | --- |
+| 5 | read | 6 / 24 to 96 | 570 to 620 / 1,420 to 1,560 | 0 / 25 to 120; 0 to 1 / 69 to 110 | -17 to 20; -18 to 2 |
+| 5 | write | 19 to 20 / 61 to 89 | 1,930 to 2,230 / 3,640 to 3,860 | 46 to 50 / 170 to 210; 45 to 51 / 160 to 210 | 45 to 160; 51 to 170 |
+| 50 | read | 4 to 5 / 64 to 190 | 1,260 to 1,780 / 8,590 to 13,880 | 1 to 2 / 370 to 630; 2 / 370 to 490 | -100 to 26; -81 to 3 |
+| 50 | write | 13 to 16 / 54 to 80 | 2,680 to 3,850 / 12,480 to 15,520 | 48 to 93 / 750 to 930; 48 to 72 / 580 to 860 | -14 to 140; -84 to 220 |
+
+**On Neo4j** (proxy over HTTP, 5 agents, five runs): `recall` p50 15.2 to 16.4 ms, the guard
+adding -0.25 to 0.09 ms; `remember` p50 62.7 to 80.2 ms, shadow adding 0.0 to 1.3 ms and
+protect -0.5 to 1.4 ms; at p99 every mode was within ±15 ms of `off`. With 50 agents, three
+teams of 50 saturated Neo4j on the laptop (`remember` p50 0.14 to 0.5 s), and the modes'
+differences went both ways by milliseconds. Neo4j's own latency moved more than any of
+this: `remember` p50 was 10 to 13 ms in a first session and 63 to 80 ms an hour later, with
+71,000 memories stored.
+
+**Memory**, counted by an allocator wrapper (bytes asked of the allocator; its own overhead
+comes on top). Ids like `agent-0001` and `customer-000123`:
+
+| What | Bytes |
+| --- | --- |
+| A session, guard off (session table only) | 127 |
+| A session, guard on, having seen 1 / 10 / 100 entities | 412 / 994 / 6,675 |
+| A session having seen 1,000 entities | 83,476 |
+| A session at the cap of 4,096 entities seen (most it can hold) | 336,157 |
+| Each entity written, once per tenant (who wrote it last) | 191 |
+
+How to read them:
+
+- **In the proxy path the guard costs about 20 to 35 µs per `remember`** in process and
+  25 to 110 µs at the median over HTTP, and nothing measurable on `recall`. Next to a Neo4j
+  write (tens of ms) that is under 1%, below run-to-run noise.
+- **With 50 agents, proxy writes were not measurably slower with the guard**: the median
+  moved by -52 to 68 µs, and in process the p99 was lower in shadow in every run. Not
+  investigated.
+- **A wrapper pays for its round trips**: about 0.6 ms per read and 2 ms per write (two
+  calls) at the median on this laptop's loopback, more under load. The guard's own work
+  inside those is about 50 µs per write. Back to back, without think time, it is 7 to 16 µs
+  per check: the rest is the same work running with cold caches after the agent's pause.
+- **The in-process tail at 50 agents** (p99 of a wrapper write 0.6 to 0.9 ms over `off`)
+  is most likely waiting for the tenant's ledger lock. A read report takes it in every
+  mode; with the guard on, reserving checks and write reports take it too, so the three
+  queue behind each other. Over HTTP it disappears into loopback's own tail (p99 8 to
+  15 ms here).
+- **Memory grows with what a session has seen**: about 300 bytes per session plus 65 to 85
+  per entity, and at most about 330 KB per session, since a session records at most 4,096
+  entities. 50 agents that have each seen 100 entities hold about 330 KB. Ending a session
+  frees its share.
+
 ## Explore it in Neo4j Browser
 
 Open <http://localhost:7474> (user `neo4j`). The demo prints the run id; replace `RUN`:

@@ -52,6 +52,7 @@ figment = { workspace = true, features = ["toml", "env", "test"] }
 tower = { workspace = true, features = ["util"] }
 neo4rs.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+reqwest = { workspace = true, features = ["json"] }
 
 [lints]
 workspace = true

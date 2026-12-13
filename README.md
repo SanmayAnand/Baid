@@ -33,7 +33,11 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > MCP clients get the same memory through `baid mcp`, a stdio server with `recall` and
 > `remember` tools that tells the model when a write was stale (ADR-019).
 >
-> Next: the overhead benchmark, then prefetch and ranked packing. See the
+> What the guard costs: about 20 to 35 µs per `remember` in process, nothing measurable on
+> `recall`; a session keeps about 300 bytes plus 65 to 85 per entity it has seen
+> ([measurements](docs/demo-neo4j.md#what-the-guard-costs)).
+>
+> Next: "why" and "undo" (design), then prefetch and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
@@ -208,7 +212,7 @@ crates/
   exec/         single-flight loads (the prefetch executor comes here)
   pack/         trim to a token budget (ranking and dedupe planned)
   predict/      next-recall predictors (planned)
-  server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs
+  server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
   mcp/          MCP server: the recall and remember tools, served by `baid mcp` over stdio
   telemetry/    planned: tracing and OTLP export
@@ -242,6 +246,9 @@ cargo run -p server --example guard_demo -- --mode off
 cargo run -p server --example guard_demo -- --mode shadow
 cargo run -p server --example guard_demo -- --mode protect
 cargo run -p server --example guard_demo -- --mode protect --audit-dir target/audit  # + audit log check
+
+# what the guard costs: time added per call (in process and over HTTP), memory per session
+cargo run --release -p server --example guard_overhead
 
 # run the server against a config (each tenant's API key comes from its api_key_env)
 cargo run -p server -- -c baid.toml check-config
