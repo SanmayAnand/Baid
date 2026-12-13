@@ -1,5 +1,5 @@
-//! Exercise the actual CLI against a local Bolt backend. Set BAID_TEST_REPLAY_BIN to
-//! the BAiD executable and BAID_TEST_NEO4J_URL to a test database to enable this test.
+//! Exercise the actual CLI against a local Bolt backend. `just test-live` builds the
+//! sibling BAiD executable and supplies BAID_TEST_NEO4J_URL.
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -20,12 +20,15 @@ fn exec(cmd: &mut Command) -> Output {
 
 #[test]
 fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
-    let (Ok(bin), Ok(url)) = (
-        std::env::var("BAID_TEST_REPLAY_BIN"),
-        std::env::var("BAID_TEST_NEO4J_URL"),
-    ) else {
+    let Ok(url) = std::env::var("BAID_TEST_NEO4J_URL") else {
         return;
     };
+    let bin = std::env::var_os("BAID_TEST_REPLAY_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_BIN_EXE_memharness"))
+                .with_file_name(format!("baid{}", std::env::consts::EXE_SUFFIX))
+        });
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let (ds, _) = write_dataset(root, Scale::Tiny, 2020).unwrap();
@@ -56,6 +59,8 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
             "bolt",
             "--runs",
             "2",
+            "--max-concurrent",
+            "1",
             "--time-scale",
             "0.005",
             "--mode",
@@ -68,7 +73,7 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
         .arg("--out")
         .arg(root);
         if mode == "cache-only" {
-            cmd.arg("--baid-bin").arg(Path::new(&bin));
+            cmd.arg("--baid-bin").arg(&bin);
         }
         exec(&mut cmd);
         exec(
@@ -78,6 +83,22 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
                 .arg(root)
                 .arg("--check")
                 .arg(report(mode)),
+        );
+    }
+    let cached_report: memharness::report::Report =
+        serde_json::from_slice(&std::fs::read(report("cache-only")).unwrap()).unwrap();
+    for relative in cached_report.header.raw {
+        let rows = memharness::report::read_raw(&root.join(relative)).unwrap();
+        let first = rows.iter().min_by_key(|row| row.offset_us).unwrap();
+        assert_eq!(
+            first.cache,
+            Some(memharness::report::CacheSource::Miss),
+            "each pass starts cold"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.cache == Some(memharness::report::CacheSource::Hit)),
+            "repeated recall served from cache"
         );
     }
     let compare = || {
