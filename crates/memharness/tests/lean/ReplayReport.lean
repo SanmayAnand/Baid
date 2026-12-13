@@ -13,6 +13,8 @@ structure Steps where
   tasks : HashMap Nat Totals := {}
   recalls : Array Nat := #[]
   remembers : Array Nat := #[]
+  hits : Nat := 0
+  misses : Nat := 0
 
 def addStep (run : Nat) (result : Steps) (raw : Json) : Except String Steps := do
   let n ← raw.getObjValAs? Nat "run"
@@ -32,7 +34,10 @@ def addStep (run : Nat) (result : Steps) (raw : Json) : Except String Steps := d
     calls := old.calls + calls
     errors := old.errors + (if error.isSome then 1 else 0)
   }
+  let source := (raw.getObjValAs? String "cache").toOption
   pure {
+    hits := result.hits + (if source == some "hit" then 1 else 0)
+    misses := result.misses + (if source == some "miss" then 1 else 0)
     tasks := result.tasks.insert session next
     recalls := if kind == "recall" then result.recalls.push time else result.recalls
     remembers := if kind == "remember" then result.remembers.push time else result.remembers
@@ -75,7 +80,12 @@ def checkRun (summary : Json) (raw : List String) : Except String Unit := do
   checkDist summary "memory_wait_us" (tasks.map (·.wait))
   checkDist summary "recall_wait_us" (tasks.map (·.recallWait))
   checkDist summary "tokens" (tasks.map (·.tokens))
-  checkDist summary "backend_calls" (tasks.map (·.calls))
+  let callsKey := if (summary.getObjVal? "http_calls").isOk then "http_calls" else "backend_calls"
+  if callsKey == "http_calls" then
+    let cache ← summary.getObjVal? "cache_recalls"
+    checkValue cache "hits" result.hits
+    checkValue cache "misses" result.misses
+  checkDist summary callsKey (tasks.map (·.calls))
   checkDist summary "errors_per_task" (tasks.map (·.errors))
   checkLatency summary "recall_latency_us" result.recalls
   checkLatency summary "remember_latency_us" result.remembers

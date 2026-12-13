@@ -90,7 +90,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 ### Phase 3: measuring stick (memharness) (track A in `docs/guard-build-plan.md`)
 - [x] **T18** Datagen and the Neo4j/S3 loaders (`just load`; G26-G28). `memharness datagen`: accounts with people, projects and tickets, power-law hubs (products, teams), letters-only unique words; SplitMix64 with integer-only sampling, `tiny` hash pinned. `memharness load`: through the adapters and `Resilient`, idempotency keys, refuses on a manifest mismatch or a running local BAiD; `--verify` reports what it checked. Manifests for small, medium and large in `bench/datasets/` (see `bench/README.md` for rates). Tests: `crates/memharness/tests/{datagen,load,live}.rs` and unit tests; 16 mutations, all caught. Found G29.
 - [~] **T19** Tracegen with think time (four locality profiles, G30); replay mode `off` with a discarded warm-up and 3 measured runs (G31); purge between runs (G32); report (memory wait, tokens per task, spread). CLI and report verification implemented; publication-quality baselines pending.
-- [ ] **T20** Replay mode `cache-only`.
+- [x] **T20** Replay mode `cache-only` with per-run memory wait and ordered recall agreement against `off`.
 
 ### Phase 4: prefetch (track A)
 - [~] **T21** Telemetry: metrics, Prometheus `/metrics`, tracing, OTLP feature. `/metrics` on the admin listener is done (C3, #28); tracing and OTLP remain.

@@ -1673,13 +1673,17 @@ dependencies = [
  "blake3",
  "clap",
  "futures",
+ "getrandom 0.4.3",
  "neo4rs",
  "object_store",
+ "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "toml 1.2.1+spec-1.1.0",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 //! `memharness`: benchmark harness. See the library docs; `just load` runs datagen and load.
 
+mod cache_only;
+mod compare;
 mod replay_cli;
 
 use std::net::SocketAddr;
@@ -51,6 +53,8 @@ enum Cmd {
     Load(Box<LoadArgs>),
     /// Replay a trace against a backend: warm-up, then measured runs, purging between runs.
     Replay(Box<ReplayArgs>),
+    /// Compare memory wait and ordered recall agreement of matched replay reports.
+    Compare(compare::Args),
     /// Check a replay report against its raw output and re-render its Markdown.
     Report {
         /// The report's JSON file.
@@ -263,6 +267,7 @@ async fn run(cli: Cli) -> anyhow::Result<bool> {
         }
         Cmd::Load(args) => load_cmd(*args).await,
         Cmd::Replay(args) => replay_cmd(*args).await,
+        Cmd::Compare(a) => compare::run(a),
         Cmd::Report { check, root } => report_cmd(&check, &root),
         Cmd::Tracegen { sel, args } => tracegen_cmd(&sel, &args),
     }
