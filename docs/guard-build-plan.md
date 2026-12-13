@@ -91,7 +91,7 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 | R3b | Open the G29 PR upstream (a), size explained | owner's git | R1 | merged upstream | S | [x] #20 |
 | R4 | Land #15/#16/#17 | — | — | merged | S | [x] merged 2026-11-28 |
 | R5 | Run the Neo4j stale-write demo live on the fixed adapter; record results | `docs/demo-neo4j.md` | R4 | bolt rows come from a real run | S | [x] **Done (2026-12-10):** live on Neo4j 5.26, 5 and 50 agents, each mode: protect lost 0 in every run (in memory too); waiting on pending refusals (the SDK's rule, now in the demo; `--retry-at-once` for the old behaviour) cut give-ups from ~290 to 17 of 500, but its wait-to-expiry step made some runs take 30 s longer; the Neo4j audit edges record whose change was missed |
-| R6 | Remove unused workspace dependencies (CI warnings) | `Cargo.toml` | R4 | no `unused workspace dependency` warnings | S | [ ] |
+| R6 | Remove unused workspace dependencies (CI warnings) | `Cargo.toml` | R4 | no `unused workspace dependency` warnings | S | [x] **Done (2026-12-13):** 11 entries removed (9 external, plus the `predict` and `telemetry` path entries; both crates stay members); each comes back with the crate that first uses it |
 
 ### D: direction and docs
 
