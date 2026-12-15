@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::failopen::Counters;
+use crate::history::WriteRecord;
 
 /// Events a process holds in memory waiting for the writer; past this they are dropped.
 pub const QUEUE_CAPACITY: usize = 65_536;
@@ -56,6 +57,9 @@ pub enum WritePath {
     Check,
     /// A store wrapper's `/v1/ledger/writes`: only unchecked entities are known there.
     Report,
+    /// A write's history record (ADR-020), only with `[audit] writes`. Not a finding: the
+    /// report skips these lines.
+    Write,
 }
 
 /// What happened to the write.
@@ -171,15 +175,20 @@ impl Event {
 
 /// `2026-12-10T14:03:07.412Z`.
 fn ser_at<S: serde::Serializer>(at: &OffsetDateTime, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&fmt_at(*at))
+}
+
+/// `2026-12-10T14:03:07.412Z`: UTC, to the millisecond.
+pub fn fmt_at(at: OffsetDateTime) -> String {
     let at = at.to_offset(time::UtcOffset::UTC);
-    s.serialize_str(&format!(
+    format!(
         "{}T{:02}:{:02}:{:02}.{:03}Z",
         day_name(at.date()),
         at.hour(),
         at.minute(),
         at.second(),
         at.millisecond()
-    ))
+    )
 }
 
 /// `2026-12-10`: a day file's name without `.jsonl`.
@@ -216,13 +225,35 @@ fn file_day(name: &str) -> Option<Date> {
 
 struct Entry {
     tenant: TenantId,
-    event: Event,
+    line: Line,
+}
+
+/// What a queued line holds.
+enum Line {
+    /// A finding (or refusal).
+    Event(Event),
+    /// A write's history record, already as JSON (`"path":"write"`).
+    Write {
+        at: OffsetDateTime,
+        json: serde_json::Value,
+    },
+}
+
+impl Line {
+    fn at(&self) -> OffsetDateTime {
+        match self {
+            Line::Event(e) => e.at,
+            Line::Write { at, .. } => *at,
+        }
+    }
 }
 
 /// The request side of the audit log: cheap to clone, and a no-op when the log is off.
 #[derive(Clone, Default)]
 pub struct AuditLog {
     tx: Option<mpsc::Sender<Entry>>,
+    /// Also log every write's history record (`[audit] writes`).
+    writes: bool,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -241,7 +272,8 @@ impl AuditLog {
             return Ok((AuditLog::default(), None));
         };
         fs::create_dir_all(dir)?;
-        let (log, writer) = Self::channel(dir.clone(), config.retention_days(), QUEUE_CAPACITY);
+        let (mut log, writer) = Self::channel(dir.clone(), config.retention_days(), QUEUE_CAPACITY);
+        log.writes = config.writes;
         Ok((log, Some(writer)))
     }
 
@@ -258,7 +290,13 @@ impl AuditLog {
                 dropped_logged: AtomicU64::new(0),
             }),
         };
-        (AuditLog { tx: Some(tx) }, writer)
+        (
+            AuditLog {
+                tx: Some(tx),
+                writes: false,
+            },
+            writer,
+        )
     }
 
     /// Whether events are kept.
@@ -266,12 +304,47 @@ impl AuditLog {
         self.tx.is_some()
     }
 
+    /// Also logs every write's history record (`[audit] writes`, ADR-020).
+    #[must_use]
+    pub fn with_writes(mut self, on: bool) -> Self {
+        self.writes = on;
+        self
+    }
+
+    /// Whether every write's history record is logged too.
+    pub fn logs_writes(&self) -> bool {
+        self.tx.is_some() && self.writes
+    }
+
     /// Queues `event` for `tenant`. Never waits: a full queue drops it and counts it.
     pub fn record(&self, tenant: &TenantId, event: Event, counters: &Counters) {
+        self.send(tenant, Line::Event(event), counters);
+    }
+
+    /// Queues a write's history record for `tenant` as a `"path":"write"` line, its own
+    /// path under `via`, if `[audit] writes` is on. Never waits.
+    pub fn record_write(&self, tenant: &TenantId, record: &WriteRecord, counters: &Counters) {
+        if !self.logs_writes() {
+            return;
+        }
+        let mut json = record.json();
+        json["via"] = json["path"].take();
+        json["path"] = serde_json::Value::from("write");
+        self.send(
+            tenant,
+            Line::Write {
+                at: record.at,
+                json,
+            },
+            counters,
+        );
+    }
+
+    fn send(&self, tenant: &TenantId, line: Line, counters: &Counters) {
         let Some(tx) = &self.tx else { return };
         let entry = Entry {
             tenant: tenant.clone(),
-            event,
+            line,
         };
         // Closed only once the writer is gone, after the listeners stopped.
         if tx.try_send(entry).is_err() {
@@ -402,9 +475,13 @@ impl WriterInner {
         let mut groups: BTreeMap<(TenantId, Date), (Vec<u8>, usize)> = BTreeMap::new();
         let mut done = Appended::default();
         for e in batch {
-            let day = e.event.at.to_offset(time::UtcOffset::UTC).date();
+            let day = e.line.at().to_offset(time::UtcOffset::UTC).date();
             let g = groups.entry((e.tenant, day)).or_default();
-            match serde_json::to_writer(&mut g.0, &e.event) {
+            let written = match &e.line {
+                Line::Event(ev) => serde_json::to_writer(&mut g.0, ev),
+                Line::Write { json, .. } => serde_json::to_writer(&mut g.0, json),
+            };
+            match written {
                 Ok(()) => {
                     g.0.push(b'\n');
                     g.1 += 1;

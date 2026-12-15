@@ -135,6 +135,10 @@ async fn metrics_count_stale_writes_made_through_the_api() {
     assert_eq!(value(&text, "baid_stale_writes_refused_total"), 1, "{text}");
     assert_eq!(value(&text, "baid_unchecked_writes_total"), 1, "{text}");
     assert_eq!(value(&text, "baid_unchecked_entities_total"), 1, "{text}");
+    // Three writes applied; the refused one left no record (ADR-020).
+    assert_eq!(value(&text, "baid_history_records"), 3, "{text}");
+    assert!(value(&text, "baid_history_bytes") > 0, "{text}");
+    assert_eq!(value(&text, "baid_history_evictions_total"), 0, "{text}");
 }
 
 #[tokio::test]
@@ -154,9 +158,14 @@ async fn every_sample_has_help_and_type_lines() {
             text.contains(&format!("# HELP {name} ")),
             "no HELP for {name}"
         );
+        let kind = if name.ends_with("_total") {
+            "counter"
+        } else {
+            "gauge"
+        };
         assert!(
-            text.contains(&format!("# TYPE {name} counter")),
-            "no TYPE for {name}"
+            text.contains(&format!("# TYPE {name} {kind}")),
+            "no TYPE {kind} for {name}"
         );
     }
 }

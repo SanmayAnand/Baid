@@ -129,7 +129,8 @@ pub struct Report {
 struct Line {
     path: WritePath,
     session: String,
-    outcome: Outcome,
+    /// Absent only on `write` lines, which the report skips.
+    outcome: Option<Outcome>,
     #[serde(default)]
     stale_writes: Vec<Named>,
     #[serde(default)]
@@ -233,7 +234,12 @@ pub fn build(dir: &Path, tenant: &TenantId, from: Date, to: Date) -> io::Result<
                     continue;
                 }
                 match serde_json::from_slice::<Line>(text) {
-                    Ok(l) => count(&l, &mut counts, &mut entities, &mut sessions),
+                    // A write's history record (`[audit] writes`): not a finding.
+                    Ok(l) if l.path == WritePath::Write => {}
+                    Ok(l) => match l.outcome {
+                        Some(o) => count(&l, o, &mut counts, &mut entities, &mut sessions),
+                        None => report.unreadable_lines += 1,
+                    },
                     Err(_) => report.unreadable_lines += 1,
                 }
             }
@@ -251,19 +257,20 @@ pub fn build(dir: &Path, tenant: &TenantId, from: Date, to: Date) -> io::Result<
 
 fn count(
     l: &Line,
+    outcome: Outcome,
     counts: &mut Counts,
     entities: &mut HashMap<String, Tally>,
     sessions: &mut HashMap<String, Tally>,
 ) {
     counts.events += 1;
-    let refused = u64::from(l.outcome == Outcome::Refused);
+    let refused = u64::from(outcome == Outcome::Refused);
     let has_writes = !l.stale_writes.is_empty();
     let has_reads = !l.stale_reads.is_empty();
     if has_writes {
-        counts.stale_writes.add(l.outcome);
+        counts.stale_writes.add(outcome);
     }
     if has_reads {
-        counts.stale_reads.add(l.outcome);
+        counts.stale_reads.add(outcome);
     }
     if l.path != WritePath::Check && (!l.unchecked.is_empty() || l.named_none) {
         counts.unchecked_writes += 1;
@@ -379,6 +386,21 @@ mod tests {
         assert_eq!(r.total.events, 2);
         assert_eq!(r.total.unchecked_writes, 1);
         assert_eq!(r.total.stale_writes.reported, 1);
+    }
+
+    #[test]
+    fn write_lines_are_skipped_and_a_finding_without_an_outcome_is_unreadable() {
+        let r = report_of(concat!(
+            r#"{"path":"write","via":"remember","session":"s","seq":4,"entities":[{"id":"a","stale":true}]}"#,
+            "\n",
+            r#"{"path":"remember","session":"s","stale_writes":[{"entity":"a"}]}"#,
+            "\n",
+            r#"{"path":"remember","session":"s","outcome":"written","stale_writes":[{"entity":"a"}]}"#,
+            "\n",
+        ));
+        assert_eq!(r.total.events, 1, "only the finding counts");
+        assert_eq!(r.total.stale_writes.written, 1);
+        assert_eq!(r.unreadable_lines, 1);
     }
 
     #[test]

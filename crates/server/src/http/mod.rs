@@ -85,14 +85,19 @@ pub fn admin_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Prometheus scrape endpoint (admin listener only): every counter in text format 0.0.4.
+/// Prometheus scrape endpoint (admin listener only): every counter, and the write history's
+/// gauges, in text format 0.0.4.
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        state.engine.fail_open().counters().prometheus_text(),
+        format!(
+            "{}{}",
+            state.engine.fail_open().counters().prometheus_text(),
+            state.engine.history().prometheus_text()
+        ),
     )
 }
 

@@ -94,6 +94,9 @@ pub struct AuditConfig {
     pub dir: Option<PathBuf>,
     /// How long a day's file is kept: whole days, 1 to 400.
     pub retention: HumanDuration,
+    /// Also append every write's history record (ADR-020) as a `"path":"write"` line, not
+    /// only writes with findings. Off by default: one line per write adds up.
+    pub writes: bool,
 }
 
 /// Longest audit retention, in days.
@@ -112,6 +115,7 @@ impl Default for AuditConfig {
         AuditConfig {
             dir: None,
             retention: HumanDuration::secs(30 * 86_400),
+            writes: false,
         }
     }
 }
@@ -200,7 +204,14 @@ pub struct TenantConfig {
     /// reported nor released. 1s to 10m.
     #[serde(default = "defaults::reservation_ttl")]
     pub reservation_ttl: HumanDuration,
+    /// Most write records this tenant's history keeps in memory (ADR-020); the oldest go
+    /// first. `0` turns the history off. At most [`MAX_HISTORY_RECORDS`].
+    #[serde(default = "defaults::history_max_records")]
+    pub history_max_records: u32,
 }
+
+/// Largest `history_max_records`.
+pub const MAX_HISTORY_RECORDS: u32 = 1_000_000;
 
 /// What BAiD does when a session writes about an entity another session changed after
 /// this session last saw it (ADR-012).
@@ -262,6 +273,9 @@ mod defaults {
     }
     pub fn reservation_ttl() -> HumanDuration {
         HumanDuration::secs(30)
+    }
+    pub fn history_max_records() -> u32 {
+        65_536
     }
     pub fn tokenizer() -> String {
         "cl100k_base".into()
@@ -417,6 +431,11 @@ impl Config {
                     && t.reservation_ttl.get() <= Duration::from_secs(600),
                 format!("{p}.reservation_ttl"),
                 "must be between 1s and 10m",
+            );
+            is.check(
+                t.history_max_records <= MAX_HISTORY_RECORDS,
+                format!("{p}.history_max_records"),
+                "must be 0 to 1000000",
             );
             is.check(
                 t.ram_bytes >= ByteSize::mib(1),
@@ -629,6 +648,24 @@ adapter_url = "s3://memories"
             "tokenizer = \"cl100k_base\"\nreservation_ttl = \"2m\"",
         ));
         assert_eq!(parsed.tenants[0].reservation_ttl, HumanDuration::secs(120));
+    }
+
+    #[test]
+    fn history_max_records_defaults_to_65536_and_is_bounded() {
+        let mut c = parse(EXAMPLE);
+        assert_eq!(c.tenants[0].history_max_records, 65_536);
+        assert!(!c.audit.writes, "write lines are opt-in");
+        for ok in [0, MAX_HISTORY_RECORDS] {
+            c.tenants[0].history_max_records = ok;
+            assert!(fields(&c).is_empty(), "{ok} is in range");
+        }
+        c.tenants[0].history_max_records = MAX_HISTORY_RECORDS + 1;
+        assert_eq!(fields(&c), ["tenants[acme].history_max_records"]);
+        let parsed = parse(&EXAMPLE.replace(
+            "tokenizer = \"cl100k_base\"",
+            "tokenizer = \"cl100k_base\"\nhistory_max_records = 0",
+        ));
+        assert_eq!(parsed.tenants[0].history_max_records, 0);
     }
 
     #[test]
