@@ -12,8 +12,8 @@ use dashmap::DashMap;
 pub mod guard;
 
 pub use guard::{
-    Ending, Expired, Ledger, ReadView, Report, ReservationId, Reserved, Source, StaleWrite,
-    WriteState, ENDED_KEPT_FOR_TTLS, MAX_ENDED_PER_TENANT, MAX_PENDING_PER_TENANT,
+    Before, Ending, EntityView, Expired, Ledger, ReadView, Report, ReservationId, Reserved, Source,
+    StaleWrite, WriteState, ENDED_KEPT_FOR_TTLS, MAX_ENDED_PER_TENANT, MAX_PENDING_PER_TENANT,
     MAX_RESERVATION_ID, MAX_SEEN_PER_SESSION,
 };
 
@@ -149,6 +149,38 @@ impl Sessions {
     ) -> Option<Reserved> {
         self.guard
             .reserve(tenant, session, entities, now, ttl, source, alloc)
+    }
+
+    /// How the ledger stands for `entities` as seen by the session (see [`Ledger::views`]).
+    pub fn views(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+    ) -> Vec<EntityView> {
+        self.guard.views(tenant, session, entities)
+    }
+
+    /// Keeps the ledger's view before a reserved write with its reservation (see
+    /// [`Ledger::keep_before`]).
+    pub fn keep_before(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        before: Before,
+    ) {
+        self.guard.keep_before(tenant, session, id, before);
+    }
+
+    /// The view kept with a pending reservation (see [`Ledger::reserved_before`]).
+    pub fn reserved_before(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+    ) -> Option<Before> {
+        self.guard.reserved_before(tenant, session, id)
     }
 
     /// Ends the session's reservation because its write was reported (see

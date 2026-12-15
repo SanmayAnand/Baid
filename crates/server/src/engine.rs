@@ -45,6 +45,11 @@
 //! - **Audit log** (ADR-016, [`crate::audit`]). With `[audit] dir` set, every write the
 //!   check found something about (stale writes, stale reads, unchecked entities, a refusal)
 //!   is queued as one line for the tenant's day file. Never waits and never fails a request.
+//! - **Write history** (ADR-020, [`crate::history`]). With the guard on, every applied
+//!   write (an acknowledged or possibly applied `remember`, a wrapper's report) leaves one
+//!   record with the ledger's view just before it, up to the tenant's
+//!   `history_max_records`. A reserving wrapper check keeps that view with its reservation
+//!   until the report. Best effort, never in a write's way.
 //! - **Stale-if-error** (G23). When the backend times out, is unavailable or its breaker is
 //!   open, an entry that expired less than the tenant's `stale_if_error` ago may be served,
 //!   marked `stale`. Only the TTL is relaxed: write invalidation, read-your-writes and the
@@ -65,12 +70,13 @@ use dashmap::DashMap;
 use exec::{Role, SingleFlight};
 use futures::FutureExt;
 use invalidate::EntityIndex;
-use session::{Ending, ReadView, Report, ReservationId, Sessions, Source, StaleWrite};
+use session::{Before, Ending, ReadView, Report, ReservationId, Sessions, Source, StaleWrite};
 use tracing::{debug, error, warn};
 
 use crate::audit::{AuditLog, Event, Outcome, WritePath};
 use crate::auth::Tenant;
 use crate::failopen::{fallback_pack, Component, ComponentPolicy, FailOpen, TenantEpochs};
+use crate::history::{History, HistoryPath, WriteRecord};
 use crate::http::error::ApiError;
 
 /// What a recall returns.
@@ -179,6 +185,9 @@ pub struct Checked {
     pub unchecked: Vec<EntityId>,
     /// The write's reservation (ADR-017), when the check was asked to reserve and could.
     pub reservation: Option<Reservation>,
+    /// The ledger's view before the write, for its history record (ADR-020). `None` with
+    /// the guard off, the history off, or a tracker failure.
+    pub before: Option<Before>,
 }
 
 /// A reservation a ledger check made (ADR-017).
@@ -452,6 +461,7 @@ pub struct Engine {
     /// One per tenant, around a reserving check and around a read report (ADR-017).
     ledger_locks: DashMap<TenantId, Arc<Mutex<()>>>,
     audit: AuditLog,
+    history: History,
 }
 
 impl std::fmt::Debug for Engine {
@@ -483,7 +493,13 @@ impl Engine {
             fo: Arc::new(FailOpen::default()),
             ledger_locks: DashMap::new(),
             audit: AuditLog::default(),
+            history: History::new(),
         }
+    }
+
+    /// The write history (ADR-020).
+    pub fn history(&self) -> &History {
+        &self.history
     }
 
     /// Sends events to this audit log (ADR-016). Without it, nothing is logged.
@@ -854,10 +870,19 @@ impl Engine {
                         self.release_reservation(t, session, id, Source::Proxy);
                     }
                 } else {
-                    self.record_write(t, session, &fact.entities, now).await;
+                    let seq = self.record_write(t, session, &fact.entities, now).await;
                     if let Some(id) = &reservation {
                         self.confirm_reservation(t, session, id, Source::Proxy);
                     }
+                    self.keep_history(
+                        t,
+                        session,
+                        seq,
+                        HistoryPath::Remember,
+                        None,
+                        checked.before.clone(),
+                        &[],
+                    );
                     // Treated as written, so logged as written; unchecked entities are
                     // counted only for acknowledged writes, and so left out here.
                     audit_written(&[], false);
@@ -871,7 +896,25 @@ impl Engine {
         entities.extend(ack.entities.iter().cloned());
         entities.sort_unstable();
         entities.dedup();
-        self.record_write(t, session, &entities, now).await;
+        // Entities the backend linked beyond those named were not checked or reserved: their
+        // view is taken now, before the write is recorded.
+        let before = checked.before.clone().map(|mut b| {
+            let extra: Vec<EntityId> = entities
+                .iter()
+                .filter(|e| !fact.entities.contains(e))
+                .cloned()
+                .collect();
+            if !extra.is_empty() {
+                if let Some(v) = self.fo.run(Component::Sessions, || {
+                    self.sessions.views(&t.id, session, &extra)
+                }) {
+                    b.entities.extend(v);
+                    b.entities.sort_by(|x, y| x.entity.cmp(&y.entity));
+                }
+            }
+            b
+        });
+        let seq = self.record_write(t, session, &entities, now).await;
         if let Some(id) = &reservation {
             // After the write is recorded, so its entities never look unwritten in between.
             self.confirm_reservation(t, session, id, Source::Proxy);
@@ -882,6 +925,15 @@ impl Engine {
             .map(|u| self.count_unchecked(t, u))
             .unwrap_or_default();
         audit_written(&unchecked, named_none);
+        self.keep_history(
+            t,
+            session,
+            seq,
+            HistoryPath::Remember,
+            Some(ack.node.clone()),
+            before,
+            &unchecked,
+        );
         let r = Remembered {
             node: ack.node,
             entities,
@@ -1040,13 +1092,22 @@ impl Engine {
                 self.unchecked(t, session, entities, &basis).entities
             }
         };
+        // Before reserving, like `unchecked`.
+        let before = self.before(t, session, entities, &basis);
         let reservation =
             reserve.and_then(|source| self.reserve(t, session, entities, ttl, source, now));
+        if let (Some(r), Some(b), Some(Source::Wrapper)) = (&reservation, &before, reserve) {
+            // A wrapper's report comes later, when this session is already the newest writer.
+            self.fo.run(Component::Sessions, || {
+                self.sessions.keep_before(&t.id, session, &r.id, b.clone());
+            });
+        }
         Ok(Checked {
             stale_writes,
             stale_reads,
             unchecked,
             reservation,
+            before,
         })
     }
 
@@ -1154,10 +1215,13 @@ impl Engine {
         let mut written = entities.to_vec();
         written.sort_unstable();
         written.dedup();
-        self.record_write(t, session, &written, now).await;
+        let before = self.report_before(t, session, &written, &basis, reservation);
+        let seq = self.record_write(t, session, &written, now).await;
+        let mut counted = Vec::new();
         if let Some(u) = unchecked {
             let named_none = u.named_none;
             let entities = self.count_unchecked(t, u);
+            counted.clone_from(&entities);
             self.audit_event(
                 t,
                 Event::new(
@@ -1176,7 +1240,101 @@ impl Engine {
             // After the write is recorded, so its entities never look unwritten in between.
             self.confirm_reservation(t, session, id, Source::Wrapper);
         }
+        self.keep_history(t, session, seq, HistoryPath::Report, None, before, &counted);
         Ok(())
+    }
+
+    /// The ledger's view before a write by `session`, for its history record (ADR-020).
+    /// `None` with the guard off, the tenant's history off, or a tracker failure.
+    fn before(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        basis: &[EntityId],
+    ) -> Option<Before> {
+        if t.config.guard == GuardMode::Off || t.config.history_max_records == 0 {
+            return None;
+        }
+        self.fo.run(Component::Sessions, || Before {
+            entities: self.sessions.views(&t.id, session, entities),
+            based_on: self.sessions.views(&t.id, session, basis),
+        })
+    }
+
+    /// The view for a wrapper's write report: what its reserving check kept, for the
+    /// entities it covered, and the ledger now for the rest. Call before the write is
+    /// recorded.
+    fn report_before(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        entities: &[EntityId],
+        basis: &[EntityId],
+        reservation: Option<&ReservationId>,
+    ) -> Option<Before> {
+        let now = self.before(t, session, entities, basis)?;
+        let kept = reservation.and_then(|id| {
+            self.fo
+                .run(Component::Sessions, || {
+                    self.sessions.reserved_before(&t.id, session, id)
+                })
+                .flatten()
+        });
+        let Some(kept) = kept else {
+            return Some(now);
+        };
+        let pick = |now: Vec<session::EntityView>, kept: &[session::EntityView]| {
+            now.into_iter()
+                .map(|v| {
+                    kept.iter()
+                        .find(|k| k.entity == v.entity)
+                        .cloned()
+                        .unwrap_or(v)
+                })
+                .collect()
+        };
+        Some(Before {
+            entities: pick(now.entities, &kept.entities),
+            based_on: pick(now.based_on, &kept.based_on),
+        })
+    }
+
+    /// Keeps the history record of a write recorded as `seq`, and logs it with
+    /// `[audit] writes`. Nothing without a write number or a view (guard or history off).
+    #[allow(clippy::too_many_arguments)]
+    fn keep_history(
+        &self,
+        t: &Tenant,
+        session: &SessionId,
+        seq: Option<WriteSeq>,
+        path: HistoryPath,
+        node: Option<NodeId>,
+        before: Option<Before>,
+        unchecked: &[EntityId],
+    ) {
+        let (Some(seq), Some(before)) = (seq, before) else {
+            return;
+        };
+        let record = WriteRecord {
+            seq,
+            at: time::OffsetDateTime::now_utc(),
+            session: session.clone(),
+            path,
+            node,
+            guard: t.config.guard,
+            entities: before.entities,
+            based_on: before.based_on,
+            unchecked: unchecked.to_vec(),
+            undoes: None,
+            forced_over: Vec::new(),
+            undone_by: None,
+        };
+        self.audit.record_write(&t.id, &record, self.fo.counters());
+        let cap = usize::try_from(t.config.history_max_records).unwrap_or(usize::MAX);
+        self.fo.run(Component::Sessions, || {
+            self.history.insert(&t.id, record, cap)
+        });
     }
 
     /// Ends `session`'s reservation `id` because its write was recorded, and counts how,
@@ -1360,7 +1518,7 @@ impl Engine {
 
     /// Records a write that was acknowledged (or may have been applied): stamps its
     /// entities in the write log, raises the session's read-your-writes floor, and evicts
-    /// dependent entries.
+    /// dependent entries. Returns the write number, if one was taken.
     ///
     /// The stamp and the floor are what keep the cache correct, so they run even while
     /// their component is bypassed. If either fails, the cache can no longer tell which
@@ -1372,7 +1530,7 @@ impl Engine {
         session: &SessionId,
         entities: &[EntityId],
         now: Instant,
-    ) {
+    ) -> Option<WriteSeq> {
         let seq = self.fo.always(Component::Cache, || {
             self.cache.mark_written(&t.id, entities)
         });
@@ -1400,6 +1558,7 @@ impl Engine {
         {
             debug!(tenant = %t.id, entities = r.entities, keys_evicted = r.keys_evicted, "write invalidated");
         }
+        seq
     }
 
     /// Flushes a bypassed tenant's cache and, if that succeeds, ends the bypass (G24).

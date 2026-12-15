@@ -144,6 +144,38 @@ pub struct StaleWrite {
     pub state: WriteState,
 }
 
+/// How the ledger stood for one entity just before a session wrote it (ADR-020): what the
+/// session had seen and the entity's newest write. Kept in the write's history record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityView {
+    /// The entity.
+    pub entity: EntityId,
+    /// The newest version the writing session had seen; `None` if it never saw the entity.
+    pub seen: Option<WriteSeq>,
+    /// The entity's newest write and the session that made it; `None` if BAiD knows of none.
+    pub prev: Option<(WriteSeq, SessionId)>,
+}
+
+impl EntityView {
+    /// True when the write by `session` was stale for this entity: another session made a
+    /// write the writer had not seen (ADR-012).
+    pub fn stale(&self, session: &SessionId) -> bool {
+        match (&self.prev, self.seen) {
+            (Some((p, by)), Some(seen)) => *p > seen && by != session,
+            _ => false,
+        }
+    }
+}
+
+/// The ledger's view of one write's entities, taken before the write (ADR-020).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Before {
+    /// The entities the write is about.
+    pub entities: Vec<EntityView>,
+    /// The entities it relied on (`based_on`, without the written ones).
+    pub based_on: Vec<EntityView>,
+}
+
 /// A reservation just made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reserved {
@@ -246,6 +278,9 @@ struct Reservation {
     expires: Instant,
     ttl: Duration,
     source: Source,
+    /// The ledger's view before the check reserved (ADR-020): after it, this session is
+    /// the entities' newest writer, so the view is kept here for the write's report.
+    before: Option<Before>,
 }
 
 /// One tenant's pending reservations, in brief.
@@ -564,6 +599,7 @@ impl Ledger {
                         expires,
                         ttl,
                         source,
+                        before: None,
                     });
                     break id;
                 }
@@ -576,6 +612,67 @@ impl Ledger {
         self.set_newest(tenant, session, &distinct, seq, &kind);
         self.note_read(tenant, session, &distinct, seq, now);
         Some(Reserved { id, seq, expires })
+    }
+
+    /// How the ledger stands for `entities` as seen by `session`: distinct, sorted, each
+    /// with what the session has seen and the entity's newest write (ADR-020). Call before
+    /// the write is reserved or recorded.
+    pub fn views(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+    ) -> Vec<EntityView> {
+        let mut distinct: Vec<&EntityId> = entities.iter().collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        // One map at a time, as in `note_read_view`.
+        let seen: Vec<Option<WriteSeq>> = match self.seen.get(&(tenant.clone(), session.clone())) {
+            Some(s) => distinct.iter().map(|e| s.get(*e).copied()).collect(),
+            None => vec![None; distinct.len()],
+        };
+        distinct
+            .into_iter()
+            .zip(seen)
+            .map(|(e, seen)| EntityView {
+                entity: e.clone(),
+                seen,
+                prev: self
+                    .last
+                    .get(&(tenant.clone(), e.clone()))
+                    .map(|n| (n.seq, n.by.clone())),
+            })
+            .collect()
+    }
+
+    /// Keeps `before` with `session`'s pending reservation `id`, for its report. Does
+    /// nothing if the session holds no such reservation.
+    pub fn keep_before(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+        before: Before,
+    ) {
+        if let Some(mut r) = self.reservations.get_mut(&(tenant.clone(), id.clone())) {
+            if &r.session == session {
+                r.before = Some(before);
+            }
+        }
+    }
+
+    /// The view kept with `session`'s pending reservation `id`, if any. Call before the
+    /// report confirms it.
+    pub fn reserved_before(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        id: &ReservationId,
+    ) -> Option<Before> {
+        self.reservations
+            .get(&(tenant.clone(), id.clone()))
+            .filter(|r| &r.session == session)
+            .and_then(|r| r.before.clone())
     }
 
     /// Ends `session`'s reservation `id` because its write was reported. Call after the
@@ -1534,5 +1631,76 @@ mod tests {
         );
         assert!(l.already_reported(&t("a"), &s("planner"), &ids[1], now));
         assert!(l.already_reported(&t("a"), &s("planner"), ids.last().unwrap(), now));
+    }
+
+    #[test]
+    fn views_show_what_the_writer_had_seen_and_the_newest_write() {
+        let l = Ledger::new();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 3, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 5, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("y")], 6, t0());
+        let v = l.views(&t("a"), &s("coder"), &[e("y"), e("x"), e("z"), e("x")]);
+        assert_eq!(
+            v,
+            vec![
+                EntityView {
+                    entity: e("x"),
+                    seen: Some(3),
+                    prev: Some((5, s("planner"))),
+                },
+                EntityView {
+                    entity: e("y"),
+                    seen: None,
+                    prev: Some((6, s("planner"))),
+                },
+                EntityView {
+                    entity: e("z"),
+                    seen: None,
+                    prev: None,
+                },
+            ],
+            "distinct, sorted"
+        );
+        assert!(v[0].stale(&s("coder")), "planner's #5 was not seen");
+        assert!(!v[1].stale(&s("coder")), "never seen: unchecked, not stale");
+        assert!(!v[0].stale(&s("planner")), "own writes are never stale");
+    }
+
+    #[test]
+    fn a_reservation_keeps_the_view_from_before_it_for_the_report() {
+        let l = Ledger::new();
+        l.note_read(&t("a"), &s("coder"), [&e("x")], 1, t0());
+        l.note_write(&t("a"), &s("planner"), &[e("x")], 2, t0());
+        let before = Before {
+            entities: l.views(&t("a"), &s("coder"), &[e("x")]),
+            based_on: Vec::new(),
+        };
+        let r = reserve(&l, "coder", &[e("x")], 3, t0());
+        // After reserving, the coder is the newest writer and has seen #3.
+        assert_eq!(
+            l.views(&t("a"), &s("coder"), &[e("x")])[0].prev,
+            Some((3, s("coder")))
+        );
+        assert_eq!(l.reserved_before(&t("a"), &s("coder"), &r.id), None);
+        l.keep_before(&t("a"), &s("planner"), &r.id, before.clone());
+        assert_eq!(
+            l.reserved_before(&t("a"), &s("coder"), &r.id),
+            None,
+            "only the reserving session's view is kept"
+        );
+        l.keep_before(&t("a"), &s("coder"), &r.id, before.clone());
+        assert_eq!(
+            l.reserved_before(&t("a"), &s("planner"), &r.id),
+            None,
+            "nor read back by another session"
+        );
+        assert_eq!(l.reserved_before(&t("a"), &s("coder"), &r.id), Some(before));
+        l.note_write(&t("a"), &s("coder"), &[e("x")], 4, t0());
+        l.confirm(&t("a"), &s("coder"), &r.id, t0());
+        assert_eq!(
+            l.reserved_before(&t("a"), &s("coder"), &r.id),
+            None,
+            "gone with the reservation"
+        );
     }
 }

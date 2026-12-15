@@ -16,6 +16,9 @@
 //!   `ledger/writes` once the store has it. Without the guard a wrapper makes none of these
 //!   calls, so all of their time is added; `off` shows the floor.
 //!
+//! A fourth team runs `shadow` with the write history off (`history_max_records = 0`), so
+//! `shadow` minus that team, in the same run, is what the history (ADR-020) adds per call.
+//!
 //! In protect a refused write is read again and retried (up to 10 tries, waiting first when
 //! the teammate's write is still pending). Refused calls skip the backend, so they are
 //! counted but kept out of the write percentiles; `first try` is the proxy writes that went
@@ -24,7 +27,8 @@
 //! **Memory.** A counting allocator measures the session table and the ledger directly:
 //! bytes per session, with the guard off (session table only) and on, after it has seen
 //! 1, 10, 100, 1000 and 4096 entities (the cap per session), and bytes per entity written
-//! (tenant-wide, not per session).
+//! (tenant-wide, not per session). And the write history (ADR-020) at the default cap of
+//! 65,536 records: bytes per record, in total, and what `baid_history_bytes` estimates.
 //!
 //! ```text
 //! cargo run --release -p server --example guard_overhead
@@ -44,7 +48,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adapters::{Credentials, Registry};
-use baid_core::{Config, EntityId, Fact, Filters, RecallRequest, SessionId, TenantId, TokenBudget};
+use baid_core::{
+    Config, EntityId, Fact, Filters, NodeId, RecallRequest, SessionId, TenantId, TokenBudget,
+};
 use cache::RamStore;
 use clap::{Parser, ValueEnum};
 use pack::TruncatingPacker;
@@ -53,10 +59,11 @@ use serde_json::{json, Value};
 use server::auth::Tenant;
 use server::config::resolve_secrets;
 use server::engine::Engine;
+use server::history::{History, HistoryPath, WriteRecord};
 use server::http::error::ApiError;
 use server::http::public_router;
 use server::state::State;
-use session::{ReservationId, Sessions, WriteState};
+use session::{EntityView, ReservationId, Sessions, WriteState};
 
 /// Live heap bytes, kept by [`Counting`].
 static LIVE: AtomicI64 = AtomicI64::new(0);
@@ -104,12 +111,14 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOC: Counting = Counting;
 
 const KEY: &str = "guard-overhead-key-0123456789";
-const MODES: [Mode; 3] = [Mode::Off, Mode::Shadow, Mode::Protect];
+const MODES: [Mode; 4] = [Mode::Off, Mode::NoHistory, Mode::Shadow, Mode::Protect];
 const MAX_TRIES: u32 = 10;
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq)]
 enum Mode {
     Off,
+    /// Shadow with the write history off.
+    NoHistory,
     Shadow,
     Protect,
 }
@@ -118,8 +127,24 @@ impl Mode {
     fn as_str(self) -> &'static str {
         match self {
             Mode::Off => "off",
+            Mode::NoHistory => "no-hist",
             Mode::Shadow => "shadow",
             Mode::Protect => "protect",
+        }
+    }
+
+    fn guard(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::NoHistory | Mode::Shadow => "shadow",
+            Mode::Protect => "protect",
+        }
+    }
+
+    fn history_max_records(self) -> u32 {
+        match self {
+            Mode::NoHistory => 0,
+            _ => 65_536,
         }
     }
 }
@@ -336,8 +361,9 @@ fn config(args: &Args, path: Path, mode: Mode) -> Config {
         _ => "adapter = \"memory\"\nadapter_url = \"memory://\"\n".to_owned(),
     };
     toml::from_str(&format!(
-        "[[tenants]]\nid = \"bench\"\napi_key_env = \"BAID_BENCH_KEY\"\n{backend}backend_timeout = \"5s\"\nguard = \"{}\"\n",
-        mode.as_str()
+        "[[tenants]]\nid = \"bench\"\napi_key_env = \"BAID_BENCH_KEY\"\n{backend}backend_timeout = \"5s\"\nguard = \"{}\"\nhistory_max_records = {}\n",
+        mode.guard(),
+        mode.history_max_records()
     ))
     .expect("valid config")
 }
@@ -461,6 +487,23 @@ async fn time(args: &Args, path: Path, via: Via) {
         }
         println!("{line}");
     }
+    // What the write history adds: shadow minus shadow without it, run by run.
+    let at = |m: Mode| MODES.iter().position(|x| *x == m).unwrap();
+    let (on, off) = (&results[at(Mode::Shadow)], &results[at(Mode::NoHistory)]);
+    let mut line = format!("  {:<8}", "history");
+    for (i, kind) in kinds.iter().enumerate() {
+        let d = |q: fn(&(f64, f64)) -> f64| -> Vec<f64> {
+            (0..on.len())
+                .map(|j| q(&on[j].0[i]) - q(&off[j].0[i]))
+                .collect()
+        };
+        line += &format!(
+            " | {kind} +{} / +{}",
+            range(&d(|x| x.0)),
+            range(&d(|x| x.1))
+        );
+    }
+    println!("{line}   (shadow minus no-hist)");
 }
 
 /// One team's run: (p50, p99) per kind in µs, then refusals and give-ups.
@@ -922,4 +965,48 @@ fn memory() {
     }
     let per = (LIVE.load(Ordering::Relaxed) - before) as f64 / WRITTEN as f64;
     println!("  guard on, per entity written .......... {per:>9.0} bytes (tenant-wide; {WRITTEN} entities)");
+
+    // The write history at the default cap: fresh ids per record, as each write brings its
+    // own, so this counts them in full like `baid_history_bytes` does.
+    const CAP: usize = 65_536;
+    for entities in [1usize, 3] {
+        let h = History::new();
+        let before = LIVE.load(Ordering::Relaxed);
+        for i in 0..CAP {
+            let seq = i as u64 + 1;
+            let views = (0..entities)
+                .map(|k| EntityView {
+                    entity: entity((i * 3 + k) % 100_000),
+                    seen: Some(seq - 1),
+                    prev: Some((seq - 1, session(i % 50))),
+                })
+                .collect();
+            h.insert(
+                &tenant,
+                WriteRecord {
+                    seq,
+                    at: time::OffsetDateTime::now_utc(),
+                    session: session(i % 50),
+                    path: HistoryPath::Remember,
+                    node: Some(NodeId::new(format!("{:032x}", seq * 0x9E37_79B9)).unwrap()),
+                    guard: baid_core::GuardMode::Shadow,
+                    entities: views,
+                    based_on: Vec::new(),
+                    unchecked: Vec::new(),
+                    undoes: None,
+                    forced_over: Vec::new(),
+                    undone_by: None,
+                },
+                CAP,
+            );
+        }
+        let total = (LIVE.load(Ordering::Relaxed) - before) as f64;
+        println!(
+            "  history, {entities} entit{} per write ......... {:>9.0} bytes per record, {:.1} MiB at the default cap of {CAP} (baid_history_bytes says {:.1} MiB)",
+            if entities == 1 { "y " } else { "ies" },
+            total / CAP as f64,
+            total / (1 << 20) as f64,
+            h.bytes() as f64 / (1 << 20) as f64
+        );
+    }
 }
