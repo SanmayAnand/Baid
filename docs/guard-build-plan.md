@@ -65,6 +65,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 017 | Record the write on check: reservations close the wrapper's check-to-report window (amends 014) | accepted (C6), built in C7 |
 | 018 | In-transaction check for a Postgres wrapper | future |
 | 019 | MCP server: two tools over stdio, one session per client, a note on stale writes | proposed 2026-12-11 with P3, `docs/adr/019-mcp-server.md` |
+| 020 | "Why" and "undo": write history, why per entity, undo for proxy writes | proposed 2026-12-15 with P5, `docs/adr/020-why-and-undo.md`; six open points for the owner |
 
 TG4 was built in #17 under ADR-012, so it needs no ADR of its own.
 
@@ -155,7 +156,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | P2 | TG4 stale reads across several entities | — | — | built in PR #17 | — | [x] in #17 |
 | P3 | MCP server (T32, ADR-019): recall and remember tools, a short note when a write was stale | `crates/mcp`, `server` | C1, D1 | stdio bridge works from an MCP client | L | [x] stdio; `/mcp` over HTTP later |
 | P4 | Stale-write overhead benchmark: added p50/p99 per call, memory per session, 5 and 50 agents; proxy and wrapper mode separately | `examples/guard_overhead.rs` (new; `guard_demo.rs` measures lost updates) | R5, C5 | numbers in `docs/demo-neo4j.md` | M | [x] **Done (2026-12-14):** the three modes run side by side, in process and over loopback HTTP; proxy: about 20 to 35 µs per `remember` in process (25 to 110 µs over HTTP), nothing measurable on `recall` or on Neo4j; wrapper: the round trips themselves (about 0.6 ms per read, 2 ms per write over loopback), of which the guard's work is about 50 µs per write; p99 tail at 50 agents in process, most likely the tenant's ledger lock; memory about 300 bytes per session plus 65 to 85 per entity seen, at most about 330 KB per session |
-| P5 | "why" and "undo": design only (needs write history the ledger doesn't keep) | ADR draft | P1 | draft for the owner | M | [ ] |
+| P5 | "why" and "undo": design only (needs write history the ledger doesn't keep) | ADR draft | P1 | draft for the owner | M | [~] ADR-020 proposed (2026-12-15): an in-memory write history per tenant; `why` per entity and per write; undo removes a proxy write's item, refused when later writes built on it unless forced; no undo in wrapper mode. Six open points for the owner; built as three tasks once settled |
 
 ### A: memory acceleration (kept; after the safety sessions)
 
