@@ -24,3 +24,4 @@ next number; a changed decision gets a new ADR that supersedes the old one.
 | [016](016-audit-log.md) | Audit log: an append-only file per tenant and day on the BAiD host, with a report | Accepted |
 | [017](017-record-the-write-on-check.md) | Record the write on check: a reservation closes the wrapper's check-to-report window (amends 014) | Accepted |
 | [019](019-mcp-server.md) | The MCP server: two tools over stdio, one BAiD session per client, a note on stale writes | Proposed |
+| [020](020-why-and-undo.md) | "Why" and "undo": a bounded write history, explained per entity, and undo for proxy writes | Accepted |
