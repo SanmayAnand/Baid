@@ -37,8 +37,8 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > `recall`; a session keeps about 300 bytes plus 65 to 85 per entity it has seen
 > ([measurements](docs/demo-neo4j.md#what-the-guard-costs)).
 >
-> Next: "why" and "undo" (designed in ADR-020, waiting on the owner), then prefetch and
-> ranked packing. See the
+> Next: "why" and "undo" (ADR-020: a write history, why per entity, undo on the admin
+> listener), then prefetch and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
