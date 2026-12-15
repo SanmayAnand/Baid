@@ -185,9 +185,6 @@ pub struct Checked {
     pub unchecked: Vec<EntityId>,
     /// The write's reservation (ADR-017), when the check was asked to reserve and could.
     pub reservation: Option<Reservation>,
-    /// The ledger's view before the write, for its history record (ADR-020). `None` with
-    /// the guard off, the history off, or a tracker failure.
-    pub before: Option<Before>,
 }
 
 /// A reservation a ledger check made (ADR-017).
@@ -827,7 +824,7 @@ impl Engine {
         let reserve = (t.config.guard != GuardMode::Off && !fact.entities.is_empty())
             .then_some(Source::Proxy);
         let ttl = t.config.reservation_ttl.get().max(backstop(t));
-        let checked = self
+        let (checked, checked_before) = self
             .check_and_reserve(t, session, &fact.entities, based_on, reserve, ttl, now)
             .inspect_err(|e| self.audit_refused(t, session, WritePath::Remember, e))?;
         let reservation = checked.reservation.map(|r| r.id);
@@ -880,7 +877,7 @@ impl Engine {
                         seq,
                         HistoryPath::Remember,
                         None,
-                        checked.before.clone(),
+                        checked_before.clone(),
                         &[],
                     );
                     // Treated as written, so logged as written; unchecked entities are
@@ -898,7 +895,7 @@ impl Engine {
         entities.dedup();
         // Entities the backend linked beyond those named were not checked or reserved: their
         // view is taken now, before the write is recorded.
-        let before = checked.before.clone().map(|mut b| {
+        let before = checked_before.map(|mut b| {
             let extra: Vec<EntityId> = entities
                 .iter()
                 .filter(|e| !fact.entities.contains(e))
@@ -1037,7 +1034,8 @@ impl Engine {
         });
         let reserve = (reserve && t.config.guard != GuardMode::Off).then_some(Source::Wrapper);
         let ttl = t.config.reservation_ttl.get();
-        let checked = self
+        // The view before the write is kept with the reservation, for the report.
+        let (checked, _) = self
             .check_and_reserve(t, session, entities, based_on, reserve, ttl, now)
             .inspect_err(|e| self.audit_refused(t, session, WritePath::Check, e))?;
         // Unchecked entities alone are logged when the write is reported (counted there).
@@ -1067,7 +1065,8 @@ impl Engine {
     /// The check and reservation of [`Engine::ledger_check`] and [`Engine::remember`],
     /// reserving for `reserve` if given. A reserving check holds the tenant's lock from the
     /// check to the reservation, so of two reserving checks on one entity only the first
-    /// passes.
+    /// passes. Also returns the ledger's view before the write, for its history record
+    /// (ADR-020): `None` with the guard off, the history off, or a tracker failure.
     #[allow(clippy::too_many_arguments)]
     fn check_and_reserve(
         &self,
@@ -1078,7 +1077,7 @@ impl Engine {
         reserve: Option<Source>,
         ttl: Duration,
         now: Instant,
-    ) -> Result<Checked, ApiError> {
+    ) -> Result<(Checked, Option<Before>), ApiError> {
         let basis = basis(entities, based_on);
         let lock = reserve.map(|_| self.ledger_lock(&t.id));
         let _held = lock
@@ -1102,13 +1101,15 @@ impl Engine {
                 self.sessions.keep_before(&t.id, session, &r.id, b.clone());
             });
         }
-        Ok(Checked {
-            stale_writes,
-            stale_reads,
-            unchecked,
-            reservation,
+        Ok((
+            Checked {
+                stale_writes,
+                stale_reads,
+                unchecked,
+                reservation,
+            },
             before,
-        })
+        ))
     }
 
     /// Reserves a write the check let through, for `ttl`, made by `source`: takes a write
