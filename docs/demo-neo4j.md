@@ -212,6 +212,39 @@ How to read them:
   entities. 50 agents that have each seen 100 entities hold about 330 KB. Ending a session
   frees its share.
 
+### The write history (ADR-020, plan P6)
+
+Since P6 a fourth team runs `shadow` with the history off (`history_max_records = 0`) next
+to the other three, so `shadow` minus that team, in the same run, is what the history adds.
+Measured 2026-12-16 on the same laptop, 5 agents, memory backend, three runs, in µs:
+
+| Path | Call | History adds, in process (p50 / p99) | History adds, HTTP (p50 / p99) |
+| --- | --- | --- | --- |
+| Proxy | recall | 0 to 1 / -49 to 80 | -31 to 25 / -150 to -130 |
+| Proxy | remember | 10 to 13 / -27 to 120 | 12 to 25 / 29 to 280 |
+| Wrapper | read | 0 / 19 to 63 | -23 to 5 / -120 to 620 |
+| Wrapper | write (check and report) | 13 to 20 / 64 to 130 | 17 to 63 / 39 to 250 |
+
+Memory at the default cap of 65,536 records per tenant, counted by the same allocator
+wrapper, with every id fresh (in BAiD the ids are shared with the ledger, so this is the
+most a record costs):
+
+| Record | Bytes per record | At the default cap | `baid_history_bytes` says |
+| --- | --- | --- | --- |
+| 1 entity per write | 580 | 36.3 MiB | 36.2 MiB |
+| 3 entities per write | 837 | 52.3 MiB | 52.3 MiB |
+
+- **The history costs about 10 to 13 µs per `remember`** in process (12 to 25 µs at the
+  median over HTTP) and nothing on `recall`; with it, the guard's whole cost per `remember`
+  is about 26 to 37 µs in process. A wrapper write pays 13 to 20 µs more, most of it in the
+  report, where the record is built.
+- **About 36 MiB per tenant at the default cap** with one entity per write, more with more
+  entities. A tenant that needs less sets `history_max_records` lower (memory scales with
+  it), or `0` to turn the history off. A first version kept records in B-trees and took
+  822 bytes per record (51 MiB at the cap); sorted deques cut that to 580.
+- `baid_history_bytes` is calibrated against these measurements, so it reads what the
+  history holds within a few percent.
+
 ## Explore it in Neo4j Browser
 
 Open <http://localhost:7474> (user `neo4j`). The demo prints the run id; replace `RUN`:

@@ -85,8 +85,9 @@ What is **never** kept: fact text, labels, idempotency keys, recall queries (as 
 setting in `baid.toml` (default 65,536; `0` turns the history off for that tenant; at most
 1,000,000). When a new record would pass the cap, the record with the lowest write number
 goes. So the history always holds an unbroken run of the newest writes: if a write is still
-held, every later write is too. A record is about 200 bytes plus about 80 per entity; the
-P4 benchmark measures the real figure at the default cap before the history ships.
+held, every later write is too. Measured in P6 (`docs/demo-neo4j.md`): at most about 580
+bytes per record with one entity and 840 with three, so about 36 MiB per tenant at the
+default cap; a tenant that needs less sets a lower cap.
 
 The history is kept when the guard is `shadow` or `protect`; with `off` the ledger is not
 kept, so neither is this. It is best effort like the ledger: a failure loses a record,
@@ -108,7 +109,8 @@ for reading and export; why and undo still read only the history in memory.
 
 **Cost.** One record built from what the check already found and one insert into the
 tenant's history. The P4 benchmark (`guard_overhead`) measures it with the history on and
-off and reports the time added per write and the memory used at the default cap.
+off: about 10 to 13 µs per `remember` in process (12 to 25 µs over HTTP), 13 to 20 µs per
+wrapper write, nothing on `recall` (P6, `docs/demo-neo4j.md`).
 
 ### 2. Why
 
@@ -230,8 +232,8 @@ own files (ADR-016).
   admin error codes (`undo_conflict` 409, `not_supported` 422); SDK methods; an MCP tool;
   `Backend::item` and `Backend::retract` with a capability flag; two settings
   (`history_max_records` per tenant, `[audit] writes`); four metrics.
-- Memory: up to `history_max_records` records per tenant. Disk: none unless
-  `[audit] writes` is on.
+- Memory: up to `history_max_records` records per tenant, about 36 MiB at the default
+  cap with one entity per write. Disk: none unless `[audit] writes` is on.
 - Not covered: writes that bypass BAiD (no record, and undo cannot see them as dependents);
   a read made while the undone write was in flight, which the ledger counts as not having
   seen it (ADR-017), so a write built on it shows `built_on: false`; wrapper undo (above);

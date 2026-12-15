@@ -34,7 +34,9 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > `remember` tools that tells the model when a write was stale (ADR-019).
 >
 > What the guard costs: about 20 to 35 µs per `remember` in process, nothing measurable on
-> `recall`; a session keeps about 300 bytes plus 65 to 85 per entity it has seen
+> `recall`; a session keeps about 300 bytes plus 65 to 85 per entity it has seen. The write
+> history for why and undo (ADR-020) adds about 10 to 13 µs per `remember` and up to about
+> 36 MiB per tenant at its default cap
 > ([measurements](docs/demo-neo4j.md#what-the-guard-costs)).
 >
 > Next: "why" and "undo" (ADR-020: a write history, why per entity, undo on the admin
