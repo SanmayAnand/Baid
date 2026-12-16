@@ -65,7 +65,7 @@ jobs:
       - name: Check lost updates and reservation interleavings
         run: |
           lean crates/server/tests/lean/GuardDemo.lean
-          cargo test --locked -p server --test singleflight reservation_read_schedules -- --nocapture | tee "$RUNNER_TEMP/schedules.log"
+          cargo test --locked -p server --test singleflight reservation_read_schedules -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/schedules.log"
           lean --run crates/server/tests/lean/RecallView.lean "$RUNNER_TEMP/schedules.log"
       - name: Compare OTLP batches with the Prometheus scrape
         env:
