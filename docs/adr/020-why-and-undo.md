@@ -260,3 +260,17 @@ Accepted (2026-12-15). Proposed the same day; the owner decided the six open poi
 Also decided: the cap is configurable per tenant, the four metrics above, and the history's
 cost per write and memory at the default cap are measured in P4's benchmark. Built in three
 tasks: history, why, undo.
+
+Built in P6 (#111, #113), P7 (#115) and P8. Details the build settled:
+
+- An undo's own record has no `node`; `undoes` names the item, and its `seq` is omitted when
+  the history no longer held the undone write (a forced `history_incomplete` undo).
+- A later write that was itself undone is listed but never `built_on`.
+- The undo's audit line (`"path":"undo"`) carries the item id, the entities, the undone
+  write's `seq` and session when held, `forced`, `forced_over` and the conflict's reason,
+  never the text; the audit report counts these lines as `undos`, not findings.
+- A failed delete is handled like a failed `remember`: a rejection deletes nothing; a
+  timeout or lost connection may have, so its entities are treated as written. Neither marks
+  the write undone or counts in `baid_undos_total`.
+- `Resilient` retries `item` but never `retract`: a retry after a delete that landed would
+  find nothing and lose the only copy of the text.

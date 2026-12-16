@@ -60,6 +60,9 @@ pub enum WritePath {
     /// A write's history record (ADR-020), only with `[audit] writes`. Not a finding: the
     /// report skips these lines.
     Write,
+    /// An undo on the admin listener (ADR-020), always logged. Not a finding: the report
+    /// counts these lines as `undos`.
+    Undo,
 }
 
 /// What happened to the write.
@@ -338,6 +341,21 @@ impl AuditLog {
             },
             counters,
         );
+    }
+
+    /// Queues an undo's line for `tenant` (`"path":"undo"`), whether or not `[audit]
+    /// writes` is on: the undone write, the undo's own record if it has one, and whether it
+    /// was forced over later writes. Never waits.
+    pub fn record_undo(
+        &self,
+        tenant: &TenantId,
+        at: time::OffsetDateTime,
+        json: serde_json::Value,
+        counters: &Counters,
+    ) {
+        let mut json = json;
+        json["path"] = serde_json::Value::from("undo");
+        self.send(tenant, Line::Write { at, json }, counters);
     }
 
     fn send(&self, tenant: &TenantId, line: Line, counters: &Counters) {

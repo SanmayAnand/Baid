@@ -23,8 +23,17 @@ Password defaults to the local stack's (`baid-dev-password`); set `NEO4J_PASSWOR
 memory backend.
 
 Flags: `--agents` (5), `--rounds` (20 updates each), `--tasks` (3 shared tasks),
-`--think-ms` (40, longest think time between read and write), `--seed`, and
-`--retry-at-once` (below).
+`--think-ms` (40, longest think time between read and write), `--seed`,
+`--retry-at-once` (below), and `--undo`.
+
+With `--undo` (shadow mode) the demo then undoes one stale write that is still its task's
+newest, as an operator would on the admin listener (ADR-020), and recalls the task afresh:
+the teammate's fact the stale write buried is back.
+
+```text
+  undo ...................... removed "...-task-3 v11 by agent-5" (undo #108), written by agent-5 on #102 after #104 by agent-3
+    buried fact, back ....... "...-task-3 v11 by agent-3"
+```
 
 In protect mode a refused agent reads again and retries, up to 10 tries per update. When the
 refusal is against a teammate's write that is still pending (reserved, not yet in the store,

@@ -43,7 +43,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use baid_core::{
     AdapterId, Backend, BackendError, BackendQuery, BackendResult, Capabilities, Fact, Health,
-    TenantId, WriteAck,
+    MemoryItem, NodeId, TenantId, WriteAck,
 };
 use futures::FutureExt;
 use tokio::time::Instant;
@@ -294,6 +294,24 @@ impl<B: Backend> Backend for Resilient<B> {
     async fn write(&self, tenant: &TenantId, fact: &Fact) -> Result<WriteAck, BackendError> {
         let retry = fact.idempotency_key.is_some();
         self.call(retry, || self.inner.write(tenant, fact)).await
+    }
+
+    async fn item(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        self.call(true, || self.inner.item(tenant, node)).await
+    }
+
+    async fn retract(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        // Not retried: a retry after a delete that landed would find nothing, and the
+        // item's text (the only copy) would be lost to the caller.
+        self.call(false, || self.inner.retract(tenant, node)).await
     }
 
     async fn health(&self) -> Health {

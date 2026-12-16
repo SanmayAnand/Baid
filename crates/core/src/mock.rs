@@ -9,6 +9,7 @@ use async_trait::async_trait;
 
 use crate::backend::{BackendResult, Capabilities, Fact, Health, WriteAck};
 use crate::error::BackendError;
+use crate::item::MemoryItem;
 use crate::memory::MemoryBackend;
 use crate::traits::Backend;
 use crate::types::{AdapterId, BackendQuery, NodeId, TenantId};
@@ -53,6 +54,11 @@ impl MockBackend {
 
     fn faults(&self) -> MutexGuard<'_, Faults> {
         self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The item stored as `node`, read directly (no counters, no injected failure).
+    pub fn item_now(&self, tenant: &TenantId, node: &NodeId) -> Option<MemoryItem> {
+        self.inner.item_now(tenant, node)
     }
 
     /// Stores an item directly, bypassing `write` and its counters. Returns its node id.
@@ -124,6 +130,28 @@ impl Backend for MockBackend {
 
     async fn health(&self) -> Health {
         self.faults().health.clone().unwrap_or(Health::Up)
+    }
+
+    async fn item(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        if let Some(e) = self.take_failure() {
+            return Err(e);
+        }
+        Ok(self.inner.item_now(tenant, node))
+    }
+
+    async fn retract(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        if let Some(e) = self.take_failure() {
+            return Err(e);
+        }
+        Ok(self.inner.retract_now(tenant, node))
     }
 }
 

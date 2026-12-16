@@ -839,6 +839,29 @@ impl Ledger {
         ReservationId(format!("r-{:016x}", h.finish()))
     }
 
+    /// The entities among `entities` whose newest write is a reservation another session
+    /// than `session` holds, pending at `now`, with that session, sorted by entity: a write
+    /// that may have seen them is still on its way (ADR-020: an undo waits for it).
+    pub fn in_flight(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+        now: Instant,
+    ) -> Vec<(EntityId, SessionId)> {
+        let mut distinct: Vec<&EntityId> = entities.iter().collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        distinct
+            .into_iter()
+            .filter_map(|e| {
+                let last = self.last.get(&(tenant.clone(), e.clone()))?;
+                (matches!(last.state(now), WriteState::Pending { .. }) && &last.by != session)
+                    .then(|| (e.clone(), last.by.clone()))
+            })
+            .collect()
+    }
+
     /// Entities under pending reservations in `tenant` (expired ones count until
     /// [`Ledger::expire`] removes them).
     pub fn pending_entities(&self, tenant: &TenantId) -> usize {
@@ -1664,6 +1687,33 @@ mod tests {
         assert!(v[0].stale(&s("coder")), "planner's #5 was not seen");
         assert!(!v[1].stale(&s("coder")), "never seen: unchecked, not stale");
         assert!(!v[0].stale(&s("planner")), "own writes are never stale");
+    }
+
+    #[test]
+    fn in_flight_lists_other_sessions_pending_reservations_only() {
+        let l = Ledger::new();
+        l.note_write(&t("a"), &s("lead"), &[e("x"), e("y")], 1, t0());
+        assert!(l
+            .in_flight(&t("a"), &s("admin"), &[e("x")], t0())
+            .is_empty());
+        let now = t0();
+        let r = reserve(&l, "coder", &[e("x")], 2, now);
+        assert_eq!(
+            l.in_flight(&t("a"), &s("admin"), &[e("y"), e("x"), e("x")], now),
+            [(e("x"), s("coder"))]
+        );
+        assert!(
+            l.in_flight(&t("a"), &s("coder"), &[e("x")], now).is_empty(),
+            "not its own"
+        );
+        assert!(
+            l.in_flight(&t("a"), &s("admin"), &[e("x")], now + TTL)
+                .is_empty(),
+            "expired: assumed written, no longer in flight"
+        );
+        l.note_write(&t("a"), &s("coder"), &[e("x")], 3, now);
+        l.confirm(&t("a"), &s("coder"), &r.id, now);
+        assert!(l.in_flight(&t("a"), &s("admin"), &[e("x")], now).is_empty());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::item::{
 };
 use crate::key::Key;
 use crate::predict::{Candidate, QueryClass, SessionView, TenantStats};
-use crate::types::{AdapterId, BackendQuery, EntityId, TenantId, TokenBudget};
+use crate::types::{AdapterId, BackendQuery, EntityId, NodeId, TenantId, TokenBudget};
 
 /// A memory backend: Neo4j over Bolt, S3, Zep, Mem0. The only thing the core knows about
 /// backends (ADR-007).
@@ -41,6 +41,33 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Current health, for `/readyz` and the circuit breaker.
     async fn health(&self) -> Health;
+
+    /// The item stored as `node`, or `None` if the store does not have it: an undo's dry
+    /// run (ADR-020). Called only when `capabilities().retract`.
+    async fn item(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        let _ = (tenant, node);
+        Err(not_retractable())
+    }
+
+    /// Deletes the item stored as `node` and returns it, or `None` if the store did not have
+    /// it: an undo (ADR-020). Cannot be reversed; the returned item is the only copy left.
+    /// Called only when `capabilities().retract`.
+    async fn retract(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        let _ = (tenant, node);
+        Err(not_retractable())
+    }
+}
+
+fn not_retractable() -> BackendError {
+    BackendError::Rejected("this backend cannot read or delete single items".into())
 }
 
 /// Proposes the queries a session is likely to make next. Pure CPU, no I/O; must return in

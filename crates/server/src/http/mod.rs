@@ -3,6 +3,7 @@
 pub mod api;
 pub mod audit;
 pub mod error;
+pub mod undo;
 pub mod why;
 
 use std::any::Any;
@@ -84,6 +85,7 @@ pub fn admin_router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/audit/{tenant}/events", get(audit::events))
         .route("/audit/{tenant}/report", get(audit::report))
+        .route("/undo/{tenant}", post(undo::undo))
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
         .layer(TraceLayer::new_for_http())

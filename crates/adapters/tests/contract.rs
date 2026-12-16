@@ -493,3 +493,75 @@ async fn every_subject_ran() {
     assert!(names.len() >= 2);
     let _ = set(&[]);
 }
+
+/// Undo (ADR-020): an item can be read and deleted by id, in its own tenant only, and the
+/// teammate's fact it buried is the newest again.
+#[tokio::test]
+async fn an_item_is_read_and_retracted_by_id() {
+    for s in subjects().await {
+        assert!(s.backend.capabilities().retract, "{}", s.name);
+        let (t, other) = (fresh_tenant(), fresh_tenant());
+        let when: OffsetDateTime = datetime!(2026-11-01 09:30 UTC);
+        let buried = s
+            .backend
+            .write(&t, &fact("task-3 is assigned to Ana", &["task-3"]))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await; // distinct creation order
+        let mut f = fact("task-3 is assigned to Bo", &["task-3", "bo"]);
+        f.as_of = Some(when);
+        let stale = s.backend.write(&t, &f).await.unwrap();
+
+        let i = s.backend.item(&t, &stale.node).await.unwrap().unwrap();
+        assert_eq!(&*i.text, "task-3 is assigned to Bo", "{}", s.name);
+        let ents: BTreeSet<&str> = i.entities.iter().map(EntityId::as_str).collect();
+        assert_eq!(ents, ["bo", "task-3"].into(), "{}", s.name);
+        assert_eq!(i.as_of, Some(when), "{}", s.name);
+        assert!(
+            s.backend.item(&other, &stale.node).await.unwrap().is_none(),
+            "{}: another tenant cannot read it",
+            s.name
+        );
+        assert!(
+            s.backend
+                .retract(&other, &stale.node)
+                .await
+                .unwrap()
+                .is_none(),
+            "{}: nor delete it",
+            s.name
+        );
+
+        let gone = s.backend.retract(&t, &stale.node).await.unwrap().unwrap();
+        assert_eq!(&*gone.text, "task-3 is assigned to Bo", "{}", s.name);
+        assert_eq!(gone.id, stale.node, "{}", s.name);
+        assert!(
+            s.backend.item(&t, &stale.node).await.unwrap().is_none(),
+            "{}",
+            s.name
+        );
+        assert!(
+            s.backend.retract(&t, &stale.node).await.unwrap().is_none(),
+            "{}: retracting again finds nothing",
+            s.name
+        );
+        let newest = texts(&s, &t, BackendQuery::Entity { id: ent("task-3") }).await;
+        assert_eq!(newest, ["task-3 is assigned to Ana"], "{}", s.name);
+        assert!(
+            texts(&s, &t, BackendQuery::Entity { id: ent("bo") })
+                .await
+                .is_empty(),
+            "{}",
+            s.name
+        );
+        assert!(s.backend.item(&t, &buried.node).await.unwrap().is_some());
+        let unknown = baid_core::NodeId::new("no-such-item").unwrap();
+        assert!(
+            s.backend.item(&t, &unknown).await.unwrap().is_none(),
+            "{}",
+            s.name
+        );
+        s.cleanup(&t).await;
+        s.cleanup(&other).await;
+    }
+}
