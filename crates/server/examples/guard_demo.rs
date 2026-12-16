@@ -7,13 +7,15 @@
 //! were really lost, and compares that with what BAiD reported (shadow) or refused
 //! (protect). With `--audit-to-neo4j` it also writes the result to Neo4j as a graph. With
 //! `--audit-dir` BAiD keeps its audit log (ADR-016) there, and the demo checks the log's
-//! report against its own counts.
+//! report against its own counts. With `--undo` (shadow mode) it then undoes one stale
+//! write (ADR-020) and shows that the teammate's fact it buried is back.
 //!
 //! ```text
 //! # in-process memory backend, no setup
 //! cargo run -p server --example guard_demo -- --agents 5 --mode shadow
 //! cargo run -p server --example guard_demo -- --agents 5 --mode protect
 //! cargo run -p server --example guard_demo -- --mode protect --audit-dir target/audit-demo
+//! cargo run -p server --example guard_demo -- --mode shadow --undo
 //! # Neo4j (see docs/demo-neo4j.md)
 //! cargo run -p server --example guard_demo -- --backend bolt --audit-to-neo4j
 //! ```
@@ -34,7 +36,7 @@ use clap::{Parser, ValueEnum};
 use pack::TruncatingPacker;
 use server::audit::{report, AuditLog};
 use server::auth::Tenant;
-use server::engine::Engine;
+use server::engine::{Engine, Undo};
 use server::http::error::ApiError;
 use session::guard::{StaleWrite, WriteState};
 use session::Sessions;
@@ -96,6 +98,10 @@ struct Args {
     /// `StaleWriteError.backoff(attempt)` says (ADR-017).
     #[arg(long)]
     retry_at_once: bool,
+    /// After a shadow run, undo one stale write that is still its task's newest, and show
+    /// the fact it buried is back (ADR-020).
+    #[arg(long)]
+    undo: bool,
 }
 
 /// SplitMix64: small, deterministic, no dependency.
@@ -122,6 +128,8 @@ struct Event {
     latest: u64,
     by: String,
     refused: bool,
+    /// The stale write's item, if it was applied.
+    node: Option<NodeId>,
 }
 
 #[derive(Default)]
@@ -270,9 +278,10 @@ async fn main() {
                             let lost = record_ack(
                                 acknowledged.lock().unwrap().get_mut(&task).unwrap(),
                                 &recall.packed.items,
-                                w.node,
+                                w.node.clone(),
                             );
                             let reported = !w.stale_writes.is_empty();
+                            let node = w.node.clone();
                             let mut tl = tally.lock().unwrap();
                             tl.applied += 1;
                             tl.latencies.push(took);
@@ -289,6 +298,7 @@ async fn main() {
                                     latest: s.latest,
                                     by: s.by.to_string(),
                                     refused: false,
+                                    node: Some(node.clone()),
                                 });
                             }
                             break;
@@ -319,6 +329,7 @@ async fn main() {
                                         latest: s.latest,
                                         by: s.by.to_string(),
                                         refused: true,
+                                        node: None,
                                     });
                                 }
                             }
@@ -408,6 +419,11 @@ async fn main() {
         assert!(matches, "audit report differs from the demo's own counts");
     }
 
+    if args.undo {
+        let newest = acknowledged.lock().unwrap().clone();
+        undo_one(&engine, &t, &tl.events, &newest).await;
+    }
+
     if args.audit_to_neo4j {
         match audit_to_neo4j(&args, &run, &tasks, &tl.events).await {
             Ok(n) => println!(
@@ -478,6 +494,59 @@ fn about(session: &SessionId, task: &str) -> RecallRequest {
             ..Filters::default()
         },
         max_staleness: None,
+    }
+}
+
+/// Undoes the latest applied stale write that is still its task's newest acknowledged
+/// write, then recalls the task afresh: the fact it buried is back.
+async fn undo_one(
+    engine: &Engine,
+    t: &Tenant,
+    events: &[Event],
+    acknowledged: &HashMap<String, NodeId>,
+) {
+    let target = events
+        .iter()
+        .rev()
+        .find(|e| !e.refused && e.node.is_some() && e.node.as_ref() == acknowledged.get(&e.task));
+    let Some(e) = target else {
+        println!("  undo ...................... no stale write is still its task's newest");
+        return;
+    };
+    let node = e.node.clone().unwrap();
+    match engine.undo(t, &node, false, false).await {
+        Ok(Undo::Done { item, seq, .. }) => {
+            let reader = SessionId::new("after-undo").unwrap();
+            let r = engine.recall(t, about(&reader, &e.task)).await.unwrap();
+            assert!(
+                r.packed.items.iter().all(|i| i.id != node),
+                "undone item recalled"
+            );
+            let suffix = format!(" by {}", e.by);
+            let back = r
+                .packed
+                .items
+                .iter()
+                .filter(|i| i.text.ends_with(&suffix))
+                .max_by_key(|i| read_version(&e.task, std::slice::from_ref(*i)))
+                .map(|i| i.text.to_string());
+            println!(
+                "  undo ...................... removed \"{}\" (undo #{}), written by {} on #{} after #{} by {}",
+                item.text,
+                seq.unwrap_or_default(),
+                e.agent,
+                e.seen,
+                e.latest,
+                e.by
+            );
+            println!(
+                "    buried fact, back ....... \"{}\"",
+                back.as_deref().unwrap_or("(not found)")
+            );
+            assert!(back.is_some(), "the buried fact did not come back");
+        }
+        Ok(other) => println!("  undo ...................... not done: {other:?}"),
+        Err(err) => println!("  undo ...................... refused or failed: {err:?}"),
     }
 }
 

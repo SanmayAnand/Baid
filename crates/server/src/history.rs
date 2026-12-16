@@ -50,6 +50,33 @@ impl HistoryPath {
     }
 }
 
+/// How an undo ended, the `outcome` label of `baid_undos_total` (ADR-020). Dry runs are
+/// not counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndoOutcome {
+    /// Deleted, nothing in the way.
+    Done,
+    /// Refused with `undo_conflict`.
+    Refused,
+    /// Deleted with `force` over a conflict.
+    Forced,
+}
+
+impl UndoOutcome {
+    /// Every outcome, in label order.
+    pub const ALL: [UndoOutcome; 3] =
+        [UndoOutcome::Done, UndoOutcome::Refused, UndoOutcome::Forced];
+
+    /// The label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UndoOutcome::Done => "done",
+            UndoOutcome::Refused => "refused",
+            UndoOutcome::Forced => "forced",
+        }
+    }
+}
+
 /// One applied write.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteRecord {
@@ -71,8 +98,8 @@ pub struct WriteRecord {
     pub based_on: Vec<EntityView>,
     /// Entities the stale check could not cover (C2).
     pub unchecked: Vec<EntityId>,
-    /// For an undo: the undone write's number and item.
-    pub undoes: Option<(WriteSeq, NodeId)>,
+    /// For an undo: the undone write's number (if the history held it) and item.
+    pub undoes: Option<(Option<WriteSeq>, NodeId)>,
     /// For a forced undo: later writes that had built on the undone one.
     pub forced_over: Vec<WriteSeq>,
     /// The undo that removed this write's item, if any.
@@ -99,7 +126,10 @@ impl WriteRecord {
             j["node"] = json!(n);
         }
         if let Some((seq, node)) = &self.undoes {
-            j["undoes"] = json!({ "seq": seq, "node": node });
+            j["undoes"] = json!({ "node": node });
+            if let Some(seq) = seq {
+                j["undoes"]["seq"] = json!(seq);
+            }
             j["forced_over"] = json!(self.forced_over);
         }
         if let Some(by) = self.undone_by {
@@ -116,7 +146,12 @@ impl WriteRecord {
             .find(|v| &v.entity == entity)
     }
 
-    /// Every entity it names, written or relied on.
+    /// The ledger's view of every entity it names, written or relied on.
+    pub fn named_views(&self) -> impl Iterator<Item = &EntityView> {
+        self.entities.iter().chain(&self.based_on)
+    }
+
+    /// The entities this write named, written or relied on.
     pub fn named(&self) -> impl Iterator<Item = &EntityId> {
         self.entities
             .iter()
@@ -256,6 +291,8 @@ pub struct History {
     tenants: DashMap<TenantId, Mutex<Log>>,
     since: OffsetDateTime,
     evictions: AtomicU64,
+    /// `baid_undos_total`, by [`UndoOutcome`] in [`UndoOutcome::ALL`] order.
+    undos: [AtomicU64; 3],
 }
 
 impl Default for History {
@@ -275,7 +312,18 @@ impl History {
             tenants: DashMap::new(),
             since: OffsetDateTime::now_utc(),
             evictions: AtomicU64::new(0),
+            undos: Default::default(),
         }
+    }
+
+    /// Counts an undo under `outcome`.
+    pub fn count_undo(&self, outcome: UndoOutcome) {
+        self.undos[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `baid_undos_total{outcome}`.
+    pub fn undos(&self, outcome: UndoOutcome) -> u64 {
+        self.undos[outcome as usize].load(Ordering::Relaxed)
     }
 
     /// When this history began (the process start): no write before it is held.
@@ -485,6 +533,17 @@ impl History {
         ] {
             out.push_str(&format!(
                 "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+            ));
+        }
+        out.push_str(
+            "# HELP baid_undos_total Undos on the admin listener, by how they ended.\n\
+             # TYPE baid_undos_total counter\n",
+        );
+        for o in UndoOutcome::ALL {
+            out.push_str(&format!(
+                "baid_undos_total{{outcome=\"{}\"}} {}\n",
+                o.as_str(),
+                self.undos(o)
             ));
         }
         out

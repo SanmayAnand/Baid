@@ -953,11 +953,12 @@ components:
     UndoneWrite:
       type: object
       description: The write an undo removed.
-      required: [seq, node]
+      required: [node]
       properties:
         seq:
           type: integer
           minimum: 0
+          description: Omitted when the history no longer held the write (a forced undo).
         node:
           type: string
           description: The removed item's id.

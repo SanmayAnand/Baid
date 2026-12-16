@@ -21,6 +21,8 @@
 //! - **Neighbourhood**: memories mentioning the entity (hop 1, score 1.0), plus at `hops >= 2`
 //!   memories mentioning an entity co-mentioned with it (score 0.5).
 //! - **Entity**: the most recent memory mentioning the entity.
+//! - **Undo** (ADR-020): `item` reads one memory by id; `retract` returns it and
+//!   `DETACH DELETE`s it in one statement. Its entities stay.
 //! - **Write**: `CREATE` (or `MERGE` on `(tenant, idempotency_key)` when a key is given, so a
 //!   retried write is applied once), then `MERGE` the entities and `MENTIONS` edges.
 //!
@@ -149,6 +151,22 @@ const WRITE_TAIL: &str = "
         MERGE (e:BaidEntity {tenant: $tenant, id: eid})
         MERGE (m)-[:MENTIONS]->(e))
     RETURN m.id AS id, m.tenant AS tenant, m.version AS version";
+
+/// One memory by id, for an undo's dry run (ADR-020).
+const ITEM: &str = "
+    MATCH (m:BaidMemory {tenant: $tenant, id: $id})
+    WITH m, 1.0 AS score";
+
+/// Deletes one memory by id and returns it, for an undo (ADR-020). Its entities stay: other
+/// memories may mention them, and an entity no memory mentions matches nothing.
+const RETRACT: &str = "
+    MATCH (m:BaidMemory {tenant: $tenant, id: $id})
+    OPTIONAL MATCH (m)-[:MENTIONS]->(x:BaidEntity)
+    WITH m, collect(x.id) AS entities
+    WITH m, entities, m.id AS id, m.tenant AS tenant, m.text AS text, 1.0 AS score,
+         CASE WHEN m.as_of IS NULL THEN null ELSE m.as_of.epochMillis END AS as_of_ms
+    DETACH DELETE m
+    RETURN id, tenant, text, score, entities, as_of_ms";
 
 const WRITE_NEW: &str = "
     CREATE (m:BaidMemory {
@@ -929,6 +947,7 @@ impl Backend for BoltBackend {
             neighbourhood: true,
             change_feed: false,
             versions: true,
+            retract: true,
         }
     }
 
@@ -962,6 +981,30 @@ impl Backend for BoltBackend {
             .param("entities", entities);
         let rows = self.tx_rows(Some(tenant), q).await?;
         self.ack(tenant, &rows, fact)
+    }
+
+    async fn item(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        self.ensure_schema(tenant).await?;
+        let q = query(&format!("{ITEM}{RETURN_ITEM}"))
+            .param("tenant", tenant.as_str())
+            .param("id", node.as_str());
+        Ok(self.rows(tenant, q).await?.into_iter().next())
+    }
+
+    async fn retract(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        self.ensure_schema(tenant).await?;
+        let q = query(RETRACT)
+            .param("tenant", tenant.as_str())
+            .param("id", node.as_str());
+        Ok(self.rows(tenant, q).await?.into_iter().next())
     }
 
     async fn health(&self) -> Health {

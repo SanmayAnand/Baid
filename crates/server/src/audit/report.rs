@@ -121,6 +121,8 @@ pub struct Report {
     pub top_sessions: Vec<Top>,
     /// Lines that could not be read (a line cut short by a crash, or not an event).
     pub unreadable_lines: u64,
+    /// Undos made on the admin listener in the window (ADR-020).
+    pub undos: u64,
 }
 
 /// The fields of a line the report needs. Unknown fields are ignored, so newer lines
@@ -210,6 +212,7 @@ pub fn build(dir: &Path, tenant: &TenantId, from: Date, to: Date) -> io::Result<
         top_entities: Vec::new(),
         top_sessions: Vec::new(),
         unreadable_lines: 0,
+        undos: 0,
     };
     let mut entities: HashMap<String, Tally> = HashMap::new();
     let mut sessions: HashMap<String, Tally> = HashMap::new();
@@ -236,6 +239,8 @@ pub fn build(dir: &Path, tenant: &TenantId, from: Date, to: Date) -> io::Result<
                 match serde_json::from_slice::<Line>(text) {
                     // A write's history record (`[audit] writes`): not a finding.
                     Ok(l) if l.path == WritePath::Write => {}
+                    // An undo: counted, not a finding.
+                    Ok(l) if l.path == WritePath::Undo => report.undos += 1,
                     Ok(l) => match l.outcome {
                         Some(o) => count(&l, o, &mut counts, &mut entities, &mut sessions),
                         None => report.unreadable_lines += 1,
@@ -389,9 +394,11 @@ mod tests {
     }
 
     #[test]
-    fn write_lines_are_skipped_and_a_finding_without_an_outcome_is_unreadable() {
+    fn write_and_undo_lines_are_not_findings_and_one_without_an_outcome_is_unreadable() {
         let r = report_of(concat!(
             r#"{"path":"write","via":"remember","session":"s","seq":4,"entities":[{"id":"a","stale":true}]}"#,
+            "\n",
+            r#"{"path":"undo","session":"baid-admin","seq":9,"forced":false}"#,
             "\n",
             r#"{"path":"remember","session":"s","stale_writes":[{"entity":"a"}]}"#,
             "\n",
@@ -401,6 +408,7 @@ mod tests {
         assert_eq!(r.total.events, 1, "only the finding counts");
         assert_eq!(r.total.stale_writes.written, 1);
         assert_eq!(r.unreadable_lines, 1);
+        assert_eq!(r.undos, 1);
     }
 
     #[test]

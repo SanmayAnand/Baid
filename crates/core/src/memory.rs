@@ -87,6 +87,24 @@ impl MemoryBackend {
         id
     }
 
+    /// The item stored as `node`, if any.
+    pub fn item_now(&self, tenant: &TenantId, node: &NodeId) -> Option<MemoryItem> {
+        let all = self.lock();
+        let items = all.get(tenant)?;
+        items
+            .iter()
+            .find(|e| &e.item.id == node)
+            .map(|e| e.item.clone())
+    }
+
+    /// Deletes the item stored as `node` and returns it, if it was there.
+    pub fn retract_now(&self, tenant: &TenantId, node: &NodeId) -> Option<MemoryItem> {
+        let mut all = self.lock();
+        let items = all.get_mut(tenant)?;
+        let i = items.iter().position(|e| &e.item.id == node)?;
+        Some(items.remove(i).item)
+    }
+
     /// Runs queries synchronously.
     pub fn query_now(&self, tenant: &TenantId, queries: &[BackendQuery]) -> Vec<BackendResult> {
         let all = self.lock();
@@ -248,6 +266,7 @@ impl Backend for MemoryBackend {
             neighbourhood: true,
             change_feed: false,
             versions: true,
+            retract: true,
         }
     }
 
@@ -265,5 +284,21 @@ impl Backend for MemoryBackend {
 
     async fn health(&self) -> Health {
         Health::Up
+    }
+
+    async fn item(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        Ok(self.item_now(tenant, node))
+    }
+
+    async fn retract(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        Ok(self.retract_now(tenant, node))
     }
 }

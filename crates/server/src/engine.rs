@@ -79,6 +79,9 @@ use crate::failopen::{fallback_pack, Component, ComponentPolicy, FailOpen, Tenan
 use crate::history::{EntityHistory, History, HistoryPath, WriteRecord};
 use crate::http::error::ApiError;
 
+mod undo;
+pub use undo::{Conflict, ConflictReason, Later, Undo, UndoError, ADMIN_SESSION};
+
 /// What a recall returns.
 #[derive(Clone, Debug)]
 pub struct Recall {
@@ -1365,6 +1368,11 @@ impl Engine {
             undone_by: None,
         };
         self.audit.record_write(&t.id, &record, self.fo.counters());
+        self.insert_history(t, record);
+    }
+
+    /// Adds `record` to the tenant's history, within its cap.
+    fn insert_history(&self, t: &Tenant, record: WriteRecord) {
         let cap = usize::try_from(t.config.history_max_records).unwrap_or(usize::MAX);
         self.fo.run(Component::Sessions, || {
             self.history.insert(&t.id, record, cap)

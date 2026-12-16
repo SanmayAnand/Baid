@@ -259,7 +259,8 @@ class EntityView(_Response):
 class UndoneWrite(_Response):
     """The write an undo removed."""
 
-    seq: int
+    seq: int | None = None
+    """`None` when BAiD's history no longer held the write (a forced undo)."""
     node: str
 
 

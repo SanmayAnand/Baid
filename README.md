@@ -99,6 +99,24 @@ curl "http://127.0.0.1:7071/audit/acme/events?from=2026-12-07"                # 
 baid audit report --tenant acme --from 2026-12-01 --dir /var/lib/baid/audit    # server down, or copied files
 ```
 
+**Why and undo** ([ADR-020](docs/adr/020-why-and-undo.md)). BAiD keeps a bounded history
+of recent writes in memory (`history_max_records` per tenant, since BAiD last started):
+`GET /v1/entities/{entity}/history` shows who wrote an entity and what each writer had seen,
+so a stale write leads to the write it missed (also `why` in the SDK and the MCP bridge).
+An operator can then undo a stale `remember` on the admin listener: deleting its item makes
+the teammate's fact it buried the newest again. A delete cannot be reversed; the answer
+carries the item's text, the only copy left.
+
+```bash
+curl -X POST http://127.0.0.1:7071/undo/acme -d '{"node":"7f9c...","dry_run":true}'  # what it would remove, and what came after
+curl -X POST http://127.0.0.1:7071/undo/acme -d '{"node":"7f9c..."}'                 # 409 undo_conflict if later writes built on it
+```
+
+Undo refuses (`undo_conflict`) when later writes were made by sessions that had seen the
+write, when the history no longer holds it, or while a teammate's write to its entities is
+in flight; `"force":true` goes ahead and records what it went over. Store-wrapper writes have
+no undo.
+
 ### What it does not catch
 
 Details in [ADR-012](docs/adr/012-guard-stale-writes-shadow.md):

@@ -139,6 +139,12 @@ async fn metrics_count_stale_writes_made_through_the_api() {
     assert_eq!(value(&text, "baid_history_records"), 3, "{text}");
     assert!(value(&text, "baid_history_bytes") > 0, "{text}");
     assert_eq!(value(&text, "baid_history_evictions_total"), 0, "{text}");
+    for outcome in ["done", "refused", "forced"] {
+        assert!(
+            text.contains(&format!("baid_undos_total{{outcome=\"{outcome}\"}} 0\n")),
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test]

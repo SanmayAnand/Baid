@@ -80,6 +80,9 @@ pub struct Capabilities {
     pub change_feed: bool,
     /// Returns a version per node.
     pub versions: bool,
+    /// Can read and delete one item by id ([`crate::Backend::item`],
+    /// [`crate::Backend::retract`]): what an undo needs (ADR-020).
+    pub retract: bool,
 }
 
 impl Default for Capabilities {
@@ -91,6 +94,7 @@ impl Default for Capabilities {
             neighbourhood: false,
             change_feed: false,
             versions: false,
+            retract: false,
         }
     }
 }

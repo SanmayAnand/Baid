@@ -151,6 +151,17 @@ impl Sessions {
             .reserve(tenant, session, entities, now, ttl, source, alloc)
     }
 
+    /// Entities with another session's write in flight (see [`Ledger::in_flight`]).
+    pub fn in_flight(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        entities: &[EntityId],
+        now: Instant,
+    ) -> Vec<(EntityId, SessionId)> {
+        self.guard.in_flight(tenant, session, entities, now)
+    }
+
     /// How the ledger stands for `entities` as seen by the session (see [`Ledger::views`]).
     pub fn views(
         &self,

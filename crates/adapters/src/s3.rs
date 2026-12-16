@@ -32,6 +32,10 @@
 //! marker always points at an existing item. A write that fails halfway can leave an item
 //! without some markers; the engine treats that write's entities as written (G15), and an
 //! idempotent retry stores the item again.
+//!
+//! An undo (ADR-020, `retract`) goes the other way: the markers first, then the item. A
+//! crash in between leaves an item reachable only by the unfiltered scan, as a half-done
+//! write does; retracting it again finishes the job.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -563,7 +567,9 @@ impl S3Backend {
             .await?;
         Ok(crate::StoredCounts { memories, entities })
     }
+}
 
+impl S3Backend {
     /// Deletes objects; one already gone counts as deleted.
     async fn delete_all(&self, paths: Vec<Path>) -> Result<(), BackendError> {
         stream::iter(paths)
@@ -578,6 +584,14 @@ impl S3Backend {
             .await
             .map(|_| ())
     }
+}
+
+/// `node` as an id this adapter makes (hex digits and `-`), or `None`: an id from elsewhere
+/// never becomes part of an object key.
+fn s3_id(node: &NodeId) -> Option<String> {
+    let id = node.as_str();
+    (!id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+        .then(|| id.to_owned())
 }
 
 /// Score descending; ties newest first (ids sort newest first).
@@ -600,6 +614,7 @@ impl Backend for S3Backend {
             neighbourhood: true,
             change_feed: false,
             versions: false,
+            retract: true,
         }
     }
 
@@ -620,6 +635,49 @@ impl Backend for S3Backend {
 
     async fn write(&self, tenant: &TenantId, fact: &Fact) -> Result<WriteAck, BackendError> {
         self.bounded(self.write_inner(tenant, fact)).await
+    }
+
+    async fn item(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        let Some(id) = s3_id(node) else {
+            return Ok(None);
+        };
+        let stored = self.bounded(self.load(tenant, &[id])).await?;
+        stored
+            .into_iter()
+            .next()
+            .map(|s| self.item(s, 1.0))
+            .transpose()
+    }
+
+    async fn retract(
+        &self,
+        tenant: &TenantId,
+        node: &NodeId,
+    ) -> Result<Option<MemoryItem>, BackendError> {
+        let Some(id) = s3_id(node) else {
+            return Ok(None);
+        };
+        self.bounded(async {
+            let Some(s) = self.load(tenant, &[id]).await?.into_iter().next() else {
+                return Ok(None);
+            };
+            let mut paths: Vec<Path> = s
+                .entities
+                .iter()
+                .map(|e| self.marker_path(tenant, e, &s.id))
+                .collect();
+            if let Some(key) = &s.idempotency_key {
+                paths.push(self.idem_path(tenant, key));
+            }
+            self.delete_all(paths).await?;
+            self.delete_all(vec![self.item_path(tenant, &s.id)]).await?;
+            self.item(s, 1.0).map(Some)
+        })
+        .await
     }
 
     async fn health(&self) -> Health {
