@@ -127,7 +127,10 @@ async def test_protect_refuses_and_agents_retry(
 ) -> None:
     ledger = Ledger("protect")
     with_ledger(example, monkeypatch, ledger)
-    lost = await example.run(example.Settings(**FAST))
+    # Which agent wins each race on the 3 shared tasks depends on scheduling: locally the
+    # worst update needed up to 7 refusals in 300 runs, and a slow CI runner once reached
+    # the example's default of 10 (#116). A wide limit keeps "every update made it" exact.
+    lost = await example.run(example.Settings(tries=40, **FAST))
     out = capsys.readouterr().out
     assert ledger.findings > 0
     assert line("writes applied", 30, out)  # every update made it in the end

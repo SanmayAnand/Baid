@@ -44,14 +44,13 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 13 | **ADR-017, record the write on check** (owner, 2026-12-03): the wrapper-mode window between a passing check and the write's report is the main gap left in protect mode (I3: 19-32 of 100 updates lost at 0-40 ms think times, 2-7 at 400 ms). An ADR decides how to close it (an opt-in reservation on check, or version tokens checked at report time); it is written after S7 and built later, tested against a real BAiD in CI. |
 | 14 | **After C8** (owner, 2026-12-09): a `remember` the backend rejects keeps its assumed write; restoring the previous writer is not built (the cost is one needless refusal and re-read, and a rollback could undo a teammate's write recorded in between). It is counted (`baid_remembers_rejected_total`) and documented in ADR-017; if the count shows it is common, restoring is reconsidered. Two write numbers per `remember` are accepted and documented. The reservation counters get a `source` label (`wrapper`, `proxy`) so the wrapper numbers keep their meaning. The two `openapi.yaml` description edits proposed in #64 are approved. |
 
-## Where things stand (2026-11-29)
+## Where things stand (2026-12-17)
 
-- Upstream `main` has: recall/remember over HTTP, the adapters, the RAM cache, fail open,
-  write numbers; stale-write detection TG1-TG4 (#15-#17); the G29 Bolt fix and `url` 2.5.9
-  (#20); C1 `stale_write` not retryable (#20); the docs for the current direction (#20, #24);
-  C2 unchecked writes (#22); C4 refusals over HTTP (#26); C3 `/metrics` (#28).
-- Fork `main` is level with upstream. `park/t19` holds the T19 work for track A;
-  `backup/main-2026-11-28` holds the old fork history.
+- Memory safety is built: stale-write detection TG1-TG4 (#15-#17), C1-C9, the Python SDK and
+  LangGraph wrapper (S0-S9, I1-I5), the audit log (P1), the MCP server (P3), the overhead
+  benchmark (P4), and "why" and "undo" (P5-P8, #109-#118). TG5/I2 stay deferred.
+- Track A: T19-T23 are done (#107, #119, #120, #122, #124); next is T24, the executor.
+- Fork `main` is level with upstream. `park/t19` and `backup/main-2026-11-28` keep old work.
 
 ## ADR numbers
 
@@ -110,7 +109,7 @@ The SDK and the server share **one artefact**: `api/openapi.yaml`.
 
 | ID | Goal | Touches | Depends on | Done when | Size | State |
 | --- | --- | --- | --- | --- | --- | --- |
-| C1 | 409 `stale_write` gets `retryable: false` | `server/src/http/error.rs`, `api/openapi.yaml` | none | error-table test says `false`; openapi says "recall, rebuild, write again" | S | [~] in the folder, verified; follow-up PR (#16 merged without it) |
+| C1 | 409 `stale_write` gets `retryable: false` | `server/src/http/error.rs`, `api/openapi.yaml` | none | error-table test says `false`; openapi says "recall, rebuild, write again" | S | [x] #20 |
 | C2 | Count unchecked writes: writes naming no entities, and entities (in `entities` or `based_on`) another session wrote that this session never saw | `session/src/guard.rs`, `server/src/engine.rs`, `failopen.rs`, `http/api.rs`, `api/openapi.yaml`, tests | — | counters `baid_unchecked_writes_total` and `baid_unchecked_entities_total`; `unchecked` list on the remember response, omitted when empty; counted only after the ack | M | [x] |
 | C3 | Export counters on the admin listener's `/metrics` (slice of T21) | `server` admin router, `failopen.rs`, `deploy/` | none | `GET :7071/metrics` serves every counter in Prometheus text format; `crates/server/tests/metrics.rs` drives stale and unchecked writes through the API and scrapes it | M | [x] |
 | C4 | Stale writes over real HTTP: 409 body, `stale_writes`, `stale_reads` through the router | `server/tests/api.rs` | C1 | protect-mode tests drive two sessions through axum: 409 with `retryable: false`, nothing written, retry succeeds after a recall; `based_on` refusal | S | [x] |
@@ -133,7 +132,7 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | S4 | Sessions: `client.session("planner")`, generated id if none, `async with` ends it | `session.py` | S3 | tests for generated id, close on exit and on error | S | [x] |
 | S5 | Sync wrapper | `sync.py` | S4 | same suite passes on both | S | [x] |
 | S6 | Protect helper: `remember_or_rebuild(fact, rebuild)`, bounded attempts | `guard.py` | S3 | succeeds after one rebuild; gives up after N with the last error | S | [x] |
-| S7 | Integration tests against a real `baid` (memory adapter) in CI | `python/tests/integration/`, workflow | S4, C4 | 409 in protect and `stale_writes` in shadow, end to end | M | [[x] |
+| S7 | Integration tests against a real `baid` (memory adapter) in CI | `python/tests/integration/`, workflow | S4, C4 | 409 in protect and `stale_writes` in shadow, end to end | M | [x] |
 | S8 | Package readiness: version, README quick start, sdist and wheel (publishing is the owner's) | `python/` | S5 | `python -m build` works; quick start runs | S | [x] **Done (2026-12-10):** version 0.1.0; README rewritten as the PyPI page with a quick start (`examples/quickstart.py`, run against a real BAiD in both modes by the integration tests); `LICENSE`/`NOTICE` copies in both builds; CI job `sdist and wheel` builds, runs `twine check --strict` and the unit tests from the sdist against the installed wheel; `RELEASING.md` for the owner. **Published 2026-12-10** as `baid-sdk` 0.1.0 (PyPI refused `baid`, too close to `bald`), tag and GitHub release `python-v0.1.0` |
 | S9 | SDK 0.1.1, the next SDK release: when nothing answers at `BAID_URL` (connection refused or connect timeout), `BaidUnavailable` says so and asks whether BAiD is running at that URL, instead of only "timed out" (on Windows a closed loopback port times out rather than refusing); other SDK fixes found meanwhile go in the same release | `python/src/baid/client.py`, `sync.py`, `CHANGELOG.md` | S8 | unit tests for refused and connect-timeout messages in both clients; released as 0.1.1 by the owner (`RELEASING.md`) | S | [x] **Built (2026-12-10), released by the owner:** the connection message, and the backoff fix from R5 (owner's OK): past 1 s, wait for expiry only when the same reservation blocks again (`backoff(attempt, previous)`; ADR-017 amended); Neo4j demo with 50 agents 63-92 s -> 8-9 s, 0 lost; a dead agent still blocks teammates until expiry (crash run: 30.1 s, 0 lost) |
 
@@ -144,8 +143,8 @@ C1 blocks the SDK's error layer (S3, S6). C5 blocks the LangGraph wrapper (I1).
 | I0 | Decide how BAiD reaches the store | ADR-014 | — | decided: ledger for wrappers, proxy for HTTP/MCP | S | [x] |
 | I1 | LangGraph `BaseStore` wrapper (`baid[langgraph]` extra): wraps the team's store, entity ids from namespace and key, reports reads and writes through C5, falls back and counts unguarded writes when BAiD is unreachable | `python/src/baid/langgraph.py`, tests | C5, S4, S0 | LangGraph's store tests pass on the wrapper; a stale write shows in shadow | L | [x] |
 | I2 | TG5 Postgres adapter for the proxy path | `adapters/src/postgres.rs`, compose, `contract.yml` | a team asks | deferred | L | deferred |
-| I3 | Example: five LangGraph agents on one store, stale writes shown | `python/examples/` | I1 | runs in under a minute | M | [[x] |
-| I4 | Fallback test: BAiD stopped, the wrapper keeps writing, unguarded count rises | `python/tests/integration/` | I1, S7 | test stops the server mid-run | S | [[x] |
+| I3 | Example: five LangGraph agents on one store, stale writes shown | `python/examples/` | I1 | runs in under a minute | M | [x] |
+| I4 | Fallback test: BAiD stopped, the wrapper keeps writing, unguarded count rises | `python/tests/integration/` | I1, S7 | test stops the server mid-run | S | [x] |
 | I5 | Wrappers reserve on check (ADR-017): clients get `reserve` and `release`; `StaleWrite.pending`/`assumed`/`expires_in_ms`, `StaleWriteError.pending` and `backoff(attempt)`; `BaidStore` reserves by default (`reserve=False` to opt out), bounds its store write (`store_timeout`, default 10 s, at most half the reservation's time left), releases when the store call errors, raises `TimeoutError` without releasing on timeout (`stats.store_timeouts`); shadow warning names assumed writes; example backs off on `pending`; `python/CHANGELOG.md` started, the default change in the release notes; README tables re-measured | `python/`, `python/examples/` | C7 | `langgraph_team.py` protect: 0 lost in six runs each at `--think-ms` 0, 40 and 400, recording refusals (pending among them), max refusals and longest wait per update, give-ups and time; one run with an agent killed between check and store write, session left open: 0 lost, teammates' blocked time recorded; live tests: teammate refused with `pending` while a wrapper is held, an expired reservation reported `assumed`, a timed-out store write keeps its reservation. **Done (2026-12-09):** 0 lost in all 18 protect runs (refusals, pending, worst update and time per think time in ADR-017 and `python/examples/README.md`); killed agent: 0 lost, teammates blocked 30.1 s at the default `reservation_ttl`; 4 live tests (plus a released store failure); a reserving check is retried only when BAiD never got it | M | [x] |
 
 ### P: product
@@ -171,7 +170,7 @@ T19 are in `docs/build-plan.md` on the T19 branch.
 | A1 | T19: finish trace replay mode `off` from the T19 branch (`ReplayArgs`, `replay_cmd`, `report_cmd`) and publish a baseline | `crates/memharness`, `bench/traces/` | patch (b) | `just check` green; one `small` replay report per locality profile | M | [x] four real-time Neo4j profiles in `bench/reports/` |
 | A2 | T20: replay mode `cache-only` (BAiD's cache against `off`) | `crates/memharness` | A1 | report shows memory wait and accuracy against `off` | M | [x] paired replay and Lean verification |
 | A3 | T21: telemetry (metrics, `/metrics`, tracing, OTLP) | `crates/telemetry`, `server` | C3 (its first slice) | every counter exported; dashboards read them | M | [x] Prometheus, operation spans, OTLP/gRPC and engine dashboard |
-| A4 | T22-T26: session window and think time, neighbour predictor, executor with deadlines, budget governor, speculative entries | `session`, `predict`, `exec`, `cache` | A2, A3 | prefetch precision and waste measured | L | [ ] |
+| A4 | T22-T26: session window and think time, neighbour predictor, executor with deadlines, budget governor, speculative entries | `session`, `predict`, `exec`, `cache` | A2, A3 | prefetch precision and waste measured | L | [~] T22 session window (#122) and T23 neighbour predictor (#124) done; T24-T26 remain |
 | A5 | T27-T28: batched reads (Bolt `UNWIND`, S3 coalescing); replay mode `prefetch`, target: memory wait cut by at least 50% | `adapters`, `memharness` | A4 | report across all four locality profiles | L | [ ] |
 | A6 | T29-T31: ranked packing with dedupe and tiktoken counts; transition and popularity predictors; partial hits | `pack`, `predict` | A5 | tokens per task measured against `off` | L | [ ] |
 | A7 | T36: NVMe tier | `cache` | A2 | hit rate and latency with the disk tier | M | [ ] |
