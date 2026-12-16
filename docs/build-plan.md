@@ -94,7 +94,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
 ### Phase 4: prefetch (track A)
 - [x] **T21** Admin Prometheus counters, engine and HTTP tracing, optional OTLP/gRPC export, and the provisioned engine dashboard.
-- [ ] **T22** Session tracker: window, think-time EWMA, cancel tokens. (Already there from T08: per-session last write for read-your-writes, idle expiry via housekeeping.)
+- [x] **T22** Session tracker (when prefetch is enabled): the last 16 successful recalls, most recent entities first (up to 4,096), response-to-next-request EWMA (weight 1/4), cancellation on the next recall, end or idle expiry. The session window test and Lean check cover a delayed backend and cache hits. T23 supplies query classes.
 - [ ] **T23** Query classes and the neighbour predictor.
 - [ ] **T24** Executor: deadlines, cancellation, task state metrics.
 - [ ] **T25** Budget governor: token buckets, global cap, auto-off.

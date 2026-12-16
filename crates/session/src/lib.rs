@@ -1,8 +1,9 @@
 //! Session tracking.
 //!
-//! So far: the last write each session made (for read-your-writes), when it was last seen
+//! The last write each session made (for read-your-writes), when it was last seen
 //! (for idle expiry), what it has seen of each entity (for stale-write detection,
-//! [`guard`]), and reservations made by store wrappers and by `remember` (ADR-017). The recall window and think-time estimate come with plan T22.
+//! [`guard`]), and reservations made by store wrappers and by `remember` (ADR-017).
+//! The predictor reads a bounded recall window and a response-to-request think-time estimate.
 
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,10 @@ use baid_core::{EntityId, SessionId, TenantId, WriteSeq};
 use dashmap::DashMap;
 
 pub mod guard;
+mod window;
+
+pub use window::RecallStart;
+use window::Window;
 
 pub use guard::{
     Before, Ending, EntityView, Expired, Ledger, ReadView, Report, ReservationId, Reserved, Source,
@@ -17,10 +22,21 @@ pub use guard::{
     MAX_RESERVATION_ID, MAX_SEEN_PER_SESSION,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct State {
     last_write: WriteSeq,
     last_seen: Instant,
+    window: Option<Box<Window>>,
+}
+
+impl State {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_write: 0,
+            last_seen: now,
+            window: None,
+        }
+    }
 }
 
 /// All live sessions, keyed by tenant and session id.
@@ -40,11 +56,8 @@ impl Sessions {
     pub fn touch(&self, tenant: &TenantId, session: &SessionId, now: Instant) {
         self.map
             .entry((tenant.clone(), session.clone()))
-            .and_modify(|s| s.last_seen = now)
-            .or_insert(State {
-                last_write: 0,
-                last_seen: now,
-            });
+            .and_modify(|s| s.last_seen = s.last_seen.max(now))
+            .or_insert_with(|| State::new(now));
     }
 
     /// Write sequence number of the session's most recent write (0 if none). A cached
@@ -61,11 +74,11 @@ impl Sessions {
             .entry((tenant.clone(), session.clone()))
             .and_modify(|s| {
                 s.last_write = s.last_write.max(seq);
-                s.last_seen = now;
+                s.last_seen = s.last_seen.max(now);
             })
-            .or_insert(State {
+            .or_insert_with(|| State {
                 last_write: seq,
-                last_seen: now,
+                ..State::new(now)
             });
     }
 

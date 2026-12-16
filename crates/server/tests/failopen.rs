@@ -462,6 +462,20 @@ async fn a_packer_panic_uses_the_fallback_within_budget() {
 }
 
 #[tokio::test]
+async fn unavailable_session_tracker_skips_the_cache_and_still_answers() {
+    let r = rig();
+    r.cached_v1().await;
+    for _ in 0..ComponentPolicy::default().threshold {
+        r.engine.fail_open().panicked(Component::Sessions);
+    }
+    assert_eq!(r.engine.degraded().components, [Component::Sessions]);
+    r.backend.inner.seed(&acme(), "acme v2", &["acme"]);
+    let result = r.recall("s", "acme").await.unwrap();
+    assert_eq!(result.outcome, CacheOutcome::Miss);
+    assert_eq!(texts(&result), ["acme v1", "acme v2"]);
+}
+
+#[tokio::test]
 async fn the_component_breaker_bypasses_a_packer_that_keeps_panicking() {
     let r = rig_with(
         "30s",
@@ -684,6 +698,12 @@ async fn stale_is_served_within_the_window_for_qualifying_errors_only() {
         r.backend.down(Some(err.clone()));
         let got = r.recall("s", "acme").await.unwrap();
         assert_eq!(got.outcome, CacheOutcome::Stale, "{err:?}");
+        let (view, _) = r
+            .engine
+            .sessions()
+            .prediction_view(&acme(), &sid("s"), r.backend.id())
+            .unwrap();
+        assert_eq!(view.last().unwrap().outcome, CacheOutcome::Stale);
         assert_eq!(texts(&got), ["acme v1"]);
         assert!(got.age.is_some());
         assert_eq!(r.counters().stale_served(), 1);
@@ -698,6 +718,11 @@ async fn stale_is_served_within_the_window_for_qualifying_errors_only() {
         "backend_error",
         "a rejection is a real answer, not an outage"
     );
+    assert!(r
+        .engine
+        .sessions()
+        .prediction_view(&acme(), &sid("s"), r.backend.id())
+        .is_none());
 }
 
 #[tokio::test]
