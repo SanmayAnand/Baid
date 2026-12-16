@@ -39,17 +39,18 @@ pub struct RecallStart {
     id: (TenantId, SessionId),
     lifetime: Arc<()>,
     number: u64,
+    candidate_limit: usize,
 }
 
 impl Sessions {
     /// Record activity and read the write floor under one lock. Supersede outstanding
-    /// predictions even if the next request ultimately fails or tracking is switched off.
+    /// predictions even if the request fails. A missing candidate limit disables tracking.
     pub fn begin_recall(
         &self,
         tenant: &TenantId,
         session: &SessionId,
         now: Instant,
-        enabled: bool,
+        candidate_limit: Option<usize>,
     ) -> (WriteSeq, Option<RecallStart>) {
         let id = (tenant.clone(), session.clone());
         let mut state = self
@@ -58,12 +59,12 @@ impl Sessions {
             .or_insert_with(|| State::new(now));
         state.last_seen = state.last_seen.max(now);
         let floor = state.last_write;
-        if !enabled {
+        let Some(candidate_limit) = candidate_limit else {
             let old = state.window.take();
             drop(state);
             drop(old);
             return (floor, None);
-        }
+        };
         let w = state.window.get_or_insert_with(Box::default);
         w.latest = w.latest.wrapping_add(1);
         w.ready = false;
@@ -80,6 +81,7 @@ impl Sessions {
             id,
             lifetime: Arc::clone(&w.lifetime),
             number: w.latest,
+            candidate_limit,
         };
         let old = w.work.take();
         drop(state);
@@ -91,6 +93,7 @@ impl Sessions {
 
     /// Record the entities named or actually shown, in first occurrence order. Never
     /// recreate an ended session or credit a late reply to a new session with the same id.
+    /// Only the newest request gets a bounded MRU prefix for prediction, from this same lock.
     pub fn finish_recall<'a>(
         &self,
         start: RecallStart,
@@ -99,9 +102,9 @@ impl Sessions {
         outcome: CacheOutcome,
         entities: impl Iterator<Item = &'a EntityId>,
         at: Instant,
-    ) {
+    ) -> Vec<EntityId> {
         if key.tenant() != &start.id.0 {
-            return;
+            return Vec::new();
         }
         let mut seen = HashSet::new();
         let mut record = RecallRecord {
@@ -118,13 +121,13 @@ impl Sessions {
                 .cloned(),
         );
         let Some(mut state) = self.map.get_mut(&start.id) else {
-            return;
+            return Vec::new();
         };
         let Some(w) = state.window.as_mut() else {
-            return;
+            return Vec::new();
         };
         if !Arc::ptr_eq(&w.lifetime, &start.lifetime) {
-            return;
+            return Vec::new();
         }
         if let Some(last) = w.recent.back() {
             record.at = record.at.max(last.at);
@@ -140,10 +143,18 @@ impl Sessions {
         }
         w.response = Some(record.at);
         w.recent.push_back(record);
-        if start.number == w.latest {
+        let head = if start.number == w.latest {
             w.ready = true;
-        }
+            w.entities
+                .iter()
+                .take(start.candidate_limit)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         state.last_seen = state.last_seen.max(at);
+        head
     }
 
     /// Snapshot on demand. A caller can cancel its own child without cancelling siblings.
@@ -201,7 +212,7 @@ mod tests {
         let t = Instant::now();
         let at = |n| t + Duration::from_secs(n);
         let view = |tenant| sessions.prediction_view(tenant, id, adapter.clone());
-        let begin = |n| sessions.begin_recall(&a, id, at(n), true).1.unwrap();
+        let begin = |n| sessions.begin_recall(&a, id, at(n), Some(2)).1.unwrap();
         let finish = |ticket, n| {
             let entity = EntityId::new(format!("e{n}")).unwrap();
             sessions.finish_recall(
@@ -211,7 +222,7 @@ mod tests {
                 CacheOutcome::Hit,
                 [&entity].into_iter(),
                 at(n),
-            );
+            )
         };
         finish(begin(0), 1);
         let (_, child) = view(&a).unwrap();
@@ -220,8 +231,8 @@ mod tests {
         assert!(!sibling.is_cancelled());
         let slow = begin(3);
         assert!(sibling.is_cancelled());
-        finish(begin(6), 7);
-        finish(slow, 8);
+        assert_eq!(finish(begin(6), 7).len(), 2);
+        assert!(finish(slow, 8).is_empty());
         let (v, token) = view(&a).unwrap();
         assert_eq!(v.think_time, Some(Duration::from_secs(2)));
         assert_eq!(
@@ -235,7 +246,7 @@ mod tests {
         let late = begin(10);
         sessions.end(&a, id);
         finish(begin(11), 12);
-        finish(late, 13);
+        assert!(finish(late, 13).is_empty());
         let (v, token) = view(&a).unwrap();
         assert_eq!(v.recent.len(), 1);
         assert_eq!(v.last().unwrap().at, at(12));

@@ -25,6 +25,7 @@ use tokio::sync::Notify;
 /// closed) before replying. Writes are not gated.
 struct Gated {
     inner: MemoryBackend,
+    supports_neighbours: bool,
     closed: std::sync::atomic::AtomicBool,
     gate: Notify,
     waiting: AtomicUsize,
@@ -35,6 +36,7 @@ impl Gated {
     fn new() -> Arc<Self> {
         Arc::new(Gated {
             inner: MemoryBackend::new(),
+            supports_neighbours: true,
             closed: std::sync::atomic::AtomicBool::new(true),
             gate: Notify::new(),
             waiting: AtomicUsize::new(0),
@@ -62,7 +64,10 @@ impl Backend for Gated {
         self.inner.id()
     }
     fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
+        Capabilities {
+            neighbourhood: self.supports_neighbours,
+            ..self.inner.capabilities()
+        }
     }
     async fn query_batch(
         &self,
@@ -264,6 +269,8 @@ async fn reservation_read_schedules() {
     use baid_core::GuardMode::{Protect, Shadow};
     use session::Ending::{Confirmed, Expired, Released};
 
+    // Single-threaded libtest prints its test name without a newline before the first row.
+    println!();
     let mut failures = Vec::new();
     for end in [Released, Expired, Confirmed] {
         for mode in [Protect, Shadow] {
@@ -492,4 +499,52 @@ async fn session_window_trace() {
     e.recall(&t, r.clone()).await.unwrap();
     assert!(previous.unwrap().is_cancelled());
     assert!(snapshot().is_none());
+}
+
+#[tokio::test]
+async fn neighbours_are_proposals_only() {
+    for supported in [true, false] {
+        let mut b = Gated::new();
+        Arc::get_mut(&mut b).unwrap().supports_neighbours = supported;
+        b.open();
+        let e = engine(b.clone());
+        let mut t = tenant();
+        b.inner.seed(
+            &t.id,
+            "Acme renewal",
+            &["project:sky", "account:acme", "team:ops"],
+        );
+        let mut r = req("s", "Acme renewal");
+        r.filters
+            .entity_ids
+            .push(EntityId::new("account:acme").unwrap());
+        Arc::make_mut(&mut t.config).prefetch.k = 2;
+        let first = e.recall(&t, r.clone()).await.unwrap();
+        let (view, _) = e
+            .sessions()
+            .prediction_view(&t.id, &r.session, b.id())
+            .unwrap();
+        assert_eq!(
+            view.last().unwrap().class,
+            predict::classify(
+                "Beta renewal",
+                [&EntityId::new("account:beta").unwrap()].into_iter()
+            )
+        );
+        assert_eq!(first.predictions.len(), if supported { 2 } else { 0 });
+        if supported {
+            assert_eq!(first.predictions[0].query.entities(), r.filters.entity_ids);
+            assert_eq!(
+                first.predictions[1].query.entities()[0].as_str(),
+                "project:sky"
+            );
+        }
+        Arc::make_mut(&mut t.config).prefetch.min_confidence = 1.0;
+        let hit = e.recall(&t, r.clone()).await.unwrap();
+        assert_eq!(hit.predictions.len(), usize::from(supported));
+        assert_eq!(hit.packed, first.packed);
+        Arc::make_mut(&mut t.config).prefetch.enabled = false;
+        assert!(e.recall(&t, r).await.unwrap().predictions.is_empty());
+        assert_eq!(b.query_calls.load(Ordering::SeqCst), 1);
+    }
 }

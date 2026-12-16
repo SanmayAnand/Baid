@@ -95,7 +95,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 ### Phase 4: prefetch (track A)
 - [~] **T21** Telemetry: metrics, Prometheus `/metrics`, tracing, OTLP feature. `/metrics` on the admin listener is done (C3, #28); tracing and OTLP remain.
 - [x] **T22** Session tracker (when prefetch is enabled): the last 16 successful recalls, most recent entities first (up to 4,096), response-to-next-request EWMA (weight 1/4), cancellation on the next recall, end or idle expiry. The session window test and Lean check cover a delayed backend and cache hits. T23 supplies query classes.
-- [ ] **T23** Query classes and the neighbour predictor.
+- [x] **T23** Hashed query templates and one-hop neighbourhood proposals. Rank distinct entities by recency, apply the tenant’s candidate limit and confidence threshold, and count eligible proposals in `baid_neighbour_candidates_total`. T24 executes them.
 - [ ] **T24** Executor: deadlines, cancellation, task state metrics.
 - [ ] **T25** Budget governor: token buckets, global cap, auto-off.
 - [ ] **T26** Speculative entries; precision and waste metrics.

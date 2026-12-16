@@ -2076,6 +2076,10 @@ dependencies = [
 [[package]]
 name = "predict"
 version = "0.1.0"
+dependencies = [
+ "baid-core",
+ "blake3",
+]
 
 [[package]]
 name = "proc-macro-crate"
@@ -2827,6 +2831,7 @@ dependencies = [
  "mcp",
  "neo4rs",
  "pack",
+ "predict",
  "proptest",
  "reqwest",
  "rmcp",

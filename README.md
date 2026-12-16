@@ -233,7 +233,7 @@ crates/
   adapters/     Bolt (Neo4j), S3, in-memory; retries, timeouts, circuit breaker
   exec/         single-flight loads (the prefetch executor comes here)
   pack/         trim to a token budget (ranking and dedupe planned)
-  predict/      next-recall predictors (planned)
+  predict/      query classes and one-hop neighbourhood proposals
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
   mcp/          MCP server: the recall and remember tools, served by `baid mcp` over stdio
