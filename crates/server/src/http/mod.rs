@@ -7,14 +7,15 @@ pub mod error;
 use std::any::Any;
 
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{Response, StatusCode};
+use axum::extract::{MatchedPath, State};
+use axum::http::{Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tower_http::catch_panic::{CatchPanicLayer, ResponseForPanic};
-use tower_http::trace::TraceLayer;
+use tower_http::trace::{DefaultOnResponse, OnResponse, TraceLayer};
+use tracing::Span;
 
 use crate::auth::Tenant;
 use crate::failopen::Component;
@@ -52,8 +53,41 @@ pub fn public_router(state: AppState) -> Router {
         .route("/v1/ledger/release", post(api::ledger_release))
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(request_span)
+                .on_response(record_response),
+        )
         .with_state(state)
+}
+
+fn request_span(req: &Request<Body>) -> Span {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str);
+    let method = match req.method().as_str() {
+        m @ ("GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" | "CONNECT"
+        | "TRACE") => m,
+        _ => "_OTHER",
+    };
+    let span = tracing::info_span!(target: telemetry::TARGET, "http.request", otel.kind = "server",
+        http.request.method = method, http.route = route,
+        http.response.status_code = tracing::field::Empty, otel.status_code = tracing::field::Empty);
+    #[cfg(feature = "otlp")]
+    telemetry::continue_trace(&span, req.headers());
+    span
+}
+
+fn record_response<B>(response: &Response<B>, latency: std::time::Duration, span: &Span) {
+    span.record(
+        "http.response.status_code",
+        i64::from(response.status().as_u16()),
+    );
+    if response.status().is_server_error() {
+        span.record("otel.status_code", "ERROR");
+    }
+    DefaultOnResponse::new().on_response(response, latency, span);
 }
 
 /// Last line of fail open: a panic no inner guard caught answers with the standard
@@ -81,7 +115,11 @@ pub fn admin_router(state: AppState) -> Router {
         .route("/audit/{tenant}/report", get(audit::report))
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(request_span)
+                .on_response(record_response),
+        )
         .with_state(state)
 }
 

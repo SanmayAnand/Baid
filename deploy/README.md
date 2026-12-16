@@ -9,7 +9,7 @@ The backends BAiD sits in front of, plus metrics, for development and benchmarks
 | Neo4j | `neo4j:5.26-community` (LTS) | 7474 browser, 7687 Bolt | Graph memory backend (Bolt adapter, T11) |
 | SeaweedFS | `chrislusf/seaweedfs:3.97` | 8333 S3 API | Object-store memory backend (S3 adapter, T12) |
 | Prometheus | `prom/prometheus:v3.5.0` | 9090 | Scrapes BAiD's admin port `/metrics` |
-| Grafana | `grafana/grafana:12.1.1` | 3000 | Dashboards (T35); anonymous read-only access |
+| Grafana | `grafana/grafana:12.1.1` | 3000 | BAiD engine dashboard; anonymous read-only access |
 
 ```bash
 just up      # start and wait until every service is healthy
@@ -56,6 +56,37 @@ BAiD runs on the host (`cargo run -p server -- -c baid.toml`). Prometheus reache
 port's `/metrics` at `host.docker.internal:7071`; the `baid` target shows as down while BAiD
 is not running.
 
+Grafana provisions the **BAiD engine** dashboard from the repository. Its panels show recall
+outcomes, internal errors by component, and reservation endings. The Prometheus counter
+`baid_recalls_total` groups completed engine calls by `hit`, `miss`, `partial`, `stale` or `error`.
+HTTP rejections before the engine runs are visible in request traces.
+
+### Export traces
+
+Build with `cargo build --release -p server --features otlp`. Set the collector address
+in the server configuration or in `BAID_TELEMETRY__OTLP_ENDPOINT`.
+
+```toml
+[telemetry]
+otlp_endpoint = "http://127.0.0.1:4317"
+```
+
+BAiD sends OTLP/gRPC batches with service name `baid` and flushes at shutdown. The
+collector receives the HTTP method, route template and response status, plus nested recall
+and remember operations. Recall spans carry the cache outcome. An incoming W3C
+`traceparent` can join the request to a caller's trace. Memory contents, API keys, raw
+URLs and session identifiers are excluded from these spans. `BAID_LOG` controls local
+log output independently. Omitting the endpoint leaves export off. A binary built
+without the feature reports a configuration error if an endpoint is set.
+
+To check the wire output with Lean 4.8, run these commands from the repository root.
+
+```sh
+BAID_LOG=off BAID_TEST_TRACE_CAPTURE=/tmp/baid-otlp.json \
+  cargo test --locked -p server --features otlp --test otlp
+lean --run crates/server/tests/lean/Telemetry.lean /tmp/baid-otlp.json
+```
+
 ### Why SeaweedFS, not MinIO
 
 The spec names MinIO, but MinIO no longer publishes container images (the `minio/minio`
@@ -65,4 +96,4 @@ works the same way.
 
 ## Later
 
-Helm charts for the sidecar and shared-service topologies, and the Grafana dashboard JSON.
+Helm charts for the sidecar and shared-service topologies, and the full T35 deployment dashboards.
