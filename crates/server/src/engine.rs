@@ -585,7 +585,19 @@ impl Engine {
     /// Answers a recall from the cache if it can, otherwise from the backend (and caches
     /// the result). Concurrent misses on one key share a single backend call. If the
     /// backend fails, a recently expired entry may answer instead (stale-if-error, G23).
+    #[tracing::instrument(target = "baid::telemetry", name = "baid.recall", skip_all, fields(baid.cache.outcome))]
     pub async fn recall(&self, t: &Tenant, req: RecallRequest) -> Result<Recall, ApiError> {
+        let reply = self.recall_inner(t, req).await;
+        let outcome = reply.as_ref().ok().map(|r| r.outcome);
+        self.fo.counters().count_recall(outcome);
+        tracing::Span::current().record(
+            "baid.cache.outcome",
+            outcome.map_or("error", CacheOutcome::as_str),
+        );
+        reply
+    }
+
+    async fn recall_inner(&self, t: &Tenant, req: RecallRequest) -> Result<Recall, ApiError> {
         req.validate()?;
         let now = clock_now();
         let backend = self.backend(t)?;
@@ -856,6 +868,7 @@ impl Engine {
     /// `pending`. The reservation ends confirmed when the write is recorded, and released
     /// when the backend rejects it; if this call is dropped mid-write it expires into an
     /// assumed write.
+    #[tracing::instrument(target = "baid::telemetry", name = "baid.remember", skip_all)]
     pub async fn remember_based_on(
         &self,
         t: &Tenant,

@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use baid_core::{MemoryItem, PackedContext, TenantId, TokenBudget};
+use baid_core::{CacheOutcome, MemoryItem, PackedContext, TenantId, TokenBudget};
 use dashmap::DashMap;
 use futures::FutureExt;
 use session::{Ending, Source};
@@ -228,6 +228,7 @@ impl ComponentBreaker {
 /// `/metrics` under the names given on each accessor ([`Counters::prometheus_text`]).
 #[derive(Debug, Default)]
 pub struct Counters {
+    recalls: [AtomicU64; 5],
     internal_errors: [AtomicU64; Component::ALL.len()],
     trips: [AtomicU64; Component::ALL.len()],
     stale_served: AtomicU64,
@@ -300,6 +301,20 @@ pub fn ending_label(e: Ending) -> &'static str {
 }
 
 impl Counters {
+    fn recall_counter(&self, outcome: Option<CacheOutcome>) -> &AtomicU64 {
+        &self.recalls[match outcome {
+            Some(CacheOutcome::Hit) => 0,
+            Some(CacheOutcome::Miss) => 1,
+            Some(CacheOutcome::Stale) => 2,
+            Some(CacheOutcome::Partial) => 3,
+            None => 4,
+        }]
+    }
+
+    pub(crate) fn count_recall(&self, outcome: Option<CacheOutcome>) {
+        self.recall_counter(outcome).fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `baid_internal_errors_total{component}`: panics caught in `component`.
     pub fn internal_errors(&self, c: Component) -> u64 {
         self.internal_errors[c.idx()].load(Ordering::Relaxed)
@@ -469,7 +484,24 @@ impl Counters {
     /// Every counter in the Prometheus text exposition format (version 0.0.4), for the
     /// admin listener's `/metrics`. Counters only; names and help text match the accessors.
     pub fn prometheus_text(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::new();
+        header(
+            &mut out,
+            "baid_recalls_total",
+            "Completed engine recalls by cache outcome.",
+        );
+        for outcome in [
+            Some(CacheOutcome::Hit),
+            Some(CacheOutcome::Miss),
+            Some(CacheOutcome::Stale),
+            Some(CacheOutcome::Partial),
+            None,
+        ] {
+            let label = outcome.map_or("error", CacheOutcome::as_str);
+            let count = self.recall_counter(outcome).load(Ordering::Relaxed);
+            let _ = writeln!(out, "baid_recalls_total{{outcome=\"{label}\"}} {count}");
+        }
         header(
             &mut out,
             "baid_internal_errors_total",

@@ -93,7 +93,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **T20** Replay mode `cache-only` with per-run memory wait and ordered recall agreement against `off`.
 
 ### Phase 4: prefetch (track A)
-- [~] **T21** Telemetry: metrics, Prometheus `/metrics`, tracing, OTLP feature. `/metrics` on the admin listener is done (C3, #28); tracing and OTLP remain.
+- [x] **T21** Admin Prometheus counters, engine and HTTP tracing, optional OTLP/gRPC export, and the provisioned engine dashboard.
 - [x] **T22** Session tracker (when prefetch is enabled): the last 16 successful recalls, most recent entities first (up to 4,096), response-to-next-request EWMA (weight 1/4), cancellation on the next recall, end or idle expiry. The session window test and Lean check cover a delayed backend and cache hits. T23 supplies query classes.
 - [ ] **T23** Query classes and the neighbour predictor.
 - [ ] **T24** Executor: deadlines, cancellation, task state metrics.

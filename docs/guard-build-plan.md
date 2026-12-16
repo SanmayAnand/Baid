@@ -170,7 +170,7 @@ T19 are in `docs/build-plan.md` on the T19 branch.
 | --- | --- | --- | --- | --- | --- | --- |
 | A1 | T19: finish trace replay mode `off` from the T19 branch (`ReplayArgs`, `replay_cmd`, `report_cmd`) and publish a baseline | `crates/memharness`, `bench/traces/` | patch (b) | `just check` green; one `small` replay report per locality profile | M | [x] four real-time Neo4j profiles in `bench/reports/` |
 | A2 | T20: replay mode `cache-only` (BAiD's cache against `off`) | `crates/memharness` | A1 | report shows memory wait and accuracy against `off` | M | [x] paired replay and Lean verification |
-| A3 | T21: telemetry (metrics, `/metrics`, tracing, OTLP) | `crates/telemetry`, `server` | C3 (its first slice) | every counter exported; dashboards read them | M | [ ] |
+| A3 | T21: telemetry (metrics, `/metrics`, tracing, OTLP) | `crates/telemetry`, `server` | C3 (its first slice) | every counter exported; dashboards read them | M | [x] Prometheus, operation spans, OTLP/gRPC and engine dashboard |
 | A4 | T22-T26: session window and think time, neighbour predictor, executor with deadlines, budget governor, speculative entries | `session`, `predict`, `exec`, `cache` | A2, A3 | prefetch precision and waste measured | L | [ ] |
 | A5 | T27-T28: batched reads (Bolt `UNWIND`, S3 coalescing); replay mode `prefetch`, target: memory wait cut by at least 50% | `adapters`, `memharness` | A4 | report across all four locality profiles | L | [ ] |
 | A6 | T29-T31: ranked packing with dedupe and tiktoken counts; transition and popularity predictors; partial hits | `pack`, `predict` | A5 | tokens per task measured against `off` | L | [ ] |

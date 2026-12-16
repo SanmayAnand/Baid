@@ -6,5 +6,18 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+
+[dependencies]
+anyhow.workspace = true
+http = "1"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic", "tls-ring", "tls-roots"], optional = true }
+tracing.workspace = true
+tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
 [lints]
 workspace = true

@@ -264,6 +264,8 @@ async fn reservation_read_schedules() {
     use baid_core::GuardMode::{Protect, Shadow};
     use session::Ending::{Confirmed, Expired, Released};
 
+    // Single-threaded libtest prints its test name without a newline before the first row.
+    println!();
     let mut failures = Vec::new();
     for end in [Released, Expired, Confirmed] {
         for mode in [Protect, Shadow] {

@@ -11,21 +11,10 @@ use server::state::{credentials, State};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let logs = tracing_subscriber::fmt().with_env_filter(
-        EnvFilter::try_from_env("BAID_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
-    );
-    if matches!(cli.command, Some(Command::Mcp(_))) {
-        // stdout carries the MCP protocol: logs must not go there. MCP clients keep stderr
-        // as a plain log, so no colour codes.
-        logs.with_writer(std::io::stderr).with_ansi(false).init();
-    } else {
-        logs.init();
-    }
     server::failopen::install_panic_hook();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -37,11 +26,15 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    if !matches!(cli.command, None | Some(Command::Serve(_))) {
+        telemetry::init(None, matches!(cli.command, Some(Command::Mcp(_))))?;
+    }
     let args = match cli.command {
         None => ServeArgs::default(),
         Some(Command::Serve(a)) => a,
         Some(Command::CheckConfig) => {
             let config = load(&cli.config, &Overrides::default())?;
+            telemetry::check_endpoint(config.telemetry.otlp_endpoint.as_deref())?;
             let secrets = resolve_secrets(&config, |k| std::env::var(k).ok())?;
             adapters::Registry::from_config(&config, |t| credentials(&secrets, t)).await?;
             println!(
@@ -67,6 +60,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         admin_listen: args.admin_listen,
     };
     let config = load(&cli.config, &overrides)?;
+    let _telemetry = telemetry::init(config.telemetry.otlp_endpoint.as_deref(), false)?;
     let secrets = resolve_secrets(&config, |k| std::env::var(k).ok())?;
 
     let public = TcpListener::bind(config.server.listen)
