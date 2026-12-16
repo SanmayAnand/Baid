@@ -76,7 +76,7 @@ use tracing::{debug, error, warn};
 use crate::audit::{AuditLog, Event, Outcome, WritePath};
 use crate::auth::Tenant;
 use crate::failopen::{fallback_pack, Component, ComponentPolicy, FailOpen, TenantEpochs};
-use crate::history::{History, HistoryPath, WriteRecord};
+use crate::history::{EntityHistory, History, HistoryPath, WriteRecord};
 use crate::http::error::ApiError;
 
 /// What a recall returns.
@@ -497,6 +497,39 @@ impl Engine {
     /// The write history (ADR-020).
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    /// "Why" (ADR-020): `entity`'s writes held in the tenant's history, newest first, at
+    /// most `limit`. [`ApiError::Missing`] when the tenant keeps no history.
+    pub fn entity_history(
+        &self,
+        t: &Tenant,
+        entity: &EntityId,
+        limit: usize,
+    ) -> Result<EntityHistory, ApiError> {
+        self.history_on(t)?;
+        Ok(self.history.entity(&t.id, entity, limit))
+    }
+
+    /// "Why" (ADR-020): the write recorded as `seq`. [`ApiError::Missing`] when the
+    /// history does not hold it, or the tenant keeps no history.
+    pub fn write_record(&self, t: &Tenant, seq: WriteSeq) -> Result<WriteRecord, ApiError> {
+        self.history_on(t)?;
+        self.history.write(&t.id, seq).ok_or_else(|| {
+            ApiError::Missing(format!(
+                "no write {seq} in the history: it was evicted, made before BAiD last started, or never made"
+            ))
+        })
+    }
+
+    fn history_on(&self, t: &Tenant) -> Result<(), ApiError> {
+        if t.config.guard == GuardMode::Off || t.config.history_max_records == 0 {
+            return Err(ApiError::Missing(
+                "this tenant keeps no write history (guard is off or history_max_records is 0)"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Sends events to this audit log (ADR-016). Without it, nothing is logged.

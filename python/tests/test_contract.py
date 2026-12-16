@@ -63,6 +63,11 @@ MODELS: dict[type[BaseModel], tuple[str, ...]] = {
     models.ErrorBody: ("components", "schemas", "Error"),
     models.ErrorDetail: ("components", "schemas", "Error", "properties", "error"),
     models.Status: ("components", "schemas", "Status"),
+    models.EntityView: ("components", "schemas", "EntityView"),
+    models.UndoneWrite: ("components", "schemas", "UndoneWrite"),
+    models.WriteRecord: ("components", "schemas", "WriteRecord"),
+    models.EntityHistory: ("components", "schemas", "EntityHistory"),
+    models.WriteResponse: ("components", "schemas", "WriteResponse"),
     models.WhoAmI: (
         "paths",
         "/v1/whoami",

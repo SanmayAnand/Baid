@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use crate::client::{ApiError, CallError, Finding, Recalled, Remembered};
+use crate::client::{ApiError, CallError, Finding, History, Recalled, Remembered};
 
 /// A recall's items, most relevant first.
 pub fn recalled(r: &Recalled) -> String {
@@ -176,6 +176,70 @@ pub fn refused(e: &ApiError) -> String {
             "they say"
         },
     )
+}
+
+/// An entity's recent writes, newest first, each with what its writer had seen. `me` is
+/// this session, named "you".
+pub fn history(h: &History, me: &str) -> String {
+    let who = |s: &str| {
+        if s == me {
+            "you".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let e = &h.entity;
+    let mut s = if h.writes.is_empty() {
+        format!("No writes to {e} are recorded.")
+    } else {
+        format!("Writes to {e}, newest first:")
+    };
+    for (i, w) in h.writes.iter().enumerate() {
+        let _ = write!(s, "\n\n{}. #{} by {}", i + 1, w.seq, who(&w.session));
+        if !w.at.is_empty() {
+            let _ = write!(s, " at {}", w.at);
+        }
+        match w.path.as_str() {
+            "report" => s.push_str(" (written to the team's own store)"),
+            "undo" => s.push_str(" (an undo by an operator)"),
+            _ => {}
+        }
+        let view = w.entities.iter().find(|v| &v.id == e);
+        let relied = w.based_on.iter().find(|v| &v.id == e);
+        if view.is_none() && relied.is_some() {
+            let _ = write!(s, ", relying on {e}");
+        }
+        if let Some(v) = view.or(relied).filter(|v| v.stale) {
+            let prev = match (v.prev, &v.prev_by) {
+                (Some(p), Some(by)) => format!("#{p} by {}", who(by)),
+                (Some(p), None) => format!("#{p}"),
+                _ => "a newer write".to_owned(),
+            };
+            let _ = match v.seen {
+                Some(seen) => write!(
+                    s,
+                    "\n   Stale: its writer had last read #{seen} and missed {prev}."
+                ),
+                None => write!(
+                    s,
+                    "\n   Stale: its writer had not read {e} and missed {prev}."
+                ),
+            };
+        }
+        if let Some(u) = w.undone_by {
+            let _ = write!(s, "\n   Removed since by undo #{u}.");
+        }
+    }
+    if h.more {
+        s.push_str("\n\nOlder writes left out: ask with a larger limit to see them.");
+    }
+    if !h.complete {
+        s.push_str("\n\nOlder writes were dropped from BAiD's history, so this may not be all.");
+    }
+    if !h.since.is_empty() {
+        let _ = write!(s, "\n\nBAiD's history starts at {}.", h.since);
+    }
+    s
 }
 
 /// Any other failure of a tool's call.
@@ -430,6 +494,60 @@ mod tests {
         assert_eq!(
             failed("recall", &CallError::Unreachable("no answer".into())),
             "Could not recall: no answer."
+        );
+    }
+
+    #[test]
+    fn a_history_names_the_writers_and_the_stale_write() {
+        use crate::client::{View, Write};
+        let v = |seen, prev: Option<(u64, &str)>, stale| View {
+            id: "acme".into(),
+            seen,
+            prev: prev.map(|p| p.0),
+            prev_by: prev.map(|p| p.1.into()),
+            stale,
+        };
+        let w = |seq, session: &str, path: &str, view| Write {
+            seq,
+            at: format!("T{seq}"),
+            session: session.into(),
+            path: path.into(),
+            entities: vec![view],
+            based_on: vec![],
+            undone_by: None,
+        };
+        let mut h = History {
+            entity: "acme".into(),
+            since: "T0".into(),
+            complete: true,
+            more: false,
+            writes: vec![
+                w(
+                    9,
+                    "me-1",
+                    "remember",
+                    v(Some(3), Some((7, "coder-2")), true),
+                ),
+                w(7, "coder-2", "report", v(Some(3), Some((3, "lead")), false)),
+                w(3, "lead", "remember", v(None, None, false)),
+            ],
+        };
+        h.writes[1].undone_by = Some(11);
+        assert_eq!(
+            history(&h, "me-1"),
+            "Writes to acme, newest first:\n\n\
+             1. #9 by you at T9\n   Stale: its writer had last read #3 and missed #7 by coder-2.\n\n\
+             2. #7 by coder-2 at T7 (written to the team's own store)\n   Removed since by undo #11.\n\n\
+             3. #3 by lead at T3\n\n\
+             BAiD's history starts at T0."
+        );
+        h.writes.clear();
+        h.complete = false;
+        assert_eq!(
+            history(&h, "me-1"),
+            "No writes to acme are recorded.\n\n\
+             Older writes were dropped from BAiD's history, so this may not be all.\n\n\
+             BAiD's history starts at T0."
         );
     }
 }

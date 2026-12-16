@@ -134,6 +134,54 @@ pub struct Remembered {
     pub unchecked: Vec<String>,
 }
 
+/// How the ledger stood for one entity just before a write (`EntityView` in the API).
+#[derive(Debug, Clone, Deserialize)]
+pub struct View {
+    pub id: String,
+    #[serde(default)]
+    pub seen: Option<u64>,
+    #[serde(default)]
+    pub prev: Option<u64>,
+    #[serde(default)]
+    pub prev_by: Option<String>,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// One write from BAiD's history (`WriteRecord` in the API), the parts the model reads.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Write {
+    pub seq: u64,
+    #[serde(default)]
+    pub at: String,
+    pub session: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub entities: Vec<View>,
+    #[serde(default)]
+    pub based_on: Vec<View>,
+    #[serde(default)]
+    pub undone_by: Option<u64>,
+}
+
+/// An entity's recent writes (`EntityHistory` in the API).
+#[derive(Debug, Clone, Deserialize)]
+pub struct History {
+    pub entity: String,
+    #[serde(default)]
+    pub since: String,
+    #[serde(default = "yes")]
+    pub complete: bool,
+    #[serde(default)]
+    pub more: bool,
+    pub writes: Vec<Write>,
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// BAiD's error body (`Error` in the API).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiError {
@@ -277,6 +325,15 @@ impl Client {
         }
         self.call(reqwest::Method::POST, "/v1/remember", Some(body))
             .await
+    }
+
+    /// `entity`'s recent writes, newest first, from BAiD's write history (ADR-020).
+    pub async fn why(&self, entity: &str, limit: Option<u32>) -> Result<History, CallError> {
+        let mut path = format!("/v1/entities/{}/history", encode_path(entity));
+        if let Some(l) = limit {
+            path.push_str(&format!("?limit={l}"));
+        }
+        self.call(reqwest::Method::GET, &path, None).await
     }
 
     /// Ends the session (idempotent). Tried once: the session expires anyway when idle.

@@ -3,6 +3,16 @@
 Notable changes to the BAiD Python SDK (`baid-sdk` on PyPI, `import baid`). Versions follow [Semantic Versioning](https://semver.org);
 before 1.0 a minor version (0.2, 0.3, ...) may change the API, and the changes are listed here.
 
+## Unreleased
+
+### Added
+
+- **`why(entity, limit=20)` and `write(seq)`** on both clients (BAiD's ADR-020): an
+  entity's recent writes from BAiD's write history, newest first, each with its session and
+  what it had seen of the entity; and one write by its number, such as a finding's `latest`.
+  New models `EntityHistory`, `WriteRecord`, `EntityView`. Both raise `NotFound` when the
+  tenant keeps no history, and `write` when the history no longer holds that write.
+
 ## 0.1.1 (2026-12-10)
 
 ### Changed

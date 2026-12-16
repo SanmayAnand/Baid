@@ -125,8 +125,9 @@ tenant must be served by one BAiD process.
 
 ### From an MCP client
 
-`baid mcp` serves two tools, `recall` and `remember`, to any MCP client that launches
-local servers, and forwards each call to a running BAiD as one session
+`baid mcp` serves two tools, `recall` and `remember`, and a read-only `why` (who wrote an
+entity and what they had seen, [ADR-020](docs/adr/020-why-and-undo.md)) to any MCP client
+that launches local servers, and forwards each call to a running BAiD as one session
 ([ADR-019](docs/adr/019-mcp-server.md)). The API key comes from `BAID_API_KEY` only; logs go
 to stderr.
 

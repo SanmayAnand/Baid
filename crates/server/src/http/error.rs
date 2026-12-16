@@ -36,6 +36,10 @@ pub enum ApiError {
     /// No such route.
     #[error("not found")]
     NotFound,
+    /// The route exists but what it names does not: a write the history does not hold, or
+    /// the history is off (ADR-020). Same code as [`ApiError::NotFound`], with a reason.
+    #[error("{0}")]
+    Missing(String),
     /// Something inside BAiD failed. Details go to the log, never to the caller.
     #[error("internal")]
     Internal,
@@ -74,7 +78,7 @@ impl ApiError {
             ApiError::Backend(BackendError::Rejected(_)) => StatusCode::BAD_GATEWAY,
             ApiError::Backend(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-            ApiError::NotFound => StatusCode::NOT_FOUND,
+            ApiError::NotFound | ApiError::Missing(_) => StatusCode::NOT_FOUND,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::StaleWrite { .. } => StatusCode::CONFLICT,
         }
@@ -89,7 +93,7 @@ impl ApiError {
             ApiError::Backend(BackendError::Rejected(_)) => "backend_error",
             ApiError::Backend(_) => "backend_unavailable",
             ApiError::RateLimited => "rate_limited",
-            ApiError::NotFound => "not_found",
+            ApiError::NotFound | ApiError::Missing(_) => "not_found",
             ApiError::Internal => "internal",
             ApiError::StaleWrite { .. } => "stale_write",
         }
@@ -195,6 +199,7 @@ mod tests {
             (ApiError::RateLimited, 429, "rate_limited", true),
             (ApiError::Internal, 500, "internal", true),
             (ApiError::NotFound, 404, "not_found", false),
+            (ApiError::Missing("x".into()), 404, "not_found", false),
             (
                 ApiError::StaleWrite {
                     writes: Vec::new(),

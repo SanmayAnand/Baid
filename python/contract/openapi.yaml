@@ -16,6 +16,13 @@ info:
     A check can also reserve the write it lets through (ADR-017): from then on other
     sessions' checks find the write, before it reaches the store and is reported.
 
+    **Why** (`/v1/entities/{entity}/history`, `/v1/writes/{seq}`; ADR-020). BAiD keeps a
+    bounded history of recent writes in memory: who wrote each entity, when, what that
+    session had seen of it and what its newest write was just before. Read top-down, an
+    entity's history is its chain of writes, with any stale one marked. The history starts
+    empty when BAiD starts and holds at most the tenant's `history_max_records` writes; it
+    never holds fact text.
+
     **Authentication.** Every `/v1` call needs `Authorization: Bearer <api key>`. The key
     alone decides the tenant; there is no tenant field anywhere in a request.
 
@@ -403,6 +410,77 @@ paths:
         "500":
           $ref: "#/components/responses/Internal"
 
+  /v1/entities/{entity}/history:
+    get:
+      operationId: entityHistory
+      summary: An entity's recent writes, newest first ("why").
+      description: |
+        The writes to (or relying on) the entity that the history holds, newest first. Each
+        shows what its session had seen of the entity and the entity's newest write just
+        before it, so a stale write (`stale: true`) can be traced to the write it ignored.
+        The history covers writes since `since` (BAiD's start); `complete` is false when
+        older records of this entity were evicted by the tenant's cap. `not_found` when the
+        tenant keeps no history (`guard = "off"` or `history_max_records = 0`).
+      parameters:
+        - name: entity
+          in: path
+          required: true
+          description: The entity id, percent-encoded.
+          schema:
+            $ref: "#/components/schemas/EntityId"
+        - name: limit
+          in: query
+          required: false
+          description: Most writes to list.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 20
+      responses:
+        "200":
+          description: The entity's writes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EntityHistory"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/writes/{seq}:
+    get:
+      operationId: getWrite
+      summary: One write from the history, by its write number ("why").
+      description: |
+        Follows a write number, such as a stale finding's `latest`, to the write it names:
+        who made it and what that session had seen. `not_found` when the history does not
+        hold it (evicted, made before BAiD last started, or never made) or the tenant keeps
+        no history.
+      parameters:
+        - name: seq
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: The write.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WriteResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -443,6 +521,12 @@ components:
             $ref: "#/components/schemas/Error"
     BackendUnavailable:
       description: "The backend timed out, is down, or its circuit is open (`backend_unavailable`). Retryable."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: "Nothing there (`not_found`); the message says why."
       content:
         application/json:
           schema:
@@ -843,3 +927,122 @@ components:
           description: |
             True when that newest write is a reservation that ended without a report
             (released or expired): BAiD assumes it was written. Omitted otherwise.
+
+    EntityView:
+      type: object
+      description: How the ledger stood for one entity just before a write.
+      required: [id, stale]
+      properties:
+        id:
+          $ref: "#/components/schemas/EntityId"
+        seen:
+          type: integer
+          minimum: 0
+          description: The newest version the writing session had seen. Omitted if it had never seen the entity.
+        prev:
+          type: integer
+          minimum: 0
+          description: The entity's newest write just before this one. Omitted if BAiD knew of none.
+        prev_by:
+          type: string
+          description: The session that made `prev`.
+        stale:
+          type: boolean
+          description: True when `prev` is newer than `seen` and another session made it.
+
+    UndoneWrite:
+      type: object
+      description: The write an undo removed.
+      required: [seq, node]
+      properties:
+        seq:
+          type: integer
+          minimum: 0
+        node:
+          type: string
+          description: The removed item's id.
+
+    WriteRecord:
+      type: object
+      description: One applied write from the history (ADR-020). Never holds fact text.
+      required: [seq, at, session, path, guard, entities, based_on, unchecked]
+      properties:
+        seq:
+          type: integer
+          minimum: 0
+          description: The write number the write was recorded with.
+        at:
+          type: string
+          format: date-time
+        session:
+          $ref: "#/components/schemas/SessionId"
+        path:
+          type: string
+          enum: [remember, report, undo]
+          description: "`remember`, a store wrapper's write `report`, or an `undo`."
+        node:
+          type: string
+          description: The stored item's id; an acknowledged `remember` (or an undo) only.
+        guard:
+          type: string
+          enum: [shadow, protect]
+        entities:
+          type: array
+          description: The entities written, with the ledger's view before the write.
+          items:
+            $ref: "#/components/schemas/EntityView"
+        based_on:
+          type: array
+          description: The entities the write relied on, likewise.
+          items:
+            $ref: "#/components/schemas/EntityView"
+        unchecked:
+          type: array
+          description: Entities the stale check could not cover.
+          items:
+            $ref: "#/components/schemas/EntityId"
+        undoes:
+          $ref: "#/components/schemas/UndoneWrite"
+        forced_over:
+          type: array
+          description: For a forced undo, the later writes that had built on the undone one.
+          items:
+            type: integer
+            minimum: 0
+        undone_by:
+          type: integer
+          minimum: 0
+          description: The undo that removed this write's item.
+
+    EntityHistory:
+      type: object
+      required: [entity, since, complete, more, writes]
+      properties:
+        entity:
+          $ref: "#/components/schemas/EntityId"
+        since:
+          type: string
+          format: date-time
+          description: When the history began (BAiD's start); no earlier write is held.
+        complete:
+          type: boolean
+          description: False when older records of this entity were evicted by the tenant's cap.
+        more:
+          type: boolean
+          description: True when `limit` cut the list (not a gap).
+        writes:
+          type: array
+          description: Newest first.
+          items:
+            $ref: "#/components/schemas/WriteRecord"
+
+    WriteResponse:
+      type: object
+      required: [since, write]
+      properties:
+        since:
+          type: string
+          format: date-time
+          description: When the history began (BAiD's start).
+        write:
+          $ref: "#/components/schemas/WriteRecord"

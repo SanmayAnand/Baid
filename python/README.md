@@ -124,6 +124,10 @@ await planner.remember_or_rebuild(Fact("Acme renews on 1 March 2027.", entities=
   retried. `remember` always sends an idempotency key, so a retry cannot store a fact twice.
 - Shadow-mode findings (`stale_writes`, `stale_reads`, `unchecked`) come back on the result
   and are logged as a warning on the `baid` logger.
+- `why(entity, limit=20)` lists an entity's recent writes, newest first: who made each, and
+  what they had seen of it, so a stale write leads to the write it missed. `write(seq)`
+  follows a finding's `latest` to that write. BAiD keeps this history in memory since it
+  last started (`since`); `complete` is False when older writes were dropped.
 
 ## LangGraph
 

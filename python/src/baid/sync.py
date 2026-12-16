@@ -31,6 +31,7 @@ from .client import (
     DEFAULT_TIMEOUT,
     Retry,
     _check_body,
+    _history_path,
     _http_options,
     _ids,
     _json,
@@ -42,16 +43,20 @@ from .client import (
     _retry_wait,
     _session_path,
     _unreachable,
+    _write_path,
 )
 from .errors import BaidError, BaidUnavailable, StaleWriteError
 from .guard import DEFAULT_ATTEMPTS, Fact, Rebuild, _check_attempts, _rebuilt
 from .models import (
+    EntityHistory,
     LedgerCheckResponse,
     LedgerReadRequest,
     LedgerReleaseRequest,
     RecallResponse,
     RememberResponse,
     WhoAmI,
+    WriteRecord,
+    WriteResponse,
 )
 from .session import _REBUILDING, END_ON_EXIT_TIMEOUT, _SessionState, new_session_id
 
@@ -162,6 +167,28 @@ class Client:
     def whoami(self) -> WhoAmI:
         """Which tenant the API key belongs to."""
         return self._call("GET", "/v1/whoami", None, WhoAmI)
+
+    # --- Why, from BAiD's write history (ADR-020) -------------------------------------------
+
+    def why(self, entity: str, *, limit: int = 20) -> EntityHistory:
+        """Why `entity` stands as it does: its recent writes, newest first (ADR-020).
+
+        Each write says which session made it, what that session had seen of the entity, and
+        the entity's newest write just before it, so a stale write (`stale`) leads to the
+        write it ignored. BAiD keeps this history in memory: it covers writes since BAiD last
+        started (`since`), and `complete` is False when older writes were dropped by the
+        tenant's cap. `limit` is 1 to 200. Raises `NotFound` when the tenant keeps no history
+        (guard off or `history_max_records = 0`).
+        """
+        return self._call("GET", _history_path(entity, limit), None, EntityHistory)
+
+    def write(self, seq: int) -> WriteRecord:
+        """The write numbered `seq`, such as a stale finding's `latest` (ADR-020).
+
+        Raises `NotFound` when BAiD's history does not hold it: dropped by the tenant's cap,
+        made before BAiD last started, or never made.
+        """
+        return self._call("GET", _write_path(seq), None, WriteResponse).write
 
     # --- Ledger API, for store wrappers (ADR-014) --------------------------------------------
 
