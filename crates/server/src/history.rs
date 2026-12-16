@@ -13,7 +13,7 @@
 //!   nothing reads them back into the history.
 //! - **Best effort**, like the ledger: a lost record never fails a write (ADR-009).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -125,9 +125,13 @@ impl WriteRecord {
     }
 
     /// Rough bytes this record holds in the history, indexes included. Ids are counted in
-    /// full although they are shared with the ledger, so it over-counts.
+    /// full although they are shared with the ledger, so it over-counts them; the constants
+    /// are calibrated against the `guard_overhead` benchmark's counting allocator, which
+    /// measures records whose ids are all fresh.
     fn bytes(&self) -> usize {
         const MAP_ENTRY: usize = 48;
+        /// Allocation headers of the ids and the entity index's deque.
+        const ALLOCATIONS: usize = 80;
         let view = |v: &EntityView| {
             size_of::<EntityView>()
                 + v.entity.as_str().len()
@@ -135,6 +139,7 @@ impl WriteRecord {
                 + MAP_ENTRY
         };
         size_of::<WriteRecord>()
+            + ALLOCATIONS
             + MAP_ENTRY
             + self.session.as_str().len()
             + self
@@ -179,8 +184,11 @@ pub struct EntityHistory {
 /// One tenant's records.
 #[derive(Debug, Default)]
 struct Log {
-    by_seq: BTreeMap<WriteSeq, WriteRecord>,
-    by_entity: HashMap<EntityId, BTreeSet<WriteSeq>>,
+    /// Sorted by write number. Writes arrive almost in order, so an insert lands at or near
+    /// the back, and eviction takes the front.
+    by_seq: VecDeque<WriteRecord>,
+    /// Each entity's write numbers, sorted, like `by_seq`.
+    by_entity: HashMap<EntityId, VecDeque<WriteSeq>>,
     by_node: HashMap<NodeId, WriteSeq>,
     /// Records evicted so far.
     evicted: u64,
@@ -189,15 +197,42 @@ struct Log {
     bytes: usize,
 }
 
+/// Inserts `seq` into a sorted deque, once.
+fn insert_sorted(q: &mut VecDeque<WriteSeq>, seq: WriteSeq) {
+    if q.back().is_none_or(|b| *b < seq) {
+        q.push_back(seq);
+    } else if let Err(i) = q.binary_search(&seq) {
+        q.insert(i, seq);
+    }
+}
+
+/// Removes `seq` from a sorted deque, if there.
+fn remove_sorted(q: &mut VecDeque<WriteSeq>, seq: WriteSeq) {
+    if q.front() == Some(&seq) {
+        q.pop_front();
+    } else if let Ok(i) = q.binary_search(&seq) {
+        q.remove(i);
+    }
+}
+
 impl Log {
+    fn find(&self, seq: WriteSeq) -> Result<usize, usize> {
+        self.by_seq.binary_search_by_key(&seq, |r| r.seq)
+    }
+
+    fn get(&self, seq: WriteSeq) -> Option<&WriteRecord> {
+        self.find(seq).ok().and_then(|i| self.by_seq.get(i))
+    }
+
     /// Evicts the record with the lowest write number; false if there is none.
     fn evict_oldest(&mut self) -> bool {
-        let Some((seq, r)) = self.by_seq.pop_first() else {
+        let Some(r) = self.by_seq.pop_front() else {
             return false;
         };
+        let seq = r.seq;
         for e in r.named() {
             if let Some(set) = self.by_entity.get_mut(e) {
-                set.remove(&seq);
+                remove_sorted(set, seq);
                 if set.is_empty() {
                     self.by_entity.remove(e);
                 }
@@ -256,20 +291,45 @@ impl History {
         }
         let slot = self.tenants.entry(tenant.clone()).or_default();
         let mut log = lock(&slot);
+        // Make room first, so the deque never holds more than `cap` and never doubles past
+        // it: at the cap it grows to exactly `cap`.
+        let mut evicted = 0usize;
+        if log.by_seq.len() >= cap && log.by_seq.front().is_some_and(|f| f.seq > record.seq) {
+            // Recorded late and older than everything held: it would be the next to go, and
+            // keeping it would break "a held write has every later write held".
+            log.evicted += 1;
+            log.evicted_through = log.evicted_through.max(record.seq);
+            drop(log);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        }
+        while log.by_seq.len() >= cap && log.evict_oldest() {
+            evicted += 1;
+        }
+        let (len, capacity) = (log.by_seq.len(), log.by_seq.capacity());
+        if len == capacity && capacity.saturating_mul(2) > cap {
+            log.by_seq.reserve_exact(cap - len);
+        }
         let seq = record.seq;
         let added = record.bytes();
         for e in record.named() {
-            log.by_entity.entry(e.clone()).or_default().insert(seq);
+            insert_sorted(log.by_entity.entry(e.clone()).or_default(), seq);
         }
         if let Some(n) = &record.node {
             log.by_node.insert(n.clone(), seq);
         }
-        let replaced = log.by_seq.insert(seq, record).map(|old| old.bytes());
+        let replaced = match log.find(seq) {
+            Ok(i) => Some(std::mem::replace(&mut log.by_seq[i], record).bytes()),
+            Err(i) if i == log.by_seq.len() => {
+                log.by_seq.push_back(record);
+                None
+            }
+            Err(i) => {
+                log.by_seq.insert(i, record);
+                None
+            }
+        };
         log.bytes = log.bytes + added - replaced.unwrap_or(0);
-        let mut evicted = 0usize;
-        while log.by_seq.len() > cap && log.evict_oldest() {
-            evicted += 1;
-        }
         drop(log);
         self.evictions.fetch_add(
             u64::try_from(evicted).unwrap_or(u64::MAX),
@@ -298,8 +358,8 @@ impl History {
         // The oldest record held: if the write before it is gone, it was evicted (writes
         // before the history began are explained by `since`).
         let complete = seqs
-            .first()
-            .and_then(|s| log.by_seq.get(s))
+            .front()
+            .and_then(|s| log.get(*s))
             .and_then(|r| r.view(entity))
             .and_then(|v| v.prev.as_ref())
             .is_none_or(|(prev, _)| log.evicted == 0 || *prev > log.evicted_through);
@@ -307,7 +367,7 @@ impl History {
             .iter()
             .rev()
             .take(limit)
-            .filter_map(|s| log.by_seq.get(s).cloned())
+            .filter_map(|s| log.get(*s).cloned())
             .collect();
         EntityHistory {
             more: seqs.len() > records.len(),
@@ -320,7 +380,7 @@ impl History {
     pub fn write(&self, tenant: &TenantId, seq: WriteSeq) -> Option<WriteRecord> {
         let slot = self.tenants.get(tenant)?;
         let log = lock(&slot);
-        log.by_seq.get(&seq).cloned()
+        log.get(seq).cloned()
     }
 
     /// The write that stored item `node`, if held.
@@ -328,7 +388,7 @@ impl History {
         let slot = self.tenants.get(tenant)?;
         let log = lock(&slot);
         let seq = log.by_node.get(node)?;
-        log.by_seq.get(seq).cloned()
+        log.get(*seq).cloned()
     }
 
     /// The writes after `seq` that name any of `entities`, oldest first.
@@ -345,11 +405,9 @@ impl History {
         let seqs: BTreeSet<WriteSeq> = entities
             .iter()
             .filter_map(|e| log.by_entity.get(e))
-            .flat_map(|s| s.range(seq + 1..).copied())
+            .flat_map(|s| s.range(s.partition_point(|x| *x <= seq)..).copied())
             .collect();
-        seqs.iter()
-            .filter_map(|s| log.by_seq.get(s).cloned())
-            .collect()
+        seqs.iter().filter_map(|s| log.get(*s).cloned()).collect()
     }
 
     /// Marks the write `seq` as undone by the undo `by`. False if it is not held.
@@ -358,7 +416,7 @@ impl History {
             return false;
         };
         let mut log = lock(&slot);
-        match log.by_seq.get_mut(&seq) {
+        match log.find(seq).ok().and_then(|i| log.by_seq.get_mut(i)) {
             Some(r) => {
                 r.undone_by = Some(by);
                 true
@@ -552,6 +610,31 @@ mod tests {
         assert!(h.entity(&t(), &e("x"), 20).complete);
         h.insert(&t(), rec(1, "a", "y", None, None), 10);
         assert!(h.entity(&t(), &e("x"), 20).complete);
+    }
+
+    #[test]
+    fn writes_recorded_out_of_order_are_kept_in_order_and_evicted_lowest_first() {
+        let h = History::new();
+        for seq in [2, 1, 4, 3] {
+            h.insert(&t(), rec(seq, "a", "x", None, None), 3);
+        }
+        let seqs: Vec<_> = h
+            .entity(&t(), &e("x"), 20)
+            .records
+            .iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, [4, 3, 2], "#1 was the lowest, so it went");
+        assert_eq!(h.write(&t(), 3).map(|r| r.seq), Some(3));
+        let later: Vec<_> = h.later(&t(), 2, &[e("x")]).iter().map(|r| r.seq).collect();
+        assert_eq!(later, [3, 4]);
+        assert_eq!(
+            h.insert(&t(), rec(1, "a", "x", None, None), 3),
+            1,
+            "older than all held at the cap: not kept"
+        );
+        assert_eq!(h.len(&t()), 3);
+        assert_eq!(h.write(&t(), 1), None);
     }
 
     #[test]
