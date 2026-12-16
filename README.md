@@ -237,7 +237,7 @@ crates/
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
   mcp/          MCP server: the recall and remember tools, served by `baid mcp` over stdio
-  telemetry/    planned: tracing and OTLP export
+  telemetry/    structured logging and optional OTLP/gRPC trace export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
 api/            OpenAPI contract for the HTTP API (the boundary with the SDK)
 python/         Python SDK (`baid-sdk`, `import baid`): clients, sessions, LangGraph store wrapper, examples

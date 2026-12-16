@@ -50,6 +50,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
 
+  engine-invariants:
+    name: Rust engine invariants (Lean)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-lean
+      - name: Check lost updates and reservation interleavings
+        run: |
+          lean crates/server/tests/lean/GuardDemo.lean
+          cargo test --locked -p server --test singleflight reservation_read_schedules -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/schedules.log"
+          lean --run crates/server/tests/lean/RecallView.lean "$RUNNER_TEMP/schedules.log"
+      - name: Compare OTLP batches with the Prometheus scrape
+        env:
+          BAID_LOG: "off"
+          BAID_TEST_TRACE_CAPTURE: ${{ runner.temp }}/otlp.json
+        run: |
+          cargo test --locked -p server --features otlp --test otlp
+          lean --run crates/server/tests/lean/Telemetry.lean "$BAID_TEST_TRACE_CAPTURE"
+
   deny:
     name: deny
     runs-on: ubuntu-latest

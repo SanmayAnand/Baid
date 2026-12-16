@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: BAiD
+    type: file
+    options:
+      path: /etc/grafana/baid-dashboards

@@ -175,3 +175,28 @@ async fn every_sample_has_help_and_type_lines() {
         );
     }
 }
+
+#[tokio::test]
+async fn recall_outcomes_count_each_completed_engine_call() {
+    let (public, admin) = routers().await;
+    let query = json!({"session_id":"planner","query":"ticket 42"});
+    for _ in 0..2 {
+        assert_eq!(
+            post(&public, "/v1/recall", query.clone()).await,
+            StatusCode::OK
+        );
+    }
+    let (_, _, text) = get(&admin, "/metrics").await;
+    for (label, count) in [
+        ("miss", 1),
+        ("hit", 1),
+        ("stale", 0),
+        ("partial", 0),
+        ("error", 0),
+    ] {
+        assert_eq!(
+            value(&text, &format!("baid_recalls_total{{outcome=\"{label}\"}}")),
+            count
+        );
+    }
+}
