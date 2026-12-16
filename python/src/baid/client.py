@@ -37,6 +37,7 @@ from pydantic import BaseModel, ValidationError
 from ._version import __version__
 from .errors import BaidError, BaidUnavailable, StaleWriteError, error_from_body
 from .models import (
+    EntityHistory,
     ErrorBody,
     LedgerCheckRequest,
     LedgerCheckResponse,
@@ -49,6 +50,8 @@ from .models import (
     RememberResponse,
     StaleWrite,
     WhoAmI,
+    WriteRecord,
+    WriteResponse,
 )
 from .session import AsyncSession, new_session_id
 
@@ -193,6 +196,28 @@ class AsyncClient:
     async def whoami(self) -> WhoAmI:
         """Which tenant the API key belongs to."""
         return await self._call("GET", "/v1/whoami", None, WhoAmI)
+
+    # --- Why, from BAiD's write history (ADR-020) -------------------------------------------
+
+    async def why(self, entity: str, *, limit: int = 20) -> EntityHistory:
+        """Why `entity` stands as it does: its recent writes, newest first (ADR-020).
+
+        Each write says which session made it, what that session had seen of the entity, and
+        the entity's newest write just before it, so a stale write (`stale`) leads to the
+        write it ignored. BAiD keeps this history in memory: it covers writes since BAiD last
+        started (`since`), and `complete` is False when older writes were dropped by the
+        tenant's cap. `limit` is 1 to 200. Raises `NotFound` when the tenant keeps no history
+        (guard off or `history_max_records = 0`).
+        """
+        return await self._call("GET", _history_path(entity, limit), None, EntityHistory)
+
+    async def write(self, seq: int) -> WriteRecord:
+        """The write numbered `seq`, such as a stale finding's `latest` (ADR-020).
+
+        Raises `NotFound` when BAiD's history does not hold it: dropped by the tenant's cap,
+        made before BAiD last started, or never made.
+        """
+        return (await self._call("GET", _write_path(seq), None, WriteResponse)).write
 
     # --- Ledger API, for store wrappers (ADR-014) --------------------------------------------
 
@@ -408,6 +433,14 @@ def _ledger_write_body(
 
 def _session_path(session_id: str) -> str:
     return f"/v1/sessions/{quote(session_id, safe='')}"
+
+
+def _history_path(entity: str, limit: int) -> str:
+    return f"/v1/entities/{quote(entity, safe='')}/history?limit={int(limit)}"
+
+
+def _write_path(seq: int) -> str:
+    return f"/v1/writes/{int(seq)}"
 
 
 def _log_findings(

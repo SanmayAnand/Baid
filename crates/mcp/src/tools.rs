@@ -1,4 +1,6 @@
-//! The two MCP tools, `recall` and `remember`, each mapped onto one call of BAiD's HTTP API.
+//! The MCP tools, `recall`, `remember` and the read-only `why` (ADR-020), each mapped onto
+//! one call of BAiD's HTTP API. There is no undo tool: undo is an operator's, on the admin
+//! listener.
 //!
 //! Tool descriptions are product copy: the model decides when to call a tool from its
 //! description alone.
@@ -40,6 +42,17 @@ pub struct RememberArgs {
     /// follows. Optional.
     #[serde(default)]
     pub based_on: Option<Vec<String>>,
+}
+
+/// Arguments of `why`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WhyArgs {
+    /// The entity to explain (an id such as a customer, ticket or file).
+    pub entity: String,
+    /// The most writes to list, 1 to 200. Default 20.
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// The tool server for one MCP client: one BAiD session.
@@ -105,6 +118,20 @@ impl Tools {
             Ok(r) => success(text::remembered(&r, named_none)),
             Err(CallError::Api(e)) if e.code == "stale_write" => error(text::refused(&e)),
             Err(e) => error(text::failed("save this", &e)),
+        })
+    }
+
+    #[tool(
+        description = "See who wrote an entity recently and what each writer had seen of it, \
+                       newest first. Use it when a result says a teammate changed something, \
+                       to find out who did and whether a write missed an earlier one; recall \
+                       the entity for what it now says.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn why(&self, Parameters(a): Parameters<WhyArgs>) -> Result<CallToolResult, ErrorData> {
+        Ok(match self.client.why(&a.entity, a.limit).await {
+            Ok(h) => success(text::history(&h, self.client.session())),
+            Err(e) => error(text::failed("look up the history", &e)),
         })
     }
 }

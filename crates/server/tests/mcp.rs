@@ -116,7 +116,7 @@ fn ok(r: &CallToolResult) -> bool {
 }
 
 #[tokio::test]
-async fn an_mcp_client_sees_the_two_tools() {
+async fn an_mcp_client_sees_the_three_tools() {
     let b = baid().await;
     let br = bridge(mcp::Options::new(&b.url, ACME), "lister").await;
     let info = br.peer.peer_info().unwrap();
@@ -129,8 +129,10 @@ async fn an_mcp_client_sees_the_two_tools() {
 
     let tools = br.peer.list_all_tools().await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names.len(), 2);
-    assert!(names.contains(&"recall") && names.contains(&"remember"));
+    assert_eq!(names.len(), 3, "{names:?}");
+    for n in ["recall", "remember", "why"] {
+        assert!(names.contains(&n), "{names:?}");
+    }
     for t in &tools {
         let schema = Value::Object((*t.input_schema).clone());
         let required = &schema["required"];
@@ -140,6 +142,10 @@ async fn an_mcp_client_sees_the_two_tools() {
                 assert_eq!(required, &json!(["query"]));
                 assert!(schema["properties"]["entities"].is_object());
                 assert_eq!(read_only, Some(true));
+            }
+            "why" => {
+                assert_eq!(required, &json!(["entity"]));
+                assert_eq!(read_only, Some(true), "no tool may undo");
             }
             _ => {
                 assert_eq!(required, &json!(["fact"]));
@@ -229,6 +235,17 @@ async fn shadow_mode_saves_a_stale_write_with_a_note() {
         )),
         "{t}"
     );
+
+    // `why` shows the chain: the planner's stale write missed the coder's.
+    let t = text(&call(&a, "why", json!({"entity": "acme"})).await);
+    assert!(t.starts_with("Writes to acme, newest first:"), "{t}");
+    assert!(t.contains("1. #"), "{t}");
+    assert!(t.contains(" by you at "), "{t}");
+    assert!(
+        t.contains("Stale: its writer had last read #0 and missed #"),
+        "{t}"
+    );
+    assert!(t.contains(&format!("by {}", c.session)), "{t}");
 
     // A third agent that never read acme writes about it: unchecked.
     let n = bridge(mcp::Options::new(&b.url, ACME), "newcomer").await;
@@ -394,7 +411,7 @@ async fn the_baid_binary_serves_mcp_over_stdio() {
         peer.peer_info().unwrap().server_info.as_ref().unwrap().name,
         "baid"
     );
-    assert_eq!(peer.list_all_tools().await.unwrap().len(), 2);
+    assert_eq!(peer.list_all_tools().await.unwrap().len(), 3);
     let args = |v: Value| v.as_object().unwrap().clone();
     let r = peer
         .call_tool(

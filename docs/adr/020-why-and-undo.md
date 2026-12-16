@@ -124,9 +124,12 @@ Read-only, on the public API (tenant from the key, ADR-008), the SDK and MCP:
   that `since` does not explain. An entity with no records answers an empty list, with
   `complete: false` if the tenant's history has evicted anything (BAiD cannot tell whether
   the entity was among them). `more: true` says `limit` cut the list; that is not a gap.
-- `GET /v1/writes/{seq}`: one record, so a finding's `latest` or a 409's `by` can be
+- `GET /v1/writes/{seq}`: one record, so a finding's `latest` (in a result or a 409) can be
   followed to the write it names and what that write had seen. A number the history does
   not hold (evicted, before a restart, never used) answers `404 not_found`.
+- A tenant that keeps no history (`guard = "off"` or `history_max_records = 0`) answers
+  `404 not_found` on both, with a message saying so, so an empty list always means "no
+  writes held".
 - The SDK gets `why(entity, limit=20)` and `write(seq)` on both clients. The MCP server
   gets a read-only `why` tool in ADR-019's style: plain text, newest first, each write with
   who, when, what it had seen, and a note when the chain is incomplete.

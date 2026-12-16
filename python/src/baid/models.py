@@ -24,6 +24,8 @@ __all__ = [
     "KNOWN_CACHE_VALUES",
     "KNOWN_ERROR_CODES",
     "KNOWN_STATUS_VALUES",
+    "EntityHistory",
+    "EntityView",
     "ErrorBody",
     "ErrorDetail",
     "LedgerCheckResponse",
@@ -36,7 +38,10 @@ __all__ = [
     "RememberResponse",
     "StaleWrite",
     "Status",
+    "UndoneWrite",
     "WhoAmI",
+    "WriteRecord",
+    "WriteResponse",
 ]
 
 KNOWN_ERROR_CODES: frozenset[str] = frozenset(
@@ -232,3 +237,69 @@ class Status(_Response):
     """Body of `/healthz` and `/readyz`."""
 
     status: str
+
+
+# --- Why (ADR-020) --------------------------------------------------------------------------
+
+
+class EntityView(_Response):
+    """How the ledger stood for one entity just before a write."""
+
+    id: str
+    seen: int | None = None
+    """The newest version the writing session had seen; `None` if it had never seen it."""
+    prev: int | None = None
+    """The entity's newest write just before this one; `None` if BAiD knew of none."""
+    prev_by: str | None = None
+    """The session that made `prev`."""
+    stale: bool
+    """`prev` is newer than `seen` and another session made it."""
+
+
+class UndoneWrite(_Response):
+    """The write an undo removed."""
+
+    seq: int
+    node: str
+
+
+class WriteRecord(_Response):
+    """One applied write from BAiD's write history. Never holds the fact's text."""
+
+    seq: int
+    """The write number, as in a stale finding's `seen` and `latest`."""
+    at: datetime
+    session: str
+    path: str
+    """`remember`, `report` (a store wrapper's write) or `undo`; may be a newer value."""
+    node: str | None = None
+    """The stored item's id: an acknowledged `remember`, or an undo."""
+    guard: str
+    """`shadow` or `protect`; may be a newer value."""
+    entities: list[EntityView]
+    based_on: list[EntityView]
+    unchecked: list[str]
+    undoes: UndoneWrite | None = None
+    forced_over: list[int] = []
+    undone_by: int | None = None
+    """The undo that removed this write's item, if one did."""
+
+
+class EntityHistory(_Response):
+    """Body of `GET /v1/entities/{entity}/history`: an entity's recent writes, newest first."""
+
+    entity: str
+    since: datetime
+    """When the history began (BAiD's start): no earlier write is held."""
+    complete: bool
+    """False when older writes of this entity were evicted by the tenant's cap."""
+    more: bool
+    """True when `limit` cut the list."""
+    writes: list[WriteRecord]
+
+
+class WriteResponse(_Response):
+    """Body of `GET /v1/writes/{seq}`."""
+
+    since: datetime
+    write: WriteRecord

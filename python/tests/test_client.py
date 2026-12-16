@@ -18,6 +18,7 @@ from baid import (
     BaidError,
     BaidUnavailable,
     InvalidArgument,
+    NotFound,
     RateLimited,
     Retry,
     StaleWriteError,
@@ -102,6 +103,54 @@ async def test_whoami() -> None:
     fake = FakeBaid(httpx.Response(200, json={"tenant": "acme-corp"}))
     async with fake.client() as baid:
         assert (await baid.whoami()).tenant == "acme-corp"
+
+
+WRITE = {
+    "seq": 7,
+    "at": "2026-12-16T10:00:00Z",
+    "session": "coder",
+    "path": "remember",
+    "node": "n-7",
+    "guard": "shadow",
+    "entities": [{"id": "task", "seen": 3, "prev": 5, "prev_by": "planner", "stale": True}],
+    "based_on": [],
+    "unchecked": [],
+    "a_field_from_a_newer_baid": 1,
+}
+
+
+async def test_why_lists_an_entitys_writes_and_encodes_the_id() -> None:
+    body = {
+        "entity": "repo/a b",
+        "since": "2026-12-16T09:00:00Z",
+        "complete": False,
+        "more": True,
+        "writes": [WRITE],
+    }
+    fake = FakeBaid(httpx.Response(200, json=body))
+    async with fake.client() as baid:
+        h = await baid.why("repo/a b", limit=5)
+    (req,) = fake.requests
+    assert req.method == "GET"
+    assert req.url.raw_path == b"/v1/entities/repo%2Fa%20b/history?limit=5"
+    assert (h.complete, h.more) == (False, True)
+    (w,) = h.writes
+    assert (w.seq, w.session, w.node) == (7, "coder", "n-7")
+    (e,) = w.entities
+    assert (e.stale, e.seen, e.prev, e.prev_by) == (True, 3, 5, "planner")
+    assert w.undoes is None and w.forced_over == [] and w.undone_by is None
+
+
+async def test_write_follows_a_write_number_and_not_found_raises() -> None:
+    fake = FakeBaid(
+        httpx.Response(200, json={"since": "2026-12-16T09:00:00Z", "write": WRITE}),
+        error(404, "not_found", False),
+    )
+    async with fake.client() as baid:
+        assert (await baid.write(7)).session == "coder"
+        with pytest.raises(NotFound):
+            await baid.write(1)
+    assert [r.url.raw_path for r in fake.requests] == [b"/v1/writes/7", b"/v1/writes/1"]
 
 
 # --- Shadow-mode findings are returned and logged, never raised ------------------------------

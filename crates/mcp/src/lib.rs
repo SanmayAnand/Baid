@@ -1,4 +1,5 @@
-//! MCP server for BAiD (ADR-019): the `recall` and `remember` tools, served over stdio by
+//! MCP server for BAiD (ADR-019): the `recall` and `remember` tools and the read-only `why`
+//! (ADR-020), served over stdio by
 //! `baid mcp`, each forwarded to BAiD's HTTP API as one session per MCP client.
 //!
 //! The bridge holds no logic of its own beyond turning answers into text for the model:

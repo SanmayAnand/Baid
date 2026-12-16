@@ -22,7 +22,16 @@ from .errors import (
     Unauthorized,
 )
 from .guard import Fact
-from .models import MemoryItem, RecallResponse, RememberResponse, StaleWrite, WhoAmI
+from .models import (
+    EntityHistory,
+    EntityView,
+    MemoryItem,
+    RecallResponse,
+    RememberResponse,
+    StaleWrite,
+    WhoAmI,
+    WriteRecord,
+)
 from .session import AsyncSession
 from .sync import Client, Session
 
@@ -35,6 +44,8 @@ __all__ = [
     "BaidUnavailable",
     "BudgetTooSmall",
     "Client",
+    "EntityHistory",
+    "EntityView",
     "Fact",
     "InternalError",
     "InvalidArgument",
@@ -49,6 +60,7 @@ __all__ = [
     "StaleWriteError",
     "Unauthorized",
     "WhoAmI",
+    "WriteRecord",
     "__version__",
 ]
 

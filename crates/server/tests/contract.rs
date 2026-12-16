@@ -262,8 +262,29 @@ fn every_ref_resolves() {
 async fn documented_examples_work_and_responses_match() {
     let spec = spec();
     let app = app().await;
+    // A write for the "why" routes to show: its entity and its write number.
+    let seed = serde_json::json!({
+        "session_id": "contract-session",
+        "text": "contract seed",
+        "entities": ["contract-entity"],
+    });
+    let (status, _) = send(&app, "POST", "/v1/remember", true, Some(&seed)).await;
+    assert_eq!(status, 200);
+    let (_, h) = send(
+        &app,
+        "GET",
+        "/v1/entities/contract-entity/history",
+        true,
+        None,
+    )
+    .await;
+    let seq = h["writes"][0]["seq"].as_u64().unwrap();
     for o in operations(&spec) {
-        let path = o.path.replace("{session_id}", "contract-session");
+        let path = o
+            .path
+            .replace("{session_id}", "contract-session")
+            .replace("{entity}", "contract-entity")
+            .replace("{seq}", &seq.to_string());
         let example = o.op["requestBody"]["content"]["application/json"]["example"].clone();
         let body = (!example.is_null()).then_some(&example);
         if let Some(b) = body {
@@ -345,7 +366,11 @@ async fn unauthenticated_calls_get_the_documented_401() {
         .into_iter()
         .filter(|o| needs_auth(&spec, o.op))
     {
-        let path = o.path.replace("{session_id}", "s");
+        let path = o
+            .path
+            .replace("{session_id}", "s")
+            .replace("{entity}", "e")
+            .replace("{seq}", "1");
         let (status, resp) = send(&app, &o.method, &path, false, None).await;
         assert_eq!(status, 401, "{} {}", o.method, o.path);
         assert!(
