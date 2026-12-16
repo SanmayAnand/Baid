@@ -418,6 +418,8 @@ async fn session_window_trace() {
     use baid_core::{CacheOutcome, Key};
     use tokio::time::advance;
 
+    // Single-threaded libtest prints its test name without a newline before the first row.
+    println!();
     let b = Gated::new();
     let e = engine(b.clone());
     let mut t = tenant();

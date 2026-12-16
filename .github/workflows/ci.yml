@@ -52,7 +52,7 @@ jobs:
       - name: Check session timing and window bounds with Lean
         shell: bash
         run: |
-          cargo test --locked --workspace --test singleflight session_window_trace -- --nocapture | tee "$RUNNER_TEMP/window.log"
+          cargo test --locked --workspace --test singleflight session_window_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/window.log"
           lean --run crates/server/tests/lean/SessionWindow.lean "$RUNNER_TEMP/window.log"
       - run: cargo test --workspace
 
