@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 baid-core.workspace = true
 dashmap.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true

@@ -2851,6 +2851,7 @@ version = "0.1.0"
 dependencies = [
  "baid-core",
  "dashmap",
+ "tokio-util",
 ]
 
 [[package]]
@@ -3189,6 +3190,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

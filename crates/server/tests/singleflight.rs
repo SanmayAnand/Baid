@@ -410,3 +410,75 @@ async fn schedule(
     }
     (saw_new.unwrap(), verdict)
 }
+
+/// Delay the *second* answer by two seconds. The first think-time sample must exclude
+/// that delay, then the cache hits must smooth only the gaps between calls.
+#[tokio::test(start_paused = true)]
+async fn session_window_trace() {
+    use baid_core::{CacheOutcome, Key};
+    use tokio::time::advance;
+
+    let b = Gated::new();
+    let e = engine(b.clone());
+    let mut t = tenant();
+    let mut r = req("reader", "renewal");
+    let account = EntityId::new("account").unwrap();
+    let mut f = fact("renewal", "invoice");
+    f.entities.push(account.clone());
+    b.write(&t.id, &f).await.unwrap();
+    r.filters.entity_ids = vec![account.clone(), account.clone()];
+    let key = Key::derive(&t.id, &b.id(), &r.backend_query());
+    b.open();
+    let snapshot = || e.sessions().prediction_view(&t.id, &r.session, b.id());
+    let mut previous = None;
+    for i in 0_u64..24 {
+        advance(Duration::from_millis((i * 137) % 901)).await;
+        let mut request = r.clone();
+        let answer = if i == 1 {
+            b.closed.store(true, Ordering::SeqCst);
+            request.max_staleness = Some(Duration::ZERO);
+            let (result, ()) = tokio::join!(e.recall(&t, request), async {
+                b.wait_for_waiters(1).await;
+                assert!(snapshot().is_none());
+                advance(Duration::from_secs(2)).await;
+                b.open();
+            });
+            result
+        } else {
+            e.recall(&t, request).await
+        }
+        .unwrap();
+        let (view, token) = snapshot().unwrap();
+        if let Some(old) = previous.replace(token) {
+            assert!(old.is_cancelled());
+        }
+        let last = view.last().unwrap();
+        assert_eq!(last.key, key);
+        assert_eq!(last.outcome, answer.outcome);
+        assert_eq!(
+            last.outcome,
+            if i < 2 {
+                CacheOutcome::Miss
+            } else {
+                CacheOutcome::Hit
+            }
+        );
+        assert_eq!(
+            view.entities,
+            [account.clone(), EntityId::new("invoice").unwrap()]
+        );
+        assert_eq!(last.entities.as_slice(), view.entities);
+        assert_eq!(view.recent.len(), (i as usize + 1).min(16));
+        if i == 1 {
+            assert_eq!(view.think_time, Some(Duration::from_millis(137)));
+        }
+        let ns = view
+            .think_time
+            .map_or_else(|| "-".into(), |d| d.as_nanos().to_string());
+        println!("WINDOW {i} {} {ns} {:?}", view.recent.len(), last.outcome);
+    }
+    Arc::make_mut(&mut t.config).prefetch.enabled = false;
+    e.recall(&t, r.clone()).await.unwrap();
+    assert!(previous.unwrap().is_cancelled());
+    assert!(snapshot().is_none());
+}

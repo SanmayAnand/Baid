@@ -64,7 +64,7 @@ use adapters::{BreakerState, Registry};
 use baid_core::{
     Backend, BackendError, BackendQuery, CacheEntry, CacheOutcome, CacheStore, EntityId, Fact,
     FlushScope, GuardMode, Invalidator, Key, LoadInfo, MemoryItem, NodeId, PackedContext, Packer,
-    PutOutcome, RecallRequest, SessionId, TenantId, WriteSeq,
+    PutOutcome, QueryClass, RecallRequest, SessionId, TenantId, WriteSeq,
 };
 use dashmap::DashMap;
 use exec::{Role, SingleFlight};
@@ -594,21 +594,57 @@ impl Engine {
         let epoch = self.fo.epochs().get(&t.id);
         // The session's read-your-writes floor. If the tracker fails we do not know it, so
         // this request reads nothing from the cache.
-        let floor = self.fo.run(Component::Sessions, || {
-            self.sessions.touch(&t.id, &req.session, now);
-            self.sessions.last_write(&t.id, &req.session)
-        });
-        let reads = match floor {
-            Some(floor) if !req.bypasses_cache() && !TenantEpochs::is_bypass(epoch) => Some(floor),
-            _ => None,
-        };
+        let (floor, pending) = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions
+                    .begin_recall(&t.id, &req.session, now, t.config.prefetch.enabled)
+            })
+            .map_or((None, None), |(floor, start)| (Some(floor), start));
+        let load = || self.load(t, &backend, &key, &query, now, epoch);
+        let reply = if TenantEpochs::is_bypass(epoch) {
+            // Cache bypass (G24): no sharing either, since followers would have to re-read
+            // through the cache. Straight to the backend.
+            self.answer(t, &key, &req, None, load().run().await).await
+        } else {
+            let reads = floor.filter(|_| !req.bypasses_cache());
+            self.cached_recall(t, &req, &key, now, reads, load).await
+        }?;
+
+        if let Some(start) = pending {
+            self.fo.run(Component::Sessions, || {
+                let asked = req.filters.entity_ids.iter();
+                let shown = reply.packed.items.iter().flat_map(|i| i.entities.iter());
+                // T23 refines this class. Never retain the raw question in session history.
+                self.sessions.finish_recall(
+                    start,
+                    key,
+                    QueryClass::new("search"),
+                    reply.outcome,
+                    asked.chain(shown),
+                    clock_now(),
+                );
+            });
+        }
+        Ok(reply)
+    }
+
+    async fn cached_recall(
+        &self,
+        t: &Tenant,
+        req: &RecallRequest,
+        key: &Key,
+        now: Instant,
+        reads: Option<WriteSeq>,
+        load: impl Fn() -> Load,
+    ) -> Result<Recall, ApiError> {
         if let Some(floor) = reads {
-            if let Some(e) = self.servable(&key, now, &req, floor).await {
+            if let Some(e) = self.servable(key, now, req, floor).await {
                 let age = now.saturating_duration_since(e.created_at);
                 return Ok(self.packed(
                     t,
                     &e.items,
-                    &req,
+                    req,
                     CacheOutcome::Hit,
                     Some(age),
                     Some(&ReadView::at(e.loaded_at)),
@@ -616,15 +652,8 @@ impl Engine {
             }
         }
 
-        if TenantEpochs::is_bypass(epoch) {
-            // Cache bypass (G24): no sharing either, since followers would have to re-read
-            // through the cache. Straight to the backend.
-            let result = self.load(t, &backend, &key, &query, now, epoch).run().await;
-            return self.answer(t, &key, &req, reads, result).await;
-        }
-
-        let load = self.load(t, &backend, &key, &query, now, epoch);
-        let (result, role) = self.flights.run(&key, move || load.run()).await;
+        let first = load();
+        let (result, role) = self.flights.run(key, move || first.run()).await;
         let result = match (result, role) {
             (Ok(_), Role::Follower) => {
                 // We joined a load that may have started before something this request must
@@ -632,22 +661,22 @@ impl Engine {
                 // write. Re-read through the cache, which applies every staleness check, and
                 // load directly if it refuses.
                 if let Some(floor) = reads {
-                    if let Some(e) = self.servable(&key, now, &req, floor).await {
+                    if let Some(e) = self.servable(key, now, req, floor).await {
                         return Ok(self.packed(
                             t,
                             &e.items,
-                            &req,
+                            req,
                             CacheOutcome::Miss,
                             None,
                             Some(&ReadView::at(e.loaded_at)),
                         ));
                     }
                 }
-                self.load(t, &backend, &key, &query, now, epoch).run().await
+                load().run().await
             }
             (r, _) => r,
         };
-        self.answer(t, &key, &req, reads, result).await
+        self.answer(t, key, req, reads, result).await
     }
 
     /// Packs a loaded result, or answers a backend failure from a stale entry if allowed.
