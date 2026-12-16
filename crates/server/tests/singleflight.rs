@@ -469,6 +469,15 @@ async fn session_window_trace() {
         );
         assert_eq!(last.entities.as_slice(), view.entities);
         assert_eq!(view.recent.len(), (i as usize + 1).min(16));
+        assert!(view.recent.windows(2).all(|pair| pair[0].at < pair[1].at));
+        assert_eq!(
+            view.recent[0].outcome,
+            if i < 17 {
+                CacheOutcome::Miss
+            } else {
+                CacheOutcome::Hit
+            }
+        );
         if i == 1 {
             assert_eq!(view.think_time, Some(Duration::from_millis(137)));
         }
