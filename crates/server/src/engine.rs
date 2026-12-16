@@ -62,9 +62,9 @@ use std::time::{Duration, Instant};
 
 use adapters::{BreakerState, Registry};
 use baid_core::{
-    Backend, BackendError, BackendQuery, CacheEntry, CacheOutcome, CacheStore, EntityId, Fact,
-    FlushScope, GuardMode, Invalidator, Key, LoadInfo, MemoryItem, NodeId, PackedContext, Packer,
-    PutOutcome, QueryClass, RecallRequest, SessionId, TenantId, WriteSeq,
+    Backend, BackendError, BackendQuery, CacheEntry, CacheOutcome, CacheStore, Candidate, EntityId,
+    Fact, FlushScope, GuardMode, Invalidator, Key, LoadInfo, MemoryItem, NodeId, PackedContext,
+    Packer, PutOutcome, RecallRequest, SessionId, TenantId, WriteSeq,
 };
 use dashmap::DashMap;
 use exec::{Role, SingleFlight};
@@ -91,6 +91,8 @@ pub struct Recall {
     pub outcome: CacheOutcome,
     /// Age of the cached entry served (hit or stale); `None` when loaded for this call.
     pub age: Option<Duration>,
+    /// Eligible neighbourhood queries in rank order. Internal only, no speculative I/O yet.
+    pub predictions: Vec<Candidate>,
 }
 
 /// Why a tenant shows as degraded in `/readyz` (G25).
@@ -602,7 +604,9 @@ impl Engine {
         let now = clock_now();
         let backend = self.backend(t)?;
         let query = req.backend_query();
-        let key = Key::derive(&t.id, &backend.id(), &query);
+        let adapter = backend.id();
+        let key = Key::derive(&t.id, &adapter, &query);
+        let pf = &t.config.prefetch;
         let epoch = self.fo.epochs().get(&t.id);
         // The session's read-your-writes floor. If the tracker fails we do not know it, so
         // this request reads nothing from the cache.
@@ -610,11 +614,11 @@ impl Engine {
             .fo
             .run(Component::Sessions, || {
                 self.sessions
-                    .begin_recall(&t.id, &req.session, now, t.config.prefetch.enabled)
+                    .begin_recall(&t.id, &req.session, now, pf.enabled.then_some(pf.k))
             })
             .map_or((None, None), |(floor, start)| (Some(floor), start));
         let load = || self.load(t, &backend, &key, &query, now, epoch);
-        let reply = if TenantEpochs::is_bypass(epoch) {
+        let mut reply = if TenantEpochs::is_bypass(epoch) {
             // Cache bypass (G24): no sharing either, since followers would have to re-read
             // through the cache. Straight to the backend.
             self.answer(t, &key, &req, None, load().run().await).await
@@ -624,19 +628,35 @@ impl Engine {
         }?;
 
         if let Some(start) = pending {
-            self.fo.run(Component::Sessions, || {
-                let asked = req.filters.entity_ids.iter();
-                let shown = reply.packed.items.iter().flat_map(|i| i.entities.iter());
-                // T23 refines this class. Never retain the raw question in session history.
-                self.sessions.finish_recall(
-                    start,
-                    key,
-                    QueryClass::new("search"),
-                    reply.outcome,
-                    asked.chain(shown),
-                    clock_now(),
-                );
-            });
+            let head = self
+                .fo
+                .run(Component::Sessions, || {
+                    let asked = req.filters.entity_ids.iter();
+                    let shown = reply.packed.items.iter().flat_map(|i| i.entities.iter());
+                    let entities = asked.chain(shown);
+                    let class = predict::classify(&req.query, entities.clone());
+                    self.sessions.finish_recall(
+                        start,
+                        key,
+                        class,
+                        reply.outcome,
+                        entities,
+                        clock_now(),
+                    )
+                })
+                .unwrap_or_default();
+            if !head.is_empty()
+                && self
+                    .fo
+                    .run(Component::Adapter, || backend.capabilities().neighbourhood)
+                    == Some(true)
+            {
+                reply.predictions = predict::Neighbour::candidates(&t.id, &adapter, &head, pf.k);
+                reply
+                    .predictions
+                    .retain(|c| c.confidence >= pf.min_confidence);
+                self.fo.counters().count_neighbours(reply.predictions.len());
+            }
         }
         Ok(reply)
     }
@@ -815,6 +835,7 @@ impl Engine {
             packed,
             outcome,
             age,
+            predictions: Vec::new(),
         }
     }
 

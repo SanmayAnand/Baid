@@ -36,6 +36,7 @@ baid-core = { path = "crates/core" }
 cache = { path = "crates/cache" }
 session = { path = "crates/session" }
 pack = { path = "crates/pack" }
+predict = { path = "crates/predict" }
 invalidate = { path = "crates/invalidate" }
 adapters = { path = "crates/adapters" }
 exec = { path = "crates/exec" }
@@ -46,7 +47,7 @@ mcp = { path = "crates/mcp" }
 # where they use them.
 # Entries no crate used yet (ahash, bytes, hdrhistogram, metrics,
 # metrics-exporter-prometheus, opentelemetry-otlp, postcard, rustls,
-# tiktoken-rs, and the predict and telemetry crates) were removed; add each back
+# tiktoken-rs, and the telemetry crate) were removed; add each back
 # with the crate that first uses it (track A, docs/guard-build-plan.md).
 anyhow = "1.0.104"
 async-trait = "0.1.92"

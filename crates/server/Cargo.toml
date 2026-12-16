@@ -25,6 +25,7 @@ exec.workspace = true
 invalidate.workspace = true
 mcp.workspace = true
 pack.workspace = true
+predict.workspace = true
 session.workspace = true
 time = { workspace = true, features = ["serde", "parsing", "formatting"] }
 anyhow.workspace = true

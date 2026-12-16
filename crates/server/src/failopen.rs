@@ -235,6 +235,7 @@ pub struct Counters {
     bypass_entered: AtomicU64,
     bypass_flush_failures: AtomicU64,
     task_restarts: AtomicU64,
+    neighbour_candidates: AtomicU64,
     stale_writes: AtomicU64,
     stale_refused: AtomicU64,
     stale_reads: AtomicU64,
@@ -339,6 +340,11 @@ impl Counters {
     /// bypass (G24).
     pub fn bypass_flush_failures(&self) -> u64 {
         self.bypass_flush_failures.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_neighbours(&self, n: usize) {
+        self.neighbour_candidates
+            .fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// `baid_task_restarts_total`: background tasks restarted after a panic.
@@ -583,7 +589,12 @@ impl Counters {
                 }
             }
         }
-        let plain: [(&str, &str, u64); 14] = [
+        let plain = [
+            (
+                "baid_neighbour_candidates_total",
+                "One-hop candidates meeting the confidence threshold, before execution.",
+                self.neighbour_candidates.load(Ordering::Relaxed),
+            ),
             (
                 "baid_stale_served_total",
                 "Recalls answered from an expired entry while the backend failed.",

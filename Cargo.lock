@@ -2181,6 +2181,10 @@ dependencies = [
 [[package]]
 name = "predict"
 version = "0.1.0"
+dependencies = [
+ "baid-core",
+ "blake3",
+]
 
 [[package]]
 name = "proc-macro-crate"
@@ -3001,6 +3005,7 @@ dependencies = [
  "neo4rs",
  "opentelemetry-proto",
  "pack",
+ "predict",
  "proptest",
  "reqwest",
  "rmcp",
