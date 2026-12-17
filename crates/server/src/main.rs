@@ -77,6 +77,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     );
 
     let state = State::build(config, secrets).await?;
+    if args.execute_prefetch {
+        state.engine.prefetch().enable();
+    }
     let shutdown = CancellationToken::new();
     let server = serve(state.clone(), public, admin, shutdown.clone());
     tokio::pin!(server);

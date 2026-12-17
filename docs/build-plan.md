@@ -96,7 +96,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **T21** Admin Prometheus counters, engine and HTTP tracing, optional OTLP/gRPC export, and the provisioned engine dashboard.
 - [x] **T22** Session tracker (when prefetch is enabled): the last 16 successful recalls, most recent entities first (up to 4,096), response-to-next-request EWMA (weight 1/4), cancellation on the next recall, end or idle expiry. The session window test and Lean check cover a delayed backend and cache hits. T23 supplies query classes.
 - [x] **T23** Hashed query templates and one-hop neighbourhood proposals. Rank distinct entities by recency, apply the tenant’s candidate limit and confidence threshold, and count eligible proposals in `baid_neighbour_candidates_total`. T24 executes them.
-- [ ] **T24** The executor checks the remaining window, deduplicates active keys per tenant, cancels at the deadline or on a session signal, and counts outcomes. Lean checks 180 schedules. Server integration follows.
+- [x] **T24** Opt in with `baid serve --execute-prefetch`. The executor checks the remaining window, deduplicates active keys per tenant, cancels on session changes, deadlines or shutdown, and reports task outcomes. Lean checks 180 schedules. The engine tests cover writes in flight and guard isolation.
 - [ ] **T25** Budget governor: token buckets, global cap, auto-off.
 - [ ] **T26** Speculative entries; precision and waste metrics.
 - [ ] **T27** Batched UNWIND (Bolt) and coalesced reads (S3).

@@ -81,6 +81,9 @@ pub struct AuditReportArgs {
 /// Flags for `serve`; they override the config file and environment.
 #[derive(Debug, Default, Args)]
 pub struct ServeArgs {
+    /// Execute eligible neighbourhood predictions in the background (experimental).
+    #[arg(long)]
+    pub execute_prefetch: bool,
     /// Public API address, e.g. 0.0.0.0:7070.
     #[arg(long)]
     pub listen: Option<SocketAddr>,

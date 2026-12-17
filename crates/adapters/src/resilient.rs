@@ -37,7 +37,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -103,7 +103,9 @@ pub enum BreakerState {
 struct Breaker {
     failures: u32,
     open_until: Option<Instant>,
-    probe_in_flight: bool,
+    // Only the probing future owns the strong reference. Dropping a cancelled
+    // backend call must release this slot even if it never reports an outcome.
+    probe_in_flight: Weak<()>,
 }
 
 /// A backend wrapped with retries and a circuit breaker.
@@ -128,7 +130,7 @@ impl<B: Backend> Resilient<B> {
             breaker: Mutex::new(Breaker {
                 failures: 0,
                 open_until: None,
-                probe_in_flight: false,
+                probe_in_flight: Weak::new(),
             }),
             jitter_seed: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
             panics: AtomicU64::new(0),
@@ -170,15 +172,16 @@ impl<B: Backend> Resilient<B> {
     }
 
     /// May a call go through now? Claims the probe slot when half-open.
-    fn admit(&self) -> Result<(), BackendError> {
+    fn admit(&self) -> Result<Option<Arc<()>>, BackendError> {
         let mut b = self.lock();
         match b.open_until {
-            None => Ok(()),
+            None => Ok(None),
             Some(t) if Instant::now() < t => Err(BackendError::CircuitOpen),
-            Some(_) if b.probe_in_flight => Err(BackendError::CircuitOpen),
+            Some(_) if b.probe_in_flight.strong_count() > 0 => Err(BackendError::CircuitOpen),
             Some(_) => {
-                b.probe_in_flight = true;
-                Ok(())
+                let probe = Arc::new(());
+                b.probe_in_flight = Arc::downgrade(&probe);
+                Ok(Some(probe))
             }
         }
     }
@@ -187,19 +190,15 @@ impl<B: Backend> Resilient<B> {
         let mut b = self.lock();
         b.failures = 0;
         b.open_until = None;
-        b.probe_in_flight = false;
     }
 
-    fn on_failure(&self, e: &BackendError) {
+    fn on_failure(&self, e: &BackendError, was_probe: bool) {
         if !e.is_retryable() {
             // Says nothing about health; release a probe slot without changing state.
-            self.lock().probe_in_flight = false;
             return;
         }
         let mut b = self.lock();
         b.failures = b.failures.saturating_add(1);
-        let was_probe = b.probe_in_flight;
-        b.probe_in_flight = false;
         if was_probe || b.failures >= self.policy.failure_threshold {
             b.open_until = Some(Instant::now() + self.policy.open_for);
             drop(b);
@@ -227,7 +226,7 @@ impl<B: Backend> Resilient<B> {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, BackendError>>,
     {
-        self.admit()?;
+        let probe = self.admit()?;
         let attempts = if retry {
             self.retry.max_attempts.max(1)
         } else {
@@ -248,7 +247,7 @@ impl<B: Backend> Resilient<B> {
                         self.panics.fetch_add(1, Ordering::Relaxed);
                         warn!(id = %self.inner.id(), "adapter panicked; treated as unavailable");
                         let e = BackendError::Unavailable("adapter panicked".into());
-                        self.on_failure(&e);
+                        self.on_failure(&e, probe.is_some());
                         return Err(e);
                     }
                 }
@@ -264,7 +263,7 @@ impl<B: Backend> Resilient<B> {
                     attempt += 1;
                 }
                 Err(e) => {
-                    self.on_failure(&e);
+                    self.on_failure(&e, probe.is_some());
                     return Err(e);
                 }
             }
@@ -420,6 +419,23 @@ mod tests {
         tokio::time::advance(Duration::from_secs(11)).await;
         assert_eq!(r.state(), BreakerState::HalfOpen);
         assert!(r.query_batch(&t(), &q()).await.is_ok(), "probe succeeds");
+        assert_eq!(r.state(), BreakerState::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_half_open_probe_releases_its_slot() {
+        let r = wrap(1);
+        for _ in 0..3 {
+            r.inner().fail_next(down());
+        }
+        assert!(r.query_batch(&t(), &q()).await.is_err());
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let probe = r.call::<(), _, _>(false, std::future::pending);
+        assert!(tokio::time::timeout(Duration::from_millis(1), probe)
+            .await
+            .is_err());
+        assert_eq!(r.state(), BreakerState::HalfOpen);
+        assert!(r.query_batch(&t(), &q()).await.is_ok());
         assert_eq!(r.state(), BreakerState::Closed);
     }
 

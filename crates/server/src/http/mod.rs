@@ -139,7 +139,8 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
             "text/plain; version=0.0.4; charset=utf-8",
         )],
         format!(
-            "{}{}",
+            "{}{}{}",
+            state.engine.prefetch().prometheus_text(),
             state.engine.fail_open().counters().prometheus_text(),
             state.engine.history().prometheus_text()
         ),
