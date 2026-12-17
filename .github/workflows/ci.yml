@@ -59,6 +59,11 @@ jobs:
         run: |
           cargo test --locked --workspace --test neighbour -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/ranks.log"
           lean --run crates/predict/tests/lean/Neighbour.lean "$RUNNER_TEMP/ranks.log"
+      - name: Check speculative deadlines and cancellation against Lean
+        shell: bash
+        run: |
+          cargo test --locked -p exec --test prefetch prefetch_schedules -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/prefetch.log"
+          lean --run crates/exec/tests/lean/Prefetch.lean "$RUNNER_TEMP/prefetch.log"
       - run: cargo test --workspace
 
   engine-invariants:
