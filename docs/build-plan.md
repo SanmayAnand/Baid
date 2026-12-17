@@ -97,7 +97,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **T22** Session tracker (when prefetch is enabled): the last 16 successful recalls, most recent entities first (up to 4,096), response-to-next-request EWMA (weight 1/4), cancellation on the next recall, end or idle expiry. The session window test and Lean check cover a delayed backend and cache hits. T23 supplies query classes.
 - [x] **T23** Hashed query templates and one-hop neighbourhood proposals. Rank distinct entities by recency, apply the tenant’s candidate limit and confidence threshold, and count eligible proposals in `baid_neighbour_candidates_total`. T24 executes them.
 - [x] **T24** Opt in with `baid serve --execute-prefetch`. The executor checks the remaining window, deduplicates active keys per tenant, cancels on session changes, deadlines or shutdown, and reports task outcomes. Lean checks 180 schedules. The engine tests cover writes in flight and guard isolation.
-- [ ] **T25** Budget governor: token buckets, global cap, auto-off.
+- [x] **T25** Per-tenant token buckets, a server-wide concurrency cap and automatic cooldown on failed or late speculative reads. One token buys one adapter attempt. Lean checks 2,160 budget decisions.
 - [ ] **T26** Speculative entries; precision and waste metrics.
 - [ ] **T27** Batched UNWIND (Bolt) and coalesced reads (S3).
 - [ ] **T28** Replay mode `prefetch`, targeting a memory-wait cut of at least 50%.

@@ -78,7 +78,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     let state = State::build(config, secrets).await?;
     if args.execute_prefetch {
-        state.engine.prefetch().enable();
+        match args.prefetch_max_in_flight {
+            Some(cap) => state.engine.prefetch().enable_with_limit(cap),
+            None => state.engine.prefetch().enable(),
+        }
     }
     let shutdown = CancellationToken::new();
     let server = serve(state.clone(), public, admin, shutdown.clone());

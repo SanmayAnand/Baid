@@ -383,26 +383,26 @@ impl Load {
     }
 
     /// Reuse demand's pre-read stamp and guarded insert, never its session read credit.
-    async fn speculate(self) -> TaskState {
+    fn speculate(self) -> Option<impl Future<Output = TaskState>> {
         if self.fo.epochs().get(&self.tenant) != self.epoch
             // A prediction must not refresh the LRU position of an existing entry.
             || self.fo.run(Component::Cache, || self.cache.contains(&self.key)) != Some(false)
         {
-            return TaskState::Skipped;
+            return None;
         }
-        let Some(view) = self.read_view() else {
-            return TaskState::Skipped;
-        };
-        let Ok(items) = self.fetch().await else {
-            return TaskState::Failed;
-        };
-        // Give the executor's biased select a cancellation point before publishing.
-        tokio::task::yield_now().await;
-        if self.store(&items, view.cache_seq(), true).await {
-            TaskState::Stored
-        } else {
-            TaskState::Skipped
-        }
+        let view = self.read_view()?;
+        Some(async move {
+            let Ok(items) = adapters::speculative_read(self.fetch()).await else {
+                return TaskState::Failed;
+            };
+            // Give the executor's biased select a cancellation point before publishing.
+            tokio::task::yield_now().await;
+            if self.store(&items, view.cache_seq(), true).await {
+                TaskState::Stored
+            } else {
+                TaskState::Skipped
+            }
+        })
     }
 
     /// A reservation takes its number and registers under this same lock (ADR-017).
@@ -713,13 +713,10 @@ impl Engine {
                         .flatten();
                     for c in &reply.predictions {
                         let load = self.load(t, &backend, &c.key, &c.query, answered, epoch);
-                        self.prefetch.submit(
-                            &c.key,
-                            pf,
-                            answered,
-                            window.as_ref(),
-                            load.speculate(),
-                        );
+                        self.prefetch
+                            .submit_if(&c.key, pf, answered, window.as_ref(), move || {
+                                load.speculate()
+                            });
                     }
                 }
             }
