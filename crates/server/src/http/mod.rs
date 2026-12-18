@@ -1,9 +1,11 @@
-//! HTTP routers: the public API and the admin API, each on its own listener.
+//! HTTP routers: the public API and the admin API, each on its own listener. The public
+//! listener also serves MCP over Streamable HTTP at `/mcp` (ADR-019, T32).
 
 pub mod api;
 pub mod audit;
 pub mod error;
 pub mod flush;
+pub mod mcp_http;
 pub mod reload;
 pub mod undo;
 pub mod why;
@@ -14,7 +16,7 @@ use axum::body::Body;
 use axum::extract::{MatchedPath, State};
 use axum::http::{Request, Response, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{any_service, delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tower_http::catch_panic::{CatchPanicLayer, ResponseForPanic};
@@ -44,8 +46,21 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/writes/{seq}"),
 ];
 
-/// Public API: health probes (no auth) and `/v1/*` (API key required).
+/// Public API: health probes (no auth), `/v1/*` (API key required), and `/mcp` (API key
+/// and a `BAiD-Session` header required), whose tool calls run through the same `/v1/*`
+/// routes in process. `/mcp` speaks MCP rather than the REST API, so it is not in
+/// [`ROUTES`] or `api/openapi.yaml`.
 pub fn public_router(state: AppState) -> Router {
+    let inner = finish(api_routes(), state.clone());
+    let mcp = any_service(mcp_http::service(inner)).layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        mcp_http::caller,
+    ));
+    finish(api_routes().route("/mcp", mcp), state)
+}
+
+/// The routes in [`ROUTES`].
+fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -59,6 +74,11 @@ pub fn public_router(state: AppState) -> Router {
         .route("/v1/ledger/release", post(api::ledger_release))
         .route("/v1/entities/{entity}/history", get(why::entity_history))
         .route("/v1/writes/{seq}", get(why::write))
+}
+
+/// The fallback, panic handling and request spans every public route gets.
+fn finish(routes: Router<AppState>, state: AppState) -> Router {
+    routes
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
         .layer(

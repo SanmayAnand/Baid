@@ -31,7 +31,8 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > ([`python/examples/`](python/examples/README.md)).
 >
 > MCP clients get the same memory through `baid mcp`, a stdio server with `recall` and
-> `remember` tools that tells the model when a write was stale (ADR-019).
+> `remember` tools that tells the model when a write was stale, or by URL at the server's
+> `/mcp` (Streamable HTTP) (ADR-019).
 >
 > What the guard costs: about 20 to 35 µs per `remember` in process, nothing measurable on
 > `recall`; a session keeps about 300 bytes plus 65 to 85 per entity it has seen. The write
@@ -175,6 +176,33 @@ acme changed after you last read it (by coder-4be1a07c9d2e). Recall acme, rebuil
 from what it says now, then call remember again.` Give each agent its own `baid mcp`:
 agents behind one bridge share one session, and BAiD cannot tell them apart.
 
+Clients that connect to a URL use the same tools at `/mcp` on the public listener
+(Streamable HTTP). Each request carries the tenant's API key and names the agent in a
+`BAiD-Session` header, which is required and used as given, so give each agent its own
+name:
+
+```json
+{
+  "mcpServers": {
+    "baid": {
+      "type": "http",
+      "url": "http://localhost:7070/mcp",
+      "headers": {
+        "Authorization": "Bearer <the tenant's API key>",
+        "BAiD-Session": "planner"
+      }
+    }
+  }
+}
+```
+
+The exact keys depend on the client; any client that sends custom headers works. `/mcp` keeps
+no MCP session between requests: each tool call runs through the same `/v1` routes in
+process, so the guard, audit log and metrics see it like any other call, and a BAiD session
+ends when it has been idle for 30 minutes. Requests from web pages (with an `Origin` header)
+are refused. The listener speaks plain HTTP: put it behind TLS before agents reach it over a
+network.
+
 ## Memory acceleration
 
 An agent loop looks like *think → recall → think → recall*. Every recall waits on a store
@@ -245,7 +273,7 @@ crates/
   predict/      query classes and one-hop neighbourhood proposals
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
-  mcp/          MCP server: the recall and remember tools, served by `baid mcp` over stdio
+  mcp/          MCP server: the recall, remember and why tools, over stdio (`baid mcp`) and at `/mcp`
   telemetry/    structured logging and optional OTLP/gRPC trace export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
 api/            OpenAPI contract for the HTTP API (the boundary with the SDK)

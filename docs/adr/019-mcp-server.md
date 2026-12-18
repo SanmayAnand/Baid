@@ -97,6 +97,42 @@ failure.
   and after recalling, its write was saved. Every stdout line was JSON, and both sessions
   ended on exit.
 
+## Addendum (2026-12-19, T32): Streamable HTTP at `/mcp`
+
+Clients that only connect to a URL now reach the same three tools at `/mcp` on the public
+listener.
+
+**Stateless.** Every POST is answered on its own as JSON (rmcp's stateless mode), with no MCP
+session or event stream kept between requests. MCP protocol 2026-07-28 drops sessions
+anyway, and nothing has to be cleaned up when a client vanishes.
+
+**Who is calling comes from each request.** `Authorization: Bearer <key>` is the tenant's API
+key, checked as on `/v1`, and the `BAiD-Session` header names the BAiD session. The session
+header is required and used as given (no random suffix): with no MCP session to hang a
+generated id on, the name is the only thing that tells two agents apart, and a shared default
+would hide their stale writes from each other exactly as one bridge for several agents does.
+A missing or invalid name is `400 invalid_argument` and a bad key `401 unauthorized`, before
+any MCP handling, so a misconfigured client fails at connection time. BAiD sessions are not
+ended explicitly: they expire after 30 idle minutes, like any session.
+
+**The engine is reached through the public router, in process.** The tools call the same
+`/v1` routes the bridge calls over the network, through `mcp::LocalApi` (one request in, one
+response out). This settles G7 without a `MemoryService` trait in baid-core: `mcp` still
+depends on neither the cache nor the executor, the guard, audit log, metrics and spans see
+an MCP call exactly like an HTTP one, and the two transports share one client and one set of
+answer texts, so they cannot drift.
+
+**Hosts and origins.** Any `Host` is accepted, since every request needs a key. A request
+with an `Origin` header (a web page) is refused with 403: no browser client is expected, and
+it closes DNS rebinding against a local BAiD. The listener is plain HTTP; deployments put TLS
+in front.
+
+`/mcp` speaks MCP rather than the REST API, so it is not in `api/openapi.yaml` or the
+contract test's route list. Tested in `crates/server/tests/mcp_http.rs` with rmcp's own
+Streamable HTTP client against a real BAiD on local ports (tools, remember and recall, the
+shadow note and protect refusal per session header, counters moving) and over raw HTTP (no
+key, wrong key, missing or invalid session, a browser origin).
+
 ## Status
 
-Proposed (2026-12-11), with P3.
+Proposed (2026-12-11), with P3. Addendum for `/mcp` with T32 (2026-12-19).

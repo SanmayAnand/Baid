@@ -71,7 +71,7 @@ pub struct Tenant {
 
 /// Pulls the key out of an `Authorization` header value: `Bearer <key>`, scheme
 /// case-insensitive.
-fn bearer(value: &str) -> Option<&str> {
+pub(crate) fn bearer(value: &str) -> Option<&str> {
     let (scheme, key) = value.trim().split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| key.trim())
 }

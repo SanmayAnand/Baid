@@ -5,12 +5,15 @@
 //! Tool descriptions are product copy: the model decides when to call a tool from its
 //! description alone.
 
+use std::time::Duration;
+
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData};
+use rmcp::service::RequestContext;
+use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, RoleServer};
 use serde::Deserialize;
 
-use crate::client::{CallError, Client, Fact};
+use crate::client::{CallError, Client, Fact, LocalApi};
 use crate::text;
 
 /// Arguments of `recall`.
@@ -55,16 +58,63 @@ pub struct WhyArgs {
     pub limit: Option<u32>,
 }
 
-/// The tool server for one MCP client: one BAiD session.
+/// Who is calling over `/mcp`: the request's own `Authorization` header, already checked,
+/// and its BAiD session. The server puts it in the HTTP request's extensions.
 #[derive(Debug, Clone)]
+pub struct Caller {
+    pub authorization: String,
+    pub session: String,
+}
+
+/// The tool server: for stdio one BAiD session, for `/mcp` the session and key of each
+/// request.
+#[derive(Clone)]
 pub struct Tools {
-    client: Client,
+    source: Source,
+}
+
+#[derive(Clone)]
+enum Source {
+    Fixed(Client),
+    PerRequest { api: LocalApi, timeout: Duration },
+}
+
+impl std::fmt::Debug for Tools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.source {
+            Source::Fixed(c) => f.debug_tuple("Tools").field(c).finish(),
+            Source::PerRequest { .. } => f.write_str("Tools(per request)"),
+        }
+    }
 }
 
 impl Tools {
     /// Tools that call BAiD as `client`'s session.
     pub fn new(client: Client) -> Self {
-        Tools { client }
+        Tools {
+            source: Source::Fixed(client),
+        }
+    }
+
+    /// Tools that call `api` in process as each request's [`Caller`].
+    pub fn per_request(api: LocalApi, timeout: Duration) -> Self {
+        Tools {
+            source: Source::PerRequest { api, timeout },
+        }
+    }
+
+    /// The client for this call.
+    fn client(&self, ctx: &RequestContext<RoleServer>) -> Result<Client, CallToolResult> {
+        match &self.source {
+            Source::Fixed(c) => Ok(c.clone()),
+            Source::PerRequest { api, timeout } => ctx
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|p| p.extensions.get::<Caller>())
+                .map(|c| Client::local(api.clone(), &c.authorization, &c.session, *timeout))
+                // The server sets the caller on every request it lets through.
+                .ok_or_else(|| error("BAiD could not tell who is calling.".to_owned())),
+        }
     }
 }
 
@@ -79,14 +129,15 @@ impl Tools {
     async fn recall(
         &self,
         Parameters(a): Parameters<RecallArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let client = match self.client(&ctx) {
+            Ok(c) => c,
+            Err(e) => return Ok(e),
+        };
         let entities = a.entities.unwrap_or_default();
         Ok(
-            match self
-                .client
-                .recall(&a.query, &entities, a.token_budget)
-                .await
-            {
+            match client.recall(&a.query, &entities, a.token_budget).await {
                 Ok(r) => success(text::recalled(&r)),
                 Err(e) => error(text::failed("recall", &e)),
             },
@@ -107,14 +158,19 @@ impl Tools {
     async fn remember(
         &self,
         Parameters(a): Parameters<RememberArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let client = match self.client(&ctx) {
+            Ok(c) => c,
+            Err(e) => return Ok(e),
+        };
         let fact = Fact {
             text: a.fact,
             entities: a.entities.unwrap_or_default(),
             based_on: a.based_on.unwrap_or_default(),
         };
         let named_none = fact.entities.is_empty();
-        Ok(match self.client.remember(&fact).await {
+        Ok(match client.remember(&fact).await {
             Ok(r) => success(text::remembered(&r, named_none)),
             Err(CallError::Api(e)) if e.code == "stale_write" => error(text::refused(&e)),
             Err(e) => error(text::failed("save this", &e)),
@@ -128,9 +184,17 @@ impl Tools {
                        the entity for what it now says.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn why(&self, Parameters(a): Parameters<WhyArgs>) -> Result<CallToolResult, ErrorData> {
-        Ok(match self.client.why(&a.entity, a.limit).await {
-            Ok(h) => success(text::history(&h, self.client.session())),
+    async fn why(
+        &self,
+        Parameters(a): Parameters<WhyArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let client = match self.client(&ctx) {
+            Ok(c) => c,
+            Err(e) => return Ok(e),
+        };
+        Ok(match client.why(&a.entity, a.limit).await {
+            Ok(h) => success(text::history(&h, client.session())),
             Err(e) => error(text::failed("look up the history", &e)),
         })
     }
