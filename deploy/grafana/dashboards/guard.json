@@ -1,0 +1,447 @@
+{
+  "uid": "baid-guard",
+  "title": "BAiD memory safety",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Stale writes",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(baid_stale_writes_total{job=\"baid\"}[$__range]))",
+          "legendFormat": ""
+        }
+      ],
+      "description": "Entities written on a view another session had changed, in the selected range.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Refused",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(baid_stale_writes_refused_total{job=\"baid\"}[$__range]))",
+          "legendFormat": ""
+        }
+      ],
+      "description": "Writes refused in protect mode (409 stale_write).",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      }
+    },
+    {
+      "id": 3,
+      "title": "Stale reads",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(baid_stale_reads_total{job=\"baid\"}[$__range]))",
+          "legendFormat": ""
+        }
+      ],
+      "description": "based_on entities that had changed.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      }
+    },
+    {
+      "id": 4,
+      "title": "Outside writes found",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(baid_stale_detected_total{job=\"baid\"}[$__range]))",
+          "legendFormat": ""
+        }
+      ],
+      "description": "Cached results the store contradicted (freshness probe): something writes to it outside BAiD.",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "value"
+      }
+    },
+    {
+      "id": 5,
+      "title": "Stale writes and reads",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(baid_stale_writes_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "stale writes (entities)"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(baid_stale_writes_refused_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "refused"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(baid_stale_reads_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "stale reads"
+        }
+      ],
+      "description": "Shadow mode reports, protect mode refuses."
+    },
+    {
+      "id": 6,
+      "title": "Unchecked writes",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(baid_unchecked_writes_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "writes"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(baid_unchecked_entities_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "entities"
+        }
+      ],
+      "description": "Writes the check could not cover: no entities named, or entities this session never saw."
+    },
+    {
+      "id": 7,
+      "title": "Reservations made and skipped",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (source) (rate(baid_reservations_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "made {{source}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (source) (rate(baid_reservations_skipped_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "skipped {{source}}"
+        }
+      ],
+      "description": "A reserving check holds the write it is about to make (ADR-017)."
+    },
+    {
+      "id": 8,
+      "title": "Reservation problems",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(baid_late_reports_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "late reports"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(baid_duplicate_reports_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "duplicate reports"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(baid_reservation_evictions_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "evictions"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(baid_remembers_rejected_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "remembers rejected by the store"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Undo",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 20
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(baid_undos_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ],
+      "description": "POST /undo/{tenant} on the admin listener (ADR-020)."
+    },
+    {
+      "id": 10,
+      "title": "Write history",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 20
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(baid_history_records{job=\"baid\"})",
+          "legendFormat": "records"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(baid_history_evictions_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "evictions/s"
+        }
+      ],
+      "description": "Records kept for why and undo; the oldest go at history_max_records."
+    },
+    {
+      "id": 11,
+      "title": "Audit log",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(baid_audit_events_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "events"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (reason) (rate(baid_audit_dropped_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "dropped {{reason}}"
+        }
+      ],
+      "description": "Findings written to the audit log ([audit] dir); dropped when the queue is full or a write fails."
+    },
+    {
+      "id": 12,
+      "title": "Write history memory",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(baid_history_bytes{job=\"baid\"})",
+          "legendFormat": "bytes"
+        }
+      ]
+    }
+  ]
+}
