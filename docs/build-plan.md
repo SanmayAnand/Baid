@@ -100,7 +100,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **T24** Opt in with `baid serve --execute-prefetch`. The executor checks the remaining window, deduplicates active keys per tenant, cancels on session changes, deadlines or shutdown, and reports task outcomes. Lean checks 180 schedules. The engine tests cover writes in flight and guard isolation.
 - [x] **T25** Per-tenant token buckets, a server-wide concurrency cap and automatic cooldown on failed or late speculative reads. One token buys one adapter attempt. Lean checks 2,160 budget decisions.
 - [x] **T26** Track first demand promotion, unused departure and pending fills across tenant reloads. The admin scrape exposes precision and waste. Lean checks 2,500 cache transitions.
-- [ ] **T27** Batched UNWIND (Bolt) and coalesced reads (S3).
+- [~] **T27** Bolt groups up to 16 reads per statement with parameterized `UNWIND`. S3 coalescing and the G26 loader follow in #146.
 - [ ] **T28** Replay mode `prefetch`, targeting a memory-wait cut of at least 50%.
 
 ### Phase 5: packing and prediction (track A)

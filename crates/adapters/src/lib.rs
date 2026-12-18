@@ -23,3 +23,17 @@ pub use purge::{
 pub use registry::{BreakerProbe, BuildError, Credentials, Registry, S3_SCAN_LIMIT};
 pub use resilient::{speculative_read, BreakerPolicy, BreakerState, Resilient, RetryPolicy};
 pub use s3::{S3Backend, S3Config};
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BOLT_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Aggregate batch work across all adapter instances in this process.
+pub fn batch_prometheus_text() -> String {
+    format!(
+        "# HELP baid_bolt_read_batches_total Multi-query Bolt read statements completed.\n\
+         # TYPE baid_bolt_read_batches_total counter\n\
+         baid_bolt_read_batches_total {}\n",
+        BOLT_BATCHES.load(Ordering::Relaxed)
+    )
+}
