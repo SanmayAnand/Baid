@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::Context;
 use clap::Parser;
 use server::cli::{AuditCommand, AuditReportArgs, Cli, Command, McpArgs, ServeArgs};
-use server::config::{load, resolve_secrets, Overrides};
+use server::config::{check_stores, load, resolve_secrets, Overrides, STORE_CHECK_TIMEOUT};
 use server::run::{serve, shutdown_on_signal};
 use server::state::{credentials, State};
 use tokio::net::TcpListener;
@@ -32,16 +32,34 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let args = match cli.command {
         None => ServeArgs::default(),
         Some(Command::Serve(a)) => a,
-        Some(Command::CheckConfig) => {
+        Some(Command::CheckConfig(a)) => {
             let config = load(&cli.config, &Overrides::default())?;
             telemetry::check_endpoint(config.telemetry.otlp_endpoint.as_deref())?;
             let secrets = resolve_secrets(&config, |k| std::env::var(k).ok())?;
-            adapters::Registry::from_config(&config, |t| credentials(&secrets, t)).await?;
+            let registry =
+                adapters::Registry::from_config(&config, |t| credentials(&secrets, t)).await?;
             println!(
                 "{}: ok ({} tenant(s))",
                 cli.config.display(),
                 config.tenants.len()
             );
+            let mut unreached = 0;
+            if a.connect {
+                for c in check_stores(&config, &registry, STORE_CHECK_TIMEOUT).await {
+                    match c.result {
+                        Ok(took) => println!(
+                            "store of {} ({}): reached in {} ms",
+                            c.tenant,
+                            c.adapter,
+                            took.as_millis()
+                        ),
+                        Err(why) => {
+                            unreached += 1;
+                            println!("store of {} ({}): NOT reached: {why}", c.tenant, c.adapter);
+                        }
+                    }
+                }
+            }
             match &config.audit.dir {
                 Some(d) => println!(
                     "audit log: on, in {}, kept {} days",
@@ -49,6 +67,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     config.audit.retention_days()
                 ),
                 None => println!("audit log: off (set [audit] dir to turn it on)"),
+            }
+            if unreached > 0 {
+                anyhow::bail!(
+                    "{unreached} of {} store(s) not reached",
+                    config.tenants.len()
+                );
             }
             return Ok(());
         }

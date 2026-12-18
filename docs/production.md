@@ -89,18 +89,22 @@ the key, never from the request. Any setting can be overridden from the environm
 (`BAID_SERVER__LISTEN=...`; two underscores between levels). The full list of tenant settings
 is in the README's [Configuration](../README.md#configuration) section.
 
-Check the file and that every secret is set before starting:
+Check the file, its secrets and every store before starting:
 
 ```sh
 set -a; . /etc/baid/baid.env; set +a
-baid -c /etc/baid/baid.toml check-config
+baid -c /etc/baid/baid.toml check-config --connect
 # baid.toml: ok (2 tenant(s))
+# store of support (bolt): reached in 43 ms
+# store of research (s3): reached in 34 ms
 # audit log: on, in /var/lib/baid/audit, kept 30 days
 ```
 
-`check-config` does not connect to the stores: a wrong store password or address shows up on
-the first call. After starting, make one call per tenant
-([step 4](#4-run-it-under-systemd)).
+`--connect` makes one round trip to each tenant's store and exits with an error naming any it
+could not reach, with the store's own reason (`authentication failed`, `SignatureDoesNotMatch`,
+a refused connection...). Without it, `check-config` checks only the file and the secrets,
+which is what the service runs before every start (step 4): BAiD should still start while a
+store is down, and serve the other tenants.
 
 ## 3. The stores
 
