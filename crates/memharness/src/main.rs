@@ -15,7 +15,7 @@ use baid_core::Backend;
 use clap::{Parser, Subcommand, ValueEnum};
 use memharness::datagen::{self, Scale};
 use memharness::dataset::Dataset;
-use memharness::load::{load, LoadOptions};
+use memharness::load::{load, load_bolt, LoadOptions, LoadReport};
 use memharness::probe::{first_listening, DEFAULT_BAID_ADDRS};
 use memharness::stats::{fmt_bp, fmt_x100};
 use memharness::trace::Profile;
@@ -149,7 +149,10 @@ struct LoadArgs {
     /// Rows sampled per tenant by the verification.
     #[arg(long, default_value_t = 50)]
     samples: usize,
-    /// Writes in flight per backend.
+    /// Bolt rows per transaction (1 to 256). Use 1 for concurrent individual writes.
+    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(1..=256))]
+    bolt_batch_size: u16,
+    /// Concurrent S3 writes or individual Bolt writes.
     #[arg(long, default_value_t = 16)]
     concurrency: usize,
     /// Load even though a BAiD server answers locally. Only after its caches are flushed for
@@ -349,17 +352,35 @@ async fn load_cmd(a: LoadArgs) -> anyhow::Result<bool> {
         }
     }
 
+    let opts = LoadOptions {
+        concurrency: a.concurrency,
+        ..LoadOptions::default()
+    };
     let mut all_ok = true;
     for target in &a.targets {
         let ok = match target {
             Target::Bolt => {
-                let backend = a.conn.bolt(a.concurrency + 4).await?;
-                one_target(&backend, "bolt", &ds, &a, true).await?
+                let backend = a
+                    .conn
+                    .bolt(if a.bolt_batch_size == 1 {
+                        a.concurrency.saturating_add(4)
+                    } else {
+                        5
+                    })
+                    .await?;
+                if !a.verify_only {
+                    let report = load_bolt(&backend, &ds, &opts, a.bolt_batch_size).await?;
+                    print_load("bolt", &report);
+                }
+                verify_target(&backend, "bolt", &ds, &a, true).await?
             }
             Target::S3 => {
                 let backend = a.conn.s3()?;
                 // S3 has no text index: unfiltered search only scans the newest memories.
-                one_target(&backend, "s3", &ds, &a, false).await?
+                if !a.verify_only {
+                    print_load("s3", &load(&backend, &ds, &opts, "s3").await?);
+                }
+                verify_target(&backend, "s3", &ds, &a, false).await?
             }
         };
         all_ok &= ok;
@@ -367,27 +388,27 @@ async fn load_cmd(a: LoadArgs) -> anyhow::Result<bool> {
     Ok(all_ok)
 }
 
-async fn one_target<B: Backend>(
+fn print_load(label: &str, r: &LoadReport) {
+    println!(
+        "baid_load_batches_total{{backend=\"{label}\"}} {}",
+        r.batches
+    );
+    println!(
+        "{label}: loaded {} rows in {:.1} s ({:.0} rows/s), ack digest {}",
+        r.written,
+        r.elapsed.as_secs_f64(),
+        r.rate(),
+        blake3::Hash::from_bytes(r.acks)
+    );
+}
+
+async fn verify_target<B: Backend>(
     backend: &B,
     label: &str,
     ds: &Dataset,
     a: &LoadArgs,
     full_text: bool,
 ) -> anyhow::Result<bool> {
-    if !a.verify_only {
-        let opts = LoadOptions {
-            concurrency: a.concurrency,
-            ..LoadOptions::default()
-        };
-        let r = load(backend, ds, &opts, label).await?;
-        println!(
-            "{label}: loaded {} rows in {:.1} s ({:.0} rows/s, {} in flight)",
-            r.written,
-            r.elapsed.as_secs_f64(),
-            r.rate(),
-            a.concurrency
-        );
-    }
     if !(a.verify || a.verify_only) {
         return Ok(true);
     }

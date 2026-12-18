@@ -1,6 +1,6 @@
 //! Loading a dataset into a backend (G26).
 //!
-//! Every fact goes through the adapters crate's `Backend::write`, wrapped in `Resilient` by
+//! Facts go through the adapters crate, wrapped in `Resilient` by
 //! the caller, so the stored shape is exactly what BAiD reads and `Resilient` is the only
 //! retry layer. Each fact carries the idempotency key `load:<dataset>:<n>`: a re-run, or a
 //! run resumed after a failure, stores nothing twice.
@@ -16,6 +16,7 @@
 
 use std::time::{Duration, Instant};
 
+use adapters::{BoltBackend, Resilient};
 use baid_core::{Backend, BackendError, WriteAck};
 use futures::{stream, StreamExt};
 
@@ -44,6 +45,8 @@ impl Default for LoadOptions {
 pub struct LoadReport {
     /// Rows written (acknowledged, including idempotent repeats).
     pub written: u64,
+    /// Logical write batches acknowledged, including single-row calls.
+    pub batches: u64,
     /// Wall time.
     pub elapsed: Duration,
     /// An order-independent digest of every `(row, node id)` acknowledgement. Two loads of
@@ -73,6 +76,13 @@ pub enum LoadError {
         /// Why.
         reason: String,
     },
+    /// The batch is identified by its first row. A retry keeps every row's key.
+    #[error("Bolt batch starting at row {n} failed after {written} acknowledged rows: {error}. Re-run to resume.")]
+    Batch {
+        n: u64,
+        written: u64,
+        error: BackendError,
+    },
     /// A write failed after `Resilient`'s retries.
     #[error(
         "writing row {n} failed after {written} rows were written: {error}. Re-run to \
@@ -96,11 +106,7 @@ pub async fn load<B: Backend + ?Sized>(
     label: &str,
 ) -> Result<LoadReport, LoadError> {
     let name = ds.name().to_owned();
-    let total = ds.manifest().memories;
-    let start = Instant::now();
-    let mut last_print = start;
-    let mut written = 0u64;
-    let mut acks = [0u8; 32];
+    let mut progress = Progress::new();
 
     let rows = ds.rows()?;
     let mut writes =
@@ -128,30 +134,131 @@ pub async fn load<B: Backend + ?Sized>(
 
     while let Some(done) = writes.next().await {
         let (n, ack) = done.map_err(|e| match e {
-            LoadError::Write { n, error, .. } => LoadError::Write { n, written, error },
+            LoadError::Write { n, error, .. } => LoadError::Write {
+                n,
+                written: progress.written,
+                error,
+            },
             other => other,
         })?;
-        written += 1;
+        progress.batches += 1;
+        progress.record(n, ack);
+        progress.print(ds, opts, label);
+    }
+    Ok(progress.finish())
+}
+
+/// Load in file order with one bounded transaction in flight. Serializing the
+/// batches avoids competing for the same hub locks. A size of one selects the
+/// original concurrent single-write path for comparisons.
+pub async fn load_bolt(
+    backend: &Resilient<BoltBackend>,
+    ds: &Dataset,
+    opts: &LoadOptions,
+    size: u16,
+) -> Result<LoadReport, LoadError> {
+    if size == 1 {
+        return load(backend, ds, opts, "bolt").await;
+    }
+    if !(2..=256).contains(&size) {
+        return Err(LoadError::Batch {
+            n: 0,
+            written: 0,
+            error: BackendError::Rejected("batch size must be 1 to 256".into()),
+        });
+    }
+    let mut progress = Progress::new();
+    let mut rows = ds.rows()?;
+    loop {
+        let chunk = rows
+            .by_ref()
+            .take(usize::from(size))
+            .collect::<Result<Vec<_>, _>>()?;
+        if chunk.is_empty() {
+            break;
+        }
+        for group in chunk.chunk_by(|a, b| a.tenant == b.tenant) {
+            let facts = group
+                .iter()
+                .map(|row| {
+                    let fact = row.fact(ds.name());
+                    fact.validate().map_err(|e| LoadError::BadFact {
+                        n: row.n,
+                        reason: e.to_string(),
+                    })?;
+                    Ok::<_, LoadError>(fact)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let acks = backend
+                .load_batch(&group[0].tenant, &facts)
+                .await
+                .map_err(|error| LoadError::Batch {
+                    n: group[0].n,
+                    written: progress.written,
+                    error,
+                })?;
+            progress.batches += 1;
+            for (row, ack) in group.iter().zip(acks) {
+                progress.record(row.n, ack);
+            }
+            progress.print(ds, opts, "bolt");
+        }
+    }
+    Ok(progress.finish())
+}
+
+struct Progress {
+    start: Instant,
+    last_print: Instant,
+    written: u64,
+    batches: u64,
+    acks: [u8; 32],
+}
+
+impl Progress {
+    fn new() -> Self {
+        let start = Instant::now();
+        Self {
+            start,
+            last_print: start,
+            written: 0,
+            batches: 0,
+            acks: [0; 32],
+        }
+    }
+
+    fn record(&mut self, n: u64, ack: WriteAck) {
+        self.written += 1;
         let mut h = blake3::Hasher::new();
         h.update(&n.to_le_bytes());
         h.update(ack.node.as_str().as_bytes());
-        for (a, b) in acks.iter_mut().zip(h.finalize().as_bytes()) {
+        for (a, b) in self.acks.iter_mut().zip(h.finalize().as_bytes()) {
             *a ^= b;
         }
-        if let Some(every) = opts.progress_every {
-            if last_print.elapsed() >= every {
-                last_print = Instant::now();
-                let secs = start.elapsed().as_secs_f64().max(1e-9);
-                eprintln!(
-                    "{label}: {written}/{total} rows, {:.0} rows/s",
-                    written as f64 / secs
-                );
-            }
+    }
+
+    fn print(&mut self, ds: &Dataset, opts: &LoadOptions, label: &str) {
+        if opts
+            .progress_every
+            .is_some_and(|every| self.last_print.elapsed() >= every)
+        {
+            self.last_print = Instant::now();
+            let secs = self.start.elapsed().as_secs_f64().max(1e-9);
+            eprintln!(
+                "{label}: {}/{} rows, {:.0} rows/s",
+                self.written,
+                ds.manifest().memories,
+                self.written as f64 / secs
+            );
         }
     }
-    Ok(LoadReport {
-        written,
-        elapsed: start.elapsed(),
-        acks,
-    })
+
+    fn finish(self) -> LoadReport {
+        LoadReport {
+            written: self.written,
+            batches: self.batches,
+            elapsed: self.start.elapsed(),
+            acks: self.acks,
+        }
+    }
 }
