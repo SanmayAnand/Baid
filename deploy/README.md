@@ -9,7 +9,7 @@ The backends BAiD sits in front of, plus metrics, for development and benchmarks
 | Neo4j | `neo4j:5.26-community` (LTS) | 7474 browser, 7687 Bolt | Graph memory backend (Bolt adapter, T11) |
 | SeaweedFS | `chrislusf/seaweedfs:3.97` | 8333 S3 API | Object-store memory backend (S3 adapter, T12) |
 | Prometheus | `prom/prometheus:v3.5.0` | 9090 | Scrapes BAiD's admin port `/metrics` |
-| Grafana | `grafana/grafana:12.1.1` | 3000 | BAiD engine dashboard; anonymous read-only access |
+| Grafana | `grafana/grafana:12.1.1` | 3000 | BAiD engine and memory safety dashboards; anonymous read-only access |
 
 ```bash
 just up      # start and wait until every service is healthy
@@ -56,10 +56,19 @@ BAiD runs on the host (`cargo run -p server -- -c baid.toml`). Prometheus reache
 port's `/metrics` at `host.docker.internal:7071`; the `baid` target shows as down while BAiD
 is not running.
 
-Grafana provisions the **BAiD engine** dashboard from the repository. Its panels show recall
-outcomes, internal errors by component, and reservation endings. The Prometheus counter
-`baid_recalls_total` groups completed engine calls by `hit`, `miss`, `partial`, `stale` or `error`.
-HTTP rejections before the engine runs are visible in request traces.
+Grafana provisions two dashboards from `grafana/dashboards/`:
+
+- **BAiD engine**: recall outcomes (`hit`, `miss`, `partial`, `stale`, `error`), internal
+  errors and component trips, reservation endings, stale answers served while the store
+  failed, cache bypass and admin flushes, freshness probes, and prefetch.
+- **BAiD memory safety**: stale writes, refusals and stale reads over the selected range and
+  as rates, writes the check could not cover, reservations, undo outcomes, the write history,
+  and the audit log.
+
+HTTP rejections before the engine runs are visible in request traces. The dashboards work
+with any Prometheus that scrapes BAiD's admin `/metrics` as job `baid`: import the JSON files
+with a Prometheus data source whose uid is `prometheus`. `cargo test -p server --test dashboards`
+checks every query against a real scrape (metric names, counters versus gauges, labels).
 
 ### Export traces
 
@@ -96,4 +105,4 @@ works the same way.
 
 ## Later
 
-Helm charts for the sidecar and shared-service topologies, and the full T35 deployment dashboards.
+Helm charts for the sidecar and shared-service topologies.
