@@ -6,14 +6,15 @@ with `just check` green.
 
 Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
-## Current status (2026-11-29)
+## Current status (2026-12-18)
 
 - **Done:** T01–T18 (foundation, vertical slice, adapters, correctness, fail open, datasets).
   Live adapter and loader tests: `just test-live` and `.github/workflows/contract.yml`.
 - **Done:** G29, the Bolt connection desync under load (A + D, see the gaps table).
 - **Current plan:** [`docs/guard-build-plan.md`](guard-build-plan.md) (tracks, tasks and decisions since the change of direction, ADR-013). Phases 3-5 below are its acceleration track (track A).
-- **T19:** trace generation, direct-backend replay and report verification are wired up. See [the benchmark instructions](../bench/README.md).
+- **Track A:** T19-T25 done (T19 baselines in `bench/reports/`, see [the benchmark instructions](../bench/README.md)); next is T26.
 - **Stale-write detection:** TG1-TG4 merged (#15, #16, #17). Contract work merged: C1 `stale_write` not retryable (#20), C2 unchecked writes (#22), C4 refusals over HTTP (#26), C3 `/metrics` (#28). The ledger-only API for store wrappers (C5, ADR-014) is done, and the LangGraph store wrapper on it (I1). TG5 is deferred.
+- **Product (P track):** the audit log and report (TG6), the MCP server over stdio (T32), the Python SDK `baid-sdk` (T33), the overhead benchmark, and "why" and "undo" (ADR-020) are done.
 - Under C8, [ADR-017](adr/017-record-the-write-on-check.md) covers direct recall replies that outlive a reservation. The Rust schedule test and Lean model check the guard on that path.
 - **Open follow-ups** (no action until the trigger happens):
   - neo4rs 0.9 stable: switch (G29 option B: 0.9 drains pending replies before reusing a
@@ -108,8 +109,8 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [ ] **T31** Partial hits through neighbourhood entries.
 
 ### Phase 6: surfaces
-- [ ] **T32** MCP server (rmcp): Streamable HTTP at `/mcp` and the stdio bridge.
-- [ ] **T33** Python SDK.
+- [~] **T32** MCP server (rmcp, ADR-019): `recall`, `remember` and `why` tools over the stdio bridge are done (`crates/mcp`, P3); Streamable HTTP at `/mcp` remains.
+- [x] **T33** Python SDK: `baid-sdk` on PyPI (async and sync clients, protect helper, LangGraph `BaseStore` wrapper; S0-S9, I1-I5 in `docs/guard-build-plan.md`).
 
 ### Phase G: stale-write detection (the `guard` setting, ADR-012)
 - [x] **TG1** Shadow mode: the session ledger records what each session saw and who wrote each entity last; `remember` reports `stale_writes` (entity, seen, latest, by), logs and counts them, and never refuses. Tests: `crates/session/src/guard.rs` (unit) and `crates/server/tests/guard.rs` (engine).
@@ -118,11 +119,11 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **TG4** Stale reads across several entities: `remember` takes optional `based_on` (entities relied on, not written); changed ones come back in `stale_reads`, or refuse the write in protect mode. Counter `baid_stale_reads_total`. Tests: `crates/server/tests/guard.rs` (TG4 section), `based_on_reports_a_stale_read_over_http` in `crates/server/tests/api.rs`.
 - [x] **C1-C4** (`docs/guard-build-plan.md`): `stale_write` is not retryable as is (#20); unchecked writes reported and counted (#22); refusals tested over HTTP (#26); counters on the admin `/metrics` (#28).
 - [ ] **TG5** Postgres and LangGraph-store adapter. Deferred until a team needs the proxy path on Postgres; store wrappers use the ledger-only API instead (ADR-014).
-- [ ] **TG6** Audit report: stale and unchecked writes per day, by entity and session, with their cost. Events go in an append-only per-tenant log on the BAiD host, with an admin export (decided; ADR-016).
+- [x] **TG6** Audit report: stale and unchecked writes per day, by entity and session, with their cost. Events go in an append-only per-tenant log on the BAiD host, with an admin export (ADR-016; P1). Admin `GET /audit/{tenant}/events` and `/audit/{tenant}/report`.
 
 ### Phase 7: operations and launch
-- [ ] **T34** Admin API, SIGHUP reload, freshness probe.
-- [ ] **T35** Grafana dashboards and the README quick start.
+- [~] **T34** Admin API, SIGHUP reload, freshness probe. The admin listener serves `/healthz`, `/readyz`, `/metrics`, the audit export and report, and `POST /undo/{tenant}`; flush, SIGHUP reload and the freshness probe remain.
+- [~] **T35** Grafana dashboards and the README quick start. The engine dashboard is provisioned (T21) and the SDK README has a quick start; guard dashboards and a server quick start in the README remain.
 - [ ] **T36** NVMe tier (foyer hybrid, postcard with a format byte).
-- [ ] **T37** nightly and release CI.
+- [~] **T37** nightly and release CI. The SDK is released from `python-v*` tags (`publish-python.yml`); a nightly run (proptest cases scaled with `BAID_PROPTEST_CASES`) and server release builds remain.
 - [ ] **T38** Full benchmark and write-up.
