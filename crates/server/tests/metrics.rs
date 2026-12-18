@@ -132,6 +132,8 @@ async fn metrics_count_stale_writes_made_through_the_api() {
 
     let (_, _, text) = get(&admin, "/metrics").await;
     assert_eq!(value(&text, "baid_bolt_read_batches_total"), 0);
+    assert_eq!(value(&text, "baid_s3_lists_saved_total"), 0);
+    assert_eq!(value(&text, "baid_s3_gets_saved_total"), 0);
     assert_eq!(value(&text, "baid_neighbour_candidates_total"), 1);
     for sample in [
         "fills_total",

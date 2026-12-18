@@ -37,6 +37,7 @@
 //! crash in between leaves an item reachable only by the unfiltered scan, as a half-done
 //! write does; retracting it again finishes the job.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -129,7 +130,7 @@ fn parse_url(url: &str) -> Result<S3Url, BackendError> {
 }
 
 /// One memory as stored in an object.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stored {
     v: u8,
     id: String,
@@ -147,6 +148,62 @@ struct Stored {
     /// written before T19 and on writes without a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idempotency_key: Option<String>,
+}
+
+/// One tenant and at most max_batch queries. Each memory is a separate
+/// object, so overlapping reads share whole GETs, including missing objects.
+/// Drop this state when the chunk ends, even on timeout or cancellation.
+#[derive(Default)]
+struct Reads {
+    share: bool,
+    listings: HashMap<Path, (usize, Vec<String>)>,
+    items: HashMap<String, Option<Stored>>,
+}
+
+impl Reads {
+    async fn names(
+        &mut self,
+        backend: &S3Backend,
+        prefix: Path,
+        n: usize,
+    ) -> Result<Vec<String>, BackendError> {
+        if !self.share {
+            return backend.list_names(&prefix, n).await;
+        }
+        if let Some((requested, names)) = self.listings.get(&prefix) {
+            if names.len() >= n || names.len() < *requested {
+                crate::S3_LISTS_SAVED.fetch_add(1, Ordering::Relaxed);
+                return Ok(names[..n.min(names.len())].to_vec());
+            }
+        }
+        let names = backend.list_names(&prefix, n).await?;
+        self.listings.insert(prefix, (n, names.clone()));
+        Ok(names)
+    }
+
+    async fn load(
+        &mut self,
+        backend: &S3Backend,
+        t: &TenantId,
+        ids: &[String],
+    ) -> Result<Vec<Stored>, BackendError> {
+        if !self.share {
+            return backend.load(t, ids).await;
+        }
+        // ids_for and a single S3 listing both supply distinct ids.
+        let missing: Vec<_> = ids
+            .iter()
+            .filter(|id| !self.items.contains_key(*id))
+            .cloned()
+            .collect();
+        let fetched = backend.fetch(t, &missing).await?;
+        crate::S3_GETS_SAVED.fetch_add((ids.len() - missing.len()) as u64, Ordering::Relaxed);
+        self.items.extend(missing.into_iter().zip(fetched));
+        Ok(ids
+            .iter()
+            .filter_map(|id| self.items.get(id)?.clone())
+            .collect())
+    }
 }
 
 /// An S3-backed memory backend.
@@ -280,7 +337,15 @@ impl S3Backend {
 
     /// Fetches memories by id, in the given order; ids without an object are skipped.
     async fn load(&self, t: &TenantId, ids: &[String]) -> Result<Vec<Stored>, BackendError> {
-        let fetched: Vec<Option<Stored>> = stream::iter(ids.to_vec())
+        Ok(self.fetch(t, ids).await?.into_iter().flatten().collect())
+    }
+
+    async fn fetch(
+        &self,
+        t: &TenantId,
+        ids: &[String],
+    ) -> Result<Vec<Option<Stored>>, BackendError> {
+        stream::iter(ids.to_vec())
             .map(|id| async move {
                 match self.store.get(&self.item_path(t, &id)).await {
                     Ok(r) => {
@@ -295,20 +360,20 @@ impl S3Backend {
             })
             .buffered(FETCH_CONCURRENCY)
             .try_collect()
-            .await?;
-        Ok(fetched.into_iter().flatten().collect())
+            .await
     }
 
     /// Ids of memories mentioning any of `entities`, newest first, deduplicated.
     async fn ids_for(
         &self,
+        reads: &mut Reads,
         t: &TenantId,
         entities: &[&str],
         n: usize,
     ) -> Result<Vec<String>, BackendError> {
         let mut ids = Vec::new();
         for e in entities {
-            ids.extend(self.list_names(&self.entity_prefix(t, e), n).await?);
+            ids.extend(reads.names(self, self.entity_prefix(t, e), n).await?);
         }
         ids.sort_unstable();
         ids.dedup();
@@ -318,23 +383,25 @@ impl S3Backend {
 
     async fn search(
         &self,
+        reads: &mut Reads,
         t: &TenantId,
         text: &str,
         f: &Filters,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, BackendError> {
         let ids = if f.entity_ids.is_empty() {
-            self.list_names(&self.items_prefix(t), self.scan_limit)
+            reads
+                .names(self, self.items_prefix(t), self.scan_limit)
                 .await?
                 .into_iter()
                 .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
                 .collect()
         } else {
             let es: Vec<&str> = f.entity_ids.iter().map(EntityId::as_str).collect();
-            self.ids_for(t, &es, self.scan_limit).await?
+            self.ids_for(reads, t, &es, self.scan_limit).await?
         };
-        let mut hits: Vec<MemoryItem> = self
-            .load(t, &ids)
+        let mut hits: Vec<MemoryItem> = reads
+            .load(self, t, &ids)
             .await?
             .into_iter()
             .filter(|s| f.labels.is_empty() || s.labels.iter().any(|l| f.labels.contains(l)))
@@ -356,13 +423,14 @@ impl S3Backend {
 
     async fn neighbourhood(
         &self,
+        reads: &mut Reads,
         t: &TenantId,
         entity: &EntityId,
         hops: u8,
         limit: usize,
     ) -> Result<Vec<MemoryItem>, BackendError> {
-        let first = self.ids_for(t, &[entity.as_str()], limit).await?;
-        let direct = self.load(t, &first).await?;
+        let first = self.ids_for(reads, t, &[entity.as_str()], limit).await?;
+        let direct = reads.load(self, t, &first).await?;
         let mut seen: std::collections::HashSet<String> = first.iter().cloned().collect();
         let mut second = Vec::new();
         if hops >= 2 {
@@ -375,12 +443,12 @@ impl S3Backend {
             next.dedup();
             next.truncate(MAX_SECOND_HOP_ENTITIES);
             let ids: Vec<String> = self
-                .ids_for(t, &next, limit)
+                .ids_for(reads, t, &next, limit)
                 .await?
                 .into_iter()
                 .filter(|id| seen.insert(id.clone()))
                 .collect();
-            second = self.load(t, &ids).await?;
+            second = reads.load(self, t, &ids).await?;
         }
         let mut out: Vec<MemoryItem> = direct
             .into_iter()
@@ -407,22 +475,30 @@ impl S3Backend {
         })
     }
 
-    async fn run_one(&self, t: &TenantId, q: &BackendQuery) -> Result<BackendResult, BackendError> {
+    async fn run_one(
+        &self,
+        reads: &mut Reads,
+        t: &TenantId,
+        q: &BackendQuery,
+    ) -> Result<BackendResult, BackendError> {
         let items = match q {
             BackendQuery::Search {
                 text,
                 filters,
                 limit,
-            } => self.search(t, text, filters, usize::from(*limit)).await?,
+            } => {
+                self.search(reads, t, text, filters, usize::from(*limit))
+                    .await?
+            }
             BackendQuery::Neighbourhood {
                 entity,
                 hops,
                 limit,
             } => {
-                self.neighbourhood(t, entity, *hops, usize::from(*limit))
+                self.neighbourhood(reads, t, entity, *hops, usize::from(*limit))
                     .await?
             }
-            BackendQuery::Entity { id } => self.neighbourhood(t, id, 1, 1).await?,
+            BackendQuery::Entity { id } => self.neighbourhood(reads, t, id, 1, 1).await?,
         };
         Ok(BackendResult { items })
     }
@@ -607,7 +683,7 @@ impl Backend for S3Backend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        // Range-coalesced batch reads come with plan T27.
+        // Separate S3 objects still require separate requests.
         Capabilities {
             native_batch: false,
             max_batch: 16,
@@ -625,8 +701,14 @@ impl Backend for S3Backend {
     ) -> Result<Vec<BackendResult>, BackendError> {
         self.bounded(async {
             let mut out = Vec::with_capacity(queries.len());
-            for q in queries {
-                out.push(self.run_one(tenant, q).await?);
+            for chunk in queries.chunks(self.capabilities().max_batch) {
+                let mut reads = Reads {
+                    share: chunk.len() > 1,
+                    ..Reads::default()
+                };
+                for q in chunk {
+                    out.push(self.run_one(&mut reads, tenant, q).await?);
+                }
             }
             Ok(out)
         })

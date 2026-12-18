@@ -49,6 +49,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-lean
+      - name: Check coalesced S3 read batches with Lean
+        shell: bash
+        run: |
+          cargo test --locked -p adapters --test batch -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/batch.log"
+          lean --run crates/adapters/tests/lean/Batch.lean "$RUNNER_TEMP/batch.log"
       - name: Check session timing and window bounds with Lean
         shell: bash
         run: |
