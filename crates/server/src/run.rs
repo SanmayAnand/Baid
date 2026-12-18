@@ -57,6 +57,7 @@ pub async fn serve(
     let prefetch = async {
         shutdown.cancelled().await;
         state.engine.prefetch().shutdown().await;
+        state.engine.probes().shutdown().await;
         Ok(())
     };
     let reloads = async {
@@ -65,6 +66,7 @@ pub async fn serve(
     };
     if let Err(err) = tokio::try_join!(listeners, chores, audit, prefetch, reloads) {
         state.engine.prefetch().shutdown().await;
+        state.engine.probes().shutdown().await;
         return Err(err);
     }
     Ok(())

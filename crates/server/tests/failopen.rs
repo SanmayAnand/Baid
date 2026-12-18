@@ -826,6 +826,87 @@ async fn admin_flush_over_http() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Freshness probe (T34)
+// ---------------------------------------------------------------------------------------
+
+/// Every hit is probed.
+fn probing_rig() -> Rig {
+    let mut r = rig();
+    let mut c = (*r.t.config).clone();
+    c.freshness_sample = 1.0;
+    r.t.config = Arc::new(c);
+    r
+}
+
+impl Rig {
+    async fn probed(&self, o: server::engine::ProbeOutcome) -> u64 {
+        self.engine.probes().idle().await;
+        self.engine.probes().outcomes(o)
+    }
+}
+
+#[tokio::test]
+async fn the_probe_finds_a_write_made_outside_baid_and_evicts_the_entry() {
+    use server::engine::ProbeOutcome::{Fresh, Stale};
+    let r = probing_rig();
+    r.cached_v1().await;
+    assert_eq!(r.probed(Fresh).await, 1);
+
+    r.backend.inner.write_now(&acme(), &fact("acme v2", "acme")); // not through BAiD
+    let hit = r.recall("s", "acme").await.unwrap();
+    assert_eq!(
+        (hit.outcome, texts(&hit)),
+        (CacheOutcome::Hit, vec!["acme v1".to_owned()])
+    );
+    assert_eq!(r.probed(Stale).await, 1);
+    let next = r.recall("s", "acme").await.unwrap();
+    assert_eq!(next.outcome, CacheOutcome::Miss, "evicted");
+    assert_eq!(texts(&next), ["acme v1", "acme v2"]);
+    assert!(r
+        .engine
+        .probes()
+        .prometheus_text()
+        .contains("baid_stale_detected_total 1\n"));
+}
+
+/// A remember through BAiD that adds a result to the cached search without naming its
+/// entities (G14) is BAiD's own write, not an outside one.
+#[tokio::test]
+async fn a_write_through_baid_is_never_reported_as_outside() {
+    use server::engine::ProbeOutcome::{Discarded, Fresh, Stale};
+    let r = probing_rig();
+    r.cached_v1().await;
+    assert_eq!(r.probed(Fresh).await, 1);
+    r.remember("w", "acme partner news", "globex")
+        .await
+        .unwrap();
+    let hit = r.recall("s", "acme").await.unwrap();
+    assert_eq!(hit.outcome, CacheOutcome::Hit);
+    assert_eq!(r.probed(Fresh).await, 2, "the addition is ignored");
+
+    // A write through BAiD while the probe reads.
+    let gate = r.backend.hold();
+    r.recall("s", "acme").await.unwrap();
+    settle().await;
+    r.remember("w", "acme partner update", "globex")
+        .await
+        .unwrap();
+    gate.notify_one();
+    assert_eq!(r.probed(Discarded).await, 1);
+    assert_eq!(r.probed(Stale).await, 0);
+}
+
+#[tokio::test]
+async fn the_probe_is_off_by_default() {
+    let r = rig();
+    r.cached_v1().await;
+    r.backend.inner.write_now(&acme(), &fact("acme v2", "acme"));
+    r.recall("s", "acme").await.unwrap();
+    r.engine.probes().idle().await;
+    assert_eq!(r.backend.reads(), 1, "no re-read");
+}
+
+// ---------------------------------------------------------------------------------------
 // G23: stale-if-error
 // ---------------------------------------------------------------------------------------
 
