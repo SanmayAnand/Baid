@@ -14,7 +14,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - **Current plan:** [`docs/guard-build-plan.md`](guard-build-plan.md) (tracks, tasks and decisions since the change of direction, ADR-013). Phases 3-5 below are its acceleration track (track A).
 - **Track A:** T19-T27 done (T19 baselines in `bench/reports/`, see [the benchmark instructions](../bench/README.md)); next is T28.
 - **Stale-write detection:** TG1-TG4 merged (#15, #16, #17). Contract work merged: C1 `stale_write` not retryable (#20), C2 unchecked writes (#22), C4 refusals over HTTP (#26), C3 `/metrics` (#28). The ledger-only API for store wrappers (C5, ADR-014) is done, and the LangGraph store wrapper on it (I1). TG5 is deferred.
-- **Product (P track):** the audit log and report (TG6), the MCP server over stdio (T32), the Python SDK `baid-sdk` (T33), the overhead benchmark, and "why" and "undo" (ADR-020) are done.
+- **Product (P track):** the audit log and report (TG6), the MCP server over stdio and at `/mcp` (T32), the Python SDK `baid-sdk` (T33), the overhead benchmark, and "why" and "undo" (ADR-020) are done.
 - Under C8, [ADR-017](adr/017-record-the-write-on-check.md) covers direct recall replies that outlive a reservation. The Rust schedule test and Lean model check the guard on that path.
 - **Open follow-ups** (no action until the trigger happens):
   - neo4rs 0.9 stable: switch (G29 option B: 0.9 drains pending replies before reusing a
@@ -34,7 +34,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 | G4 | `Key::derive` takes both `kind` and a query, but the query already implies the kind. | Derive the kind from the query. |
 | G5 | baid-core needs `async-trait`, `time` and `unicode-normalization`. | Add them; none does I/O. |
 | G6 | `entity_ver` lives in cache (`versions.rs`), and invalidate bumps it. | Superseded by G13: the cache owns the write log; invalidate only evicts through the `CacheStore` trait and needs no cache-crate dependency. |
-| G7 | mcp must call the engine without depending on cache or exec. | Add a `MemoryService` trait in baid-core at T32 (with an ADR). |
+| G7 | mcp must call the engine without depending on cache or exec. | Resolved at T32 without a trait: `/mcp` calls the public router in process (`mcp::LocalApi`), so mcp depends on neither (ADR-019 addendum). |
 | G8 | The project was renamed to BAiD. | Done: crate folders drop the old prefix, the core package is `baid-core` (`core` clashes with Rust's built-in crate), keys are `baid:v1:`, env vars will be `BAID_`, metrics `baid_`, the binary is `baid`. |
 | G9 | Can foyer honour custom priority (ADR-005)? | Spike done: two levels only (`Hint::Low` is evicted first). One foyer LRU per tenant; speculative → Low, normal and hub → Normal. foyer admits oversized entries, so BAiD refuses entries over 1/4 of a shard. ADR-005 is Accepted. |
 | G10 | The dependency table in the PDF is garbled. | The layer-check xtask (T05) becomes the source of truth. |
@@ -108,7 +108,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [ ] **T31** Partial hits through neighbourhood entries.
 
 ### Phase 6: surfaces
-- [~] **T32** MCP server (rmcp, ADR-019): `recall`, `remember` and `why` tools over the stdio bridge are done (`crates/mcp`, P3); Streamable HTTP at `/mcp` remains.
+- [x] **T32** MCP server (rmcp, ADR-019): `recall`, `remember` and `why` tools over the stdio bridge (`baid mcp`, P3) and as stateless Streamable HTTP at `/mcp` on the public listener. Each `/mcp` request carries the API key and a `BAiD-Session` header, and its tool call runs through the public `/v1` routes in process (`tests/mcp_http.rs`).
 - [x] **T33** Python SDK: `baid-sdk` on PyPI (async and sync clients, protect helper, LangGraph `BaseStore` wrapper; S0-S9, I1-I5 in `docs/guard-build-plan.md`).
 
 ### Phase G: stale-write detection (the `guard` setting, ADR-012)

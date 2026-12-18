@@ -1,11 +1,20 @@
-//! A small client for BAiD's HTTP API: the three calls the bridge makes (recall, remember,
+//! A small client for BAiD's HTTP API: the calls the tools make (recall, remember, why,
 //! end session), with the retry rules of the Python SDK (ADR-015).
+//!
+//! The stdio bridge reaches BAiD over the network ([`Client::new`]). The server's own `/mcp`
+//! endpoint sends the same requests in process, through the public router ([`Client::local`]),
+//! so both run the very same handlers, checks and authentication.
 //!
 //! Responses are read leniently: unknown fields are ignored, as API v1 requires.
 
 use std::collections::hash_map::RandomState;
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use http::{Method, StatusCode};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -236,10 +245,25 @@ pub struct Fact {
     pub based_on: Vec<String>,
 }
 
+/// BAiD's public API in the same process: takes one request (a path such as `/v1/recall`,
+/// with its headers and JSON body) and answers it as the HTTP listener would.
+pub type LocalApi = Arc<
+    dyn Fn(http::Request<Vec<u8>>) -> Pin<Box<dyn Future<Output = http::Response<Vec<u8>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// How requests reach BAiD.
+#[derive(Clone)]
+enum Wire {
+    Remote(reqwest::Client),
+    Local { api: LocalApi, timeout: Duration },
+}
+
 /// A BAiD client bound to one session.
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    wire: Wire,
     url: String,
     auth: String,
     session: String,
@@ -264,12 +288,29 @@ impl Client {
             .build()
             .map_err(|_| "could not set up the HTTP client".to_owned())?;
         Ok(Client {
-            http,
+            wire: Wire::Remote(http),
             url: options.url.trim_end_matches('/').to_owned(),
             auth: format!("Bearer {}", options.api_key),
             session: session.into(),
             retry: options.retry,
         })
+    }
+
+    /// A client that calls `api` in process, sending `authorization` (the caller's own
+    /// `Authorization` header) as session `session`.
+    pub fn local(
+        api: LocalApi,
+        authorization: impl Into<String>,
+        session: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Client {
+            wire: Wire::Local { api, timeout },
+            url: "this BAiD server".to_owned(),
+            auth: authorization.into(),
+            session: session.into(),
+            retry: Retry::default(),
+        }
     }
 
     /// The session every call is made as.
@@ -288,7 +329,7 @@ impl Client {
         struct WhoAmI {
             tenant: String,
         }
-        let v: WhoAmI = self.call(reqwest::Method::GET, "/v1/whoami", None).await?;
+        let v: WhoAmI = self.call(Method::GET, "/v1/whoami", None).await?;
         Ok(v.tenant)
     }
 
@@ -306,8 +347,7 @@ impl Client {
         if let Some(b) = token_budget {
             body["token_budget"] = json!(b);
         }
-        self.call(reqwest::Method::POST, "/v1/recall", Some(body))
-            .await
+        self.call(Method::POST, "/v1/recall", Some(body)).await
     }
 
     /// Stores `fact` with a new idempotency key, so a retry cannot store it twice.
@@ -323,8 +363,7 @@ impl Client {
         if !fact.based_on.is_empty() {
             body["based_on"] = json!(fact.based_on);
         }
-        self.call(reqwest::Method::POST, "/v1/remember", Some(body))
-            .await
+        self.call(Method::POST, "/v1/remember", Some(body)).await
     }
 
     /// `entity`'s recent writes, newest first, from BAiD's write history (ADR-020).
@@ -333,29 +372,23 @@ impl Client {
         if let Some(l) = limit {
             path.push_str(&format!("?limit={l}"));
         }
-        self.call(reqwest::Method::GET, &path, None).await
+        self.call(Method::GET, &path, None).await
     }
 
     /// Ends the session (idempotent). Tried once: the session expires anyway when idle.
     pub async fn end_session(&self) -> Result<(), CallError> {
         let path = format!("/v1/sessions/{}", encode_path(&self.session));
-        let resp = self
-            .http
-            .delete(format!("{}{path}", self.url))
-            .header(reqwest::header::AUTHORIZATION, &self.auth)
-            .send()
-            .await
-            .map_err(|e| self.unreachable(&e))?;
-        if resp.status().is_success() {
+        let (status, body) = self.send(Method::DELETE, &path, None).await?;
+        if status.is_success() {
             return Ok(());
         }
-        Err(self.error_of(resp).await)
+        Err(self.error_of(status, &body))
     }
 
     /// One call, retried while the error is retryable and the budget lasts.
     async fn call<T: serde::de::DeserializeOwned>(
         &self,
-        method: reqwest::Method,
+        method: Method,
         path: &str,
         body: Option<Value>,
     ) -> Result<T, CallError> {
@@ -380,38 +413,65 @@ impl Client {
 
     async fn once<T: serde::de::DeserializeOwned>(
         &self,
-        method: reqwest::Method,
+        method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<T, CallError> {
-        let mut req = self
-            .http
-            .request(method, format!("{}{path}", self.url))
-            .header(reqwest::header::AUTHORIZATION, &self.auth);
-        if let Some(b) = body {
-            req = req.json(b);
+        let (status, bytes) = self.send(method, path, body).await?;
+        if !status.is_success() {
+            return Err(self.error_of(status, &bytes));
         }
-        let resp = req.send().await.map_err(|e| self.unreachable(&e))?;
-        if !resp.status().is_success() {
-            return Err(self.error_of(resp).await);
-        }
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| self.unreachable(&e))?;
         serde_json::from_slice(&bytes).map_err(|_| self.not_baid(status))
     }
 
-    async fn error_of(&self, resp: reqwest::Response) -> CallError {
-        let status = resp.status();
-        match resp.bytes().await {
-            Ok(b) => match serde_json::from_slice::<ErrorBody>(&b) {
-                Ok(e) => CallError::Api(e.error),
-                Err(_) => self.not_baid(status),
-            },
-            Err(e) => self.unreachable(&e),
+    /// One request, over the network or in process: the status and the whole body.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Vec<u8>), CallError> {
+        match &self.wire {
+            Wire::Remote(client) => {
+                let mut req = client
+                    .request(method, format!("{}{path}", self.url))
+                    .header(http::header::AUTHORIZATION, &self.auth);
+                if let Some(b) = body {
+                    req = req.json(b);
+                }
+                let resp = req.send().await.map_err(|e| self.unreachable(&e))?;
+                let status = resp.status();
+                let bytes = resp.bytes().await.map_err(|e| self.unreachable(&e))?;
+                Ok((status, bytes.to_vec()))
+            }
+            Wire::Local { api, timeout } => {
+                let mut req = http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(http::header::AUTHORIZATION, &self.auth);
+                if body.is_some() {
+                    req = req.header(http::header::CONTENT_TYPE, "application/json");
+                }
+                let req = req
+                    .body(body.map(Value::to_string).unwrap_or_default().into_bytes())
+                    .map_err(|_| CallError::Unreachable("could not build the request".into()))?;
+                let resp = tokio::time::timeout(*timeout, api(req))
+                    .await
+                    .map_err(|_| CallError::Unreachable("timed out waiting for BAiD".into()))?;
+                let status = resp.status();
+                Ok((status, resp.into_body()))
+            }
         }
     }
 
-    fn not_baid(&self, status: reqwest::StatusCode) -> CallError {
+    fn error_of(&self, status: StatusCode, body: &[u8]) -> CallError {
+        match serde_json::from_slice::<ErrorBody>(body) {
+            Ok(e) => CallError::Api(e.error),
+            Err(_) => self.not_baid(status),
+        }
+    }
+
+    fn not_baid(&self, status: StatusCode) -> CallError {
         CallError::Unreachable(format!(
             "the answer from {} (HTTP {}) is not BAiD's: is the URL right, or is a proxy in \
              the way failing?",

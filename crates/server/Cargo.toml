@@ -30,6 +30,7 @@ session.workspace = true
 time = { workspace = true, features = ["serde", "parsing", "formatting"] }
 anyhow.workspace = true
 axum.workspace = true
+tower = { workspace = true, features = ["util"] }
 baid-core.workspace = true
 blake3.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
@@ -58,7 +59,7 @@ toml.workspace = true
 figment = { workspace = true, features = ["toml", "env", "test"] }
 tower = { workspace = true, features = ["util"] }
 neo4rs.workspace = true
-rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+rmcp = { workspace = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 reqwest = { workspace = true, features = ["json"] }
 
 [lints]
