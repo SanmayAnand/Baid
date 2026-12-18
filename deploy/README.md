@@ -60,7 +60,9 @@ Grafana provisions two dashboards from `grafana/dashboards/`:
 
 - **BAiD engine**: recall outcomes (`hit`, `miss`, `partial`, `stale`, `error`), internal
   errors and component trips, reservation endings, stale answers served while the store
-  failed, cache bypass and admin flushes, freshness probes, and prefetch.
+  failed, cache bypass and admin flushes, freshness probes, prefetch tasks, what happened to
+  prefetched entries (used, left unused, pending; precision and waste), and store batching
+  (Neo4j batch statements, S3 requests saved).
 - **BAiD memory safety**: stale writes, refusals and stale reads over the selected range and
   as rates, writes the check could not cover, reservations, undo outcomes, the write history,
   and the audit log.

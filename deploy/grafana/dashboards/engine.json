@@ -293,6 +293,151 @@
           "legendFormat": "starts/s"
         }
       ]
+    },
+    {
+      "id": 10,
+      "title": "Prefetched entries",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(baid_prefetch_fills_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "filled"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(baid_prefetch_used_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "used by a request"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(baid_prefetch_wasted_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "left unused"
+        }
+      ],
+      "description": "Speculative entries stored in RAM, first used by a real request, or evicted, replaced or flushed before any request used them."
+    },
+    {
+      "id": 11,
+      "title": "Prefetch precision and waste",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(baid_prefetch_precision_ratio{job=\"baid\"})",
+          "legendFormat": "precision (used / filled)"
+        },
+        {
+          "refId": "B",
+          "expr": "max(baid_prefetch_waste_ratio{job=\"baid\"})",
+          "legendFormat": "waste (unused / filled)"
+        }
+      ],
+      "description": "Since the process started. Entries still pending count in the denominator, so the two need not add up to 100%."
+    },
+    {
+      "id": 12,
+      "title": "Prefetched entries pending",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(baid_prefetch_pending{job=\"baid\"})",
+          "legendFormat": "pending"
+        }
+      ],
+      "description": "Stored and not yet used or removed."
+    },
+    {
+      "id": 13,
+      "title": "Store batching",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(baid_bolt_read_batches_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "Neo4j batch statements"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(baid_s3_lists_saved_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "S3 listings saved"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(baid_s3_gets_saved_total{job=\"baid\"}[$__rate_interval]))",
+          "legendFormat": "S3 GETs saved"
+        }
+      ],
+      "description": "Multi-read Neo4j statements, and S3 requests a batch answered from a listing or object it had already fetched."
     }
   ]
 }
