@@ -1,6 +1,7 @@
-//! Execution: single-flight loads now; the speculative prefetch executor and budget governor
-//! come with plan T24 and T25.
+//! Single-flight demand loads and cancellable speculative work.
 
+mod prefetch;
 mod singleflight;
 
+pub use prefetch::{Prefetch, TaskState};
 pub use singleflight::{Role, SingleFlight};
