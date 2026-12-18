@@ -44,12 +44,13 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
 | 13 | **ADR-017, record the write on check** (owner, 2026-12-03): the wrapper-mode window between a passing check and the write's report is the main gap left in protect mode (I3: 19-32 of 100 updates lost at 0-40 ms think times, 2-7 at 400 ms). An ADR decides how to close it (an opt-in reservation on check, or version tokens checked at report time); it is written after S7 and built later, tested against a real BAiD in CI. |
 | 14 | **After C8** (owner, 2026-12-09): a `remember` the backend rejects keeps its assumed write; restoring the previous writer is not built (the cost is one needless refusal and re-read, and a rollback could undo a teammate's write recorded in between). It is counted (`baid_remembers_rejected_total`) and documented in ADR-017; if the count shows it is common, restoring is reconsidered. Two write numbers per `remember` are accepted and documented. The reservation counters get a `source` label (`wrapper`, `proxy`) so the wrapper numbers keep their meaning. The two `openapi.yaml` description edits proposed in #64 are approved. |
 
-## Where things stand (2026-12-17)
+## Where things stand (2026-12-18)
 
 - Memory safety is built: stale-write detection TG1-TG4 (#15-#17), C1-C9, the Python SDK and
   LangGraph wrapper (S0-S9, I1-I5), the audit log (P1), the MCP server (P3), the overhead
   benchmark (P4), and "why" and "undo" (P5-P8, #109-#118). TG5/I2 stay deferred.
-- Track A: T19-T23 are done (#107, #119, #120, #122, #124); next is T24, the executor.
+- Track A: T19-T25 are done (#107, #119, #120, #122, #124, #127, #128, #130); next is T26,
+  speculative entries.
 - Fork `main` is level with upstream. `park/t19` and `backup/main-2026-11-28` keep old work.
 
 ## ADR numbers
@@ -170,7 +171,7 @@ T19 are in `docs/build-plan.md` on the T19 branch.
 | A1 | T19: finish trace replay mode `off` from the T19 branch (`ReplayArgs`, `replay_cmd`, `report_cmd`) and publish a baseline | `crates/memharness`, `bench/traces/` | patch (b) | `just check` green; one `small` replay report per locality profile | M | [x] four real-time Neo4j profiles in `bench/reports/` |
 | A2 | T20: replay mode `cache-only` (BAiD's cache against `off`) | `crates/memharness` | A1 | report shows memory wait and accuracy against `off` | M | [x] paired replay and Lean verification |
 | A3 | T21: telemetry (metrics, `/metrics`, tracing, OTLP) | `crates/telemetry`, `server` | C3 (its first slice) | every counter exported; dashboards read them | M | [x] Prometheus, operation spans, OTLP/gRPC and engine dashboard |
-| A4 | T22-T26: session window and think time, neighbour predictor, executor with deadlines, budget governor, speculative entries | `session`, `predict`, `exec`, `cache` | A2, A3 | prefetch precision and waste measured | L | [~] T22 session window (#122) and T23 neighbour predictor (#124) done; T24-T26 remain |
+| A4 | T22-T26: session window and think time, neighbour predictor, executor with deadlines, budget governor, speculative entries | `session`, `predict`, `exec`, `cache` | A2, A3 | prefetch precision and waste measured | L | [~] T22 session window (#122), T23 neighbour predictor (#124), T24 executor (#127, #128) and T25 budget governor (#130) done; T26 remains |
 | A5 | T27-T28: batched reads (Bolt `UNWIND`, S3 coalescing); replay mode `prefetch`, target: memory wait cut by at least 50% | `adapters`, `memharness` | A4 | report across all four locality profiles | L | [ ] |
 | A6 | T29-T31: ranked packing with dedupe and tiktoken counts; transition and popularity predictors; partial hits | `pack`, `predict` | A5 | tokens per task measured against `off` | L | [ ] |
 | A7 | T36: NVMe tier | `cache` | A2 | hit rate and latency with the disk tier | M | [ ] |
