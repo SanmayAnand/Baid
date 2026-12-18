@@ -316,6 +316,7 @@ reservation_ttl = "30s" # store wrappers: an unreported reserved write expires a
 [tenants.prefetch]
 enabled = true          # track session gaps and propose neighbourhoods
 k = 4                   # candidates per recall
+calls_per_second = 20   # refill rate per tenant, fractional rates are allowed
 max_concurrent = 4      # speculative reads per tenant
 safety_margin = "150ms"
 min_useful_window = "50ms"
@@ -332,8 +333,18 @@ shutdown cancels unfinished work. Background reads never count as an agent seein
 The admin `/metrics` endpoint exposes `baid_prefetch_in_flight` and
 `baid_prefetch_tasks_total` by outcome. A stored entry is a low-priority cache fill.
 Ordinary searches cannot use partial neighbourhood hits yet (T31). Enabling execution
-can add backend traffic. The `calls_per_second` setting, global cap and automatic
-shutoff are planned for T25.
+can add backend traffic.
+
+Each tenant starts with one second of credit, rounded up to a whole call and capped
+at `max_concurrent`. A speculative read spends one token when it starts and gets one
+adapter attempt. Cache skips cost nothing. Across tenants, at most 64 speculative tasks
+can run at once. Override that limit with `--prefetch-max-in-flight N` alongside
+`--execute-prefetch`. Excess work is dropped immediately. Three consecutive failures
+or missed deadlines pause that tenant for 30 seconds. Foreground reads keep their
+normal retries and never wait for a speculative slot.
+
+Track actual starts in `baid_prefetch_starts_total` and refusals in
+`baid_prefetch_tasks_total` with states `rate_limited`, `global_busy` and `paused`.
 
 ## Documentation
 

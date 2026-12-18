@@ -21,5 +21,5 @@ pub use purge::{
     is_dataset_tenant, is_trace_prefix, PurgeError, PurgeGuard, PurgeReport, StoredCounts,
 };
 pub use registry::{BreakerProbe, BuildError, Credentials, Registry, S3_SCAN_LIMIT};
-pub use resilient::{BreakerPolicy, BreakerState, Resilient, RetryPolicy};
+pub use resilient::{speculative_read, BreakerPolicy, BreakerState, Resilient, RetryPolicy};
 pub use s3::{S3Backend, S3Config};

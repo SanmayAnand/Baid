@@ -84,6 +84,9 @@ pub struct ServeArgs {
     /// Execute eligible neighbourhood predictions in the background (experimental).
     #[arg(long)]
     pub execute_prefetch: bool,
+    /// Maximum in-flight speculative tasks across all tenants (default 64).
+    #[arg(long, requires = "execute_prefetch")]
+    pub prefetch_max_in_flight: Option<std::num::NonZeroUsize>,
     /// Public API address, e.g. 0.0.0.0:7070.
     #[arg(long)]
     pub listen: Option<SocketAddr>,

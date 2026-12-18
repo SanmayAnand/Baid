@@ -49,6 +49,14 @@ use futures::FutureExt;
 use tokio::time::Instant;
 use tracing::warn;
 
+tokio::task_local! { static SPECULATIVE: (); }
+
+/// One budget token buys one query attempt. Scope the policy to this future so
+/// concurrent demand reads through the same adapter retain their normal retries.
+pub async fn speculative_read<F: std::future::Future>(read: F) -> F::Output {
+    SPECULATIVE.scope((), read).await
+}
+
 /// How often and how fast to retry.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
@@ -286,7 +294,8 @@ impl<B: Backend> Backend for Resilient<B> {
         tenant: &TenantId,
         queries: &[BackendQuery],
     ) -> Result<Vec<BackendResult>, BackendError> {
-        self.call(true, || self.inner.query_batch(tenant, queries))
+        let retry = SPECULATIVE.try_with(|_| ()).is_err();
+        self.call(retry, || self.inner.query_batch(tenant, queries))
             .await
     }
 
@@ -362,6 +371,17 @@ mod tests {
     }
     fn down() -> BackendError {
         BackendError::Unavailable("down".into())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speculative_reads_never_retry_under_one_token() {
+        let r = wrap(5);
+        r.inner().fail_next(down());
+        assert!(speculative_read(r.query_batch(&t(), &q())).await.is_err());
+        assert_eq!(r.inner().query_calls(), 1);
+        r.inner().fail_next(down());
+        assert!(r.query_batch(&t(), &q()).await.is_ok());
+        assert_eq!(r.inner().query_calls(), 3);
     }
 
     #[tokio::test(start_paused = true)]

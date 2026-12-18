@@ -661,6 +661,10 @@ async fn speculative_reads_are_isolated_from_demand() {
             e.recall(&t, r.clone()).await.unwrap();
             tokio::task::yield_now().await;
             assert_eq!(e.prefetch().count(Skipped), 1);
+            assert!(e
+                .prefetch()
+                .prometheus_text()
+                .contains("baid_prefetch_starts_total 1\n"));
             assert_eq!(b.query_calls.load(Ordering::SeqCst), 2);
         } else {
             e.prefetch().shutdown().await;

@@ -133,3 +133,126 @@ async fn scheduler_delay_consumes_the_window() {
     ex.shutdown().await;
     assert_eq!(ex.count(NoWindow), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn budget_trace() {
+    println!();
+    let k = key("a", "item");
+    let window = (Duration::from_secs(1), CancellationToken::new());
+    for twice_rate in [1, 2, 3, 4, 5, 7, 8, 20, 40] {
+        for cap in [1, 2, 4, 8] {
+            let ex = Prefetch::default();
+            ex.enable();
+            let config = PrefetchConfig {
+                calls_per_second: f64::from(twice_rate) / 2.0,
+                max_concurrent: cap,
+                ..Default::default()
+            };
+            let gaps = [
+                0, 0, 0, 0, 0, 1, 49, 50, 150, 249, 1, 499, 1, 999, 1, 2000, 10_000, 0, 0, 0,
+            ];
+            for (i, ms) in gaps.into_iter().cycle().take(60).enumerate() {
+                advance(Duration::from_millis(ms)).await;
+                ex.submit(
+                    &k,
+                    &config,
+                    Instant::now().into_std(),
+                    Some(&window),
+                    async { Stored },
+                );
+                tokio::task::yield_now().await;
+                let (ok, denied) = (ex.count(Stored), ex.count(RateLimited));
+                assert_eq!(ok + denied, i as u64 + 1);
+                println!("BUDGET {twice_rate} {cap} {i} {ok} {denied}");
+            }
+            ex.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_capacity_recovers_and_unstarted_work_is_free() {
+    let ex = Prefetch::default();
+    ex.enable_with_limit(1.try_into().unwrap());
+    let config = PrefetchConfig {
+        calls_per_second: 0.5,
+        ..Default::default()
+    };
+    let live = (Duration::from_secs(10), CancellationToken::new());
+    let a = key("a", "1");
+    let b = key("b", "1");
+    let at = Instant::now().into_std();
+    ex.submit(&a, &config, at, Some(&live), pending());
+    ex.submit(&b, &config, at, Some(&live), pending());
+    assert_eq!(ex.count(GlobalBusy), 1);
+    tokio::task::yield_now().await;
+    live.1.cancel();
+    tokio::task::yield_now().await;
+    let cancelled = (live.0, CancellationToken::new());
+    let stop = cancelled.1.clone();
+    ex.submit_if(&b, &config, at, Some(&cancelled), move || {
+        stop.cancel();
+        Some(async { Stored })
+    });
+    tokio::task::yield_now().await;
+    let window = (live.0, CancellationToken::new());
+    ex.submit_if(&b, &config, at, Some(&window), || {
+        None::<std::future::Pending<_>>
+    });
+    tokio::task::yield_now().await;
+    for k in [&b, &a] {
+        ex.submit(k, &config, at, Some(&window), async { Stored });
+        tokio::task::yield_now().await;
+    }
+    ex.shutdown().await;
+    assert_eq!(ex.count(Skipped), 1);
+    assert_eq!(ex.count(Stored), 1);
+    assert_eq!(ex.count(Cancelled), 2);
+    assert_eq!(ex.count(RateLimited), 1);
+    assert!(ex
+        .prometheus_text()
+        .contains("baid_prefetch_starts_total 2\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn consecutive_failures_pause_only_the_affected_tenant() {
+    let ex = Prefetch::default();
+    ex.enable();
+    let config = PrefetchConfig::default();
+    let window = (Duration::from_secs(1), CancellationToken::new());
+    let attempt = |tenant, state| {
+        ex.submit(
+            &key(tenant, "1"),
+            &config,
+            Instant::now().into_std(),
+            Some(&window),
+            async move { state },
+        );
+        tokio::task::yield_now()
+    };
+    for outcome in [Failed, Failed, Stored, Failed, Failed] {
+        advance(Duration::from_millis(100)).await;
+        attempt("a", outcome).await;
+    }
+    ex.submit(
+        &key("a", "1"),
+        &config,
+        Instant::now().into_std(),
+        Some(&window),
+        pending(),
+    );
+    tokio::task::yield_now().await;
+    advance(Duration::from_millis(851)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(ex.count(Deadline), 1);
+    attempt("a", Stored).await;
+    attempt("b", Stored).await;
+    advance(Duration::from_millis(29_999)).await;
+    attempt("a", Stored).await;
+    assert_eq!(ex.count(Paused), 2);
+    assert_eq!(ex.count(Stored), 2);
+    advance(Duration::from_millis(1)).await;
+    attempt("a", Stored).await;
+    assert_eq!(ex.count(Stored), 3);
+    ex.shutdown().await;
+}
