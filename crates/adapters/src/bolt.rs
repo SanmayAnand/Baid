@@ -856,6 +856,67 @@ const SERVER_SETTINGS: &str = "SHOW SETTINGS YIELD name, value
 /// Benchmark-only operations (G32); see `purge.rs`.
 #[cfg(feature = "harness")]
 impl BoltBackend {
+    /// One tenant per transaction. The caller validates all keys before allowing
+    /// retries. Use a distinct creation instant per row, preserving file order
+    /// even though datetime() is constant throughout the transaction.
+    pub(crate) async fn load_batch(
+        &self,
+        tenant: &TenantId,
+        facts: &[Fact],
+    ) -> Result<Vec<WriteAck>, BackendError> {
+        use neo4rs::BoltType;
+        let mut inputs = Vec::with_capacity(facts.len());
+        for (slot, fact) in facts.iter().enumerate() {
+            let entities: Vec<_> = fact.entities.iter().map(EntityId::as_str).collect();
+            let row: HashMap<&str, BoltType> = HashMap::from([
+                ("slot", (slot as i64).into()),
+                ("key", fact.idempotency_key.as_deref().into()),
+                ("text", fact.text.as_str().into()),
+                ("labels", fact.labels.clone().into()),
+                ("as_of", fact.as_of.map(rfc3339).transpose()?.into()),
+                ("entities", entities.into()),
+            ]);
+            inputs.push(row);
+        }
+        self.ensure_schema(tenant).await?;
+        let statement = query(
+            "
+            UNWIND $inputs AS f
+            WITH f ORDER BY f.slot
+            MERGE (m:BaidMemory {tenant: $tenant, idempotency_key: f.key})
+            ON CREATE SET m.id = randomUUID(), m.text = f.text, m.labels = f.labels,
+                m.as_of = CASE WHEN f.as_of IS NULL THEN null ELSE datetime(f.as_of) END,
+                m.created_at = datetime() - duration({nanoseconds: size($inputs) - f.slot - 1}),
+                m.version = 1
+            FOREACH (eid IN f.entities |
+                MERGE (e:BaidEntity {tenant: $tenant, id: eid})
+                MERGE (m)-[:MENTIONS]->(e))
+            RETURN f.slot AS slot, m.id AS id, m.tenant AS tenant, m.version AS version
+            ORDER BY slot",
+        )
+        .param("tenant", tenant.as_str())
+        .param("inputs", inputs);
+        let rows = self.tx_rows(Some(tenant), statement).await?;
+        self.shared.guard_tenant(tenant, &rows)?;
+        if rows.len() != facts.len() {
+            return Err(BackendError::Unavailable(
+                "incomplete Bolt load acknowledgement".into(),
+            ));
+        }
+        rows.iter()
+            .zip(facts)
+            .enumerate()
+            .map(|(i, (row, fact))| {
+                if row.get::<usize>("slot").map_err(de_err)? != i {
+                    return Err(BackendError::Unavailable(
+                        "unexpected Bolt load slot".into(),
+                    ));
+                }
+                self.ack(tenant, std::slice::from_ref(row), fact)
+            })
+            .collect()
+    }
+
     /// Deletes the memories of `tenant` whose idempotency key starts with the guard's
     /// prefix, with their `MENTIONS` edges. Entity nodes stay: trace writes mention only
     /// entities the dataset already has. A Bolt write is one transaction, so there are no

@@ -256,3 +256,38 @@ fn datagen_never_overwrites_a_different_manifest() {
         serde_json::from_str(&std::fs::read_to_string(&mpath).expect("read")).expect("json");
     assert_eq!(kept.blake3, "0".repeat(64), "the manifest was overwritten");
 }
+
+#[tokio::test]
+async fn bolt_load_refuses_unsafe_batches_before_connecting() {
+    use adapters::{BoltBackend, BoltConfig, Resilient};
+    use baid_core::BackendError;
+
+    let (_tmp, _, ds) = tiny();
+    let row = ds
+        .rows()
+        .expect("open")
+        .next()
+        .expect("row")
+        .expect("decode");
+    let valid = row.fact(ds.name());
+    let mut unkeyed = valid.clone();
+    unkeyed.idempotency_key = None;
+    let mut invalid = valid.clone();
+    invalid.text.clear();
+    let b = BoltBackend::connect(BoltConfig::new("bolt://127.0.0.1:1"))
+        .await
+        .expect("lazy pool");
+    let b = Resilient::with_defaults(b, Duration::from_secs(1));
+    for facts in [
+        vec![],
+        vec![valid.clone(); 257],
+        vec![valid.clone(), unkeyed],
+        vec![invalid],
+        vec![valid.clone(), valid],
+    ] {
+        assert!(matches!(
+            b.load_batch(&row.tenant, &facts).await,
+            Err(BackendError::Rejected(_))
+        ));
+    }
+}

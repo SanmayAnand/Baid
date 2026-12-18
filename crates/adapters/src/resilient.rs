@@ -279,6 +279,34 @@ impl<B: Backend> Resilient<B> {
     }
 }
 
+#[cfg(feature = "harness")]
+impl Resilient<crate::BoltBackend> {
+    /// Loads a bounded slice of keyed facts for a single benchmark tenant.
+    /// Reject the entire request before the first attempt if any row is unsafe to retry.
+    pub async fn load_batch(
+        &self,
+        tenant: &TenantId,
+        facts: &[Fact],
+    ) -> Result<Vec<WriteAck>, BackendError> {
+        if facts.is_empty() || facts.len() > 256 {
+            return Err(BackendError::Rejected("expected 1 to 256 load rows".into()));
+        }
+        let mut keys = std::collections::HashSet::new();
+        for fact in facts {
+            fact.validate()
+                .map_err(|e| BackendError::Rejected(e.to_string()))?;
+            let key = fact.idempotency_key.as_deref().unwrap_or_default();
+            if key.is_empty() || !keys.insert(key) {
+                return Err(BackendError::Rejected(
+                    "load rows need distinct, nonempty idempotency keys".into(),
+                ));
+            }
+        }
+        self.call(true, || self.inner.load_batch(tenant, facts))
+            .await
+    }
+}
+
 #[async_trait]
 impl<B: Backend> Backend for Resilient<B> {
     fn id(&self) -> AdapterId {

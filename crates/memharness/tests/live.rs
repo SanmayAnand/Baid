@@ -9,7 +9,7 @@ use adapters::{BoltBackend, BoltConfig, Resilient, S3Backend, S3Config};
 use baid_core::{Backend, BackendQuery, Filters};
 use memharness::datagen::{unique_in_text, write_dataset, Scale};
 use memharness::dataset::{Dataset, Row};
-use memharness::load::{load, LoadOptions};
+use memharness::load::{load, load_bolt, LoadOptions};
 use memharness::verify::{verify, VerifyOptions};
 
 struct Scratch(PathBuf);
@@ -305,4 +305,35 @@ async fn a_timeout_storm_leaves_bolt_connections_in_step() {
         wrong.len(),
         wrong.first()
     );
+}
+
+/// 128 straddles the 100-row tenant boundary. Re-slicing and reverting to the
+/// singleton path must return exactly the same row-to-node mapping.
+#[tokio::test]
+async fn bolt_batches_resume_across_tenants_and_batch_sizes() {
+    let Some(b) = bolt().await else { return };
+    let root = tempfile::tempdir().expect("scratch dataset");
+    let (dir, _) = write_dataset(root.path(), Scale::Tiny, 427).expect("generate");
+    let ds = Dataset::open(dir).expect("dataset");
+    let first = load_bolt(&b, &ds, &quiet(), 128).await.expect("batch");
+    assert_eq!((first.written, first.batches), (200, 3));
+    for size in [37, 1] {
+        let again = load_bolt(&b, &ds, &quiet(), size).await.expect("resume");
+        assert_eq!(first.acks, again.acks);
+        assert_eq!(again.written, 200);
+        if size == 1 {
+            assert_eq!(again.batches, 200);
+        }
+    }
+    let report = verify(
+        &b,
+        &ds,
+        &VerifyOptions {
+            full_text: true,
+            ..VerifyOptions::default()
+        },
+    )
+    .await
+    .expect("verify");
+    assert!(report.ok(), "{report}");
 }

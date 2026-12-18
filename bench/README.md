@@ -47,7 +47,22 @@ one that failed, stores nothing twice. `--verify` samples rows and entities per 
 checks neighbourhoods, entity lookups, unique-word searches and tenant isolation against the
 dataset, then prints what it checked.
 
-Measured load rates (local Docker on Windows, 16 writes in flight, one transaction per fact):
+The Bolt loader uses one transaction at a time with up to 128 facts per transaction.
+Chunks split at tenant boundaries. Set `--bolt-batch-size` from 2 to 256 to tune it.
+Use `--bolt-batch-size 1` to compare against individual writes. `--concurrency`
+controls individual Bolt writes and S3 writes. Each run prints the number of
+acknowledged batches and a digest of the row-to-node mapping. Compare digests on
+repeat loads into the same database.
+
+On Apple Silicon with Neo4j 5.26.0 and the seed-42 dataset, loading 10,000 facts
+took 63.5 s with 16 individual writes in flight and 5.9 s with 128-row batches.
+Each run started with an empty instance. A repeat of the batched load produced
+the same acknowledgement digest. The medium dataset (200,000 facts) took 33.5 s
+on the warmed instance. All three verification samples passed.
+
+### Earlier measurements with individual writes
+
+The original loader ran in local Docker on Windows with 16 writes in flight.
 
 | Backend | small (10,000) | medium (200,000), extrapolated | large (2,000,000), extrapolated |
 |---|---|---|---|
@@ -56,7 +71,7 @@ Measured load rates (local Docker on Windows, 16 writes in flight, one transacti
 
 Extrapolations are linear and therefore optimistic for Neo4j. More writes in flight do not
 help Neo4j (64 in flight gave ~117 rows/s with a p99 of 8 s: writes queue on the locks of hub
-entities). Bulk loading is a T27 follow-up (plan G26).
+entities).
 
 ## T19 direct-backend replay
 
