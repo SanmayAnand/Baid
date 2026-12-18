@@ -28,12 +28,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static BOLT_BATCHES: AtomicU64 = AtomicU64::new(0);
 
+static S3_GETS_SAVED: AtomicU64 = AtomicU64::new(0);
+static S3_LISTS_SAVED: AtomicU64 = AtomicU64::new(0);
+
 /// Aggregate batch work across all adapter instances in this process.
 pub fn batch_prometheus_text() -> String {
     format!(
         "# HELP baid_bolt_read_batches_total Multi-query Bolt read statements completed.\n\
          # TYPE baid_bolt_read_batches_total counter\n\
-         baid_bolt_read_batches_total {}\n",
-        BOLT_BATCHES.load(Ordering::Relaxed)
+         baid_bolt_read_batches_total {}\n\
+         # HELP baid_s3_gets_saved_total Item GETs reused within a batch.\n\
+         # TYPE baid_s3_gets_saved_total counter\n\
+         baid_s3_gets_saved_total {}\n\
+         # HELP baid_s3_lists_saved_total Prefix listings reused within a batch.\n\
+         # TYPE baid_s3_lists_saved_total counter\n\
+         baid_s3_lists_saved_total {}\n",
+        BOLT_BATCHES.load(Ordering::Relaxed),
+        S3_GETS_SAVED.load(Ordering::Relaxed),
+        S3_LISTS_SAVED.load(Ordering::Relaxed)
     )
 }
