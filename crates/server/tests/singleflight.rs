@@ -26,6 +26,7 @@ use tokio::sync::Notify;
 struct Gated {
     inner: MemoryBackend,
     supports_neighbours: bool,
+    fail_neighbours: bool,
     closed: std::sync::atomic::AtomicBool,
     gate: Notify,
     waiting: AtomicUsize,
@@ -37,6 +38,7 @@ impl Gated {
         Arc::new(Gated {
             inner: MemoryBackend::new(),
             supports_neighbours: true,
+            fail_neighbours: false,
             closed: std::sync::atomic::AtomicBool::new(true),
             gate: Notify::new(),
             waiting: AtomicUsize::new(0),
@@ -86,6 +88,9 @@ impl Backend for Gated {
             }
             self.waiting.fetch_sub(1, Ordering::SeqCst);
         }
+        if self.fail_neighbours && matches!(qs, [BackendQuery::Neighbourhood { .. }]) {
+            return Err(BackendError::Unavailable("neighbourhood down".into()));
+        }
         answer
     }
     async fn write(&self, t: &TenantId, f: &Fact) -> Result<WriteAck, BackendError> {
@@ -108,17 +113,22 @@ fn tenant() -> Tenant {
 }
 
 fn engine(backend: Arc<Gated>) -> Arc<Engine> {
+    engine_and_store(backend).0
+}
+
+fn engine_and_store(backend: Arc<Gated>) -> (Arc<Engine>, Arc<RamStore>) {
     let t = TenantId::new("acme").unwrap();
-    let store = RamStore::new(Arc::new(SystemClock));
+    let store = Arc::new(RamStore::new(Arc::new(SystemClock)));
     store.add_tenant(t.clone(), TierConfig::with_capacity(16 << 20));
     let mut reg = Registry::new();
     reg.insert(t, backend);
-    Arc::new(Engine::new(
-        Arc::new(store),
+    let engine = Arc::new(Engine::new(
+        store.clone(),
         reg,
         Arc::new(TruncatingPacker),
         Arc::new(Sessions::new()),
-    ))
+    ));
+    (engine, store)
 }
 
 fn req(session: &str, query: &str) -> RecallRequest {
@@ -546,5 +556,119 @@ async fn neighbours_are_proposals_only() {
         Arc::make_mut(&mut t.config).prefetch.enabled = false;
         assert!(e.recall(&t, r).await.unwrap().predictions.is_empty());
         assert_eq!(b.query_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A real neighbourhood load reads both items while demand only sees the first.
+#[tokio::test(start_paused = true)]
+async fn speculative_reads_are_isolated_from_demand() {
+    use baid_core::{CacheOutcome, CacheStore, Priority};
+    use exec::TaskState::*;
+    use tokio::time::advance;
+
+    for event in [
+        "store", "next", "end", "expire", "deadline", "write", "failure", "bypass", "shutdown",
+    ] {
+        let mut b = Gated::new();
+        Arc::get_mut(&mut b).unwrap().fail_neighbours = event == "failure";
+        let (e, store) = engine_and_store(b.clone());
+        let mut t = tenant();
+        Arc::make_mut(&mut t.config).prefetch.k = 1;
+        b.inner.seed(&t.id, "renewal", &["account"]);
+        b.inner.seed(&t.id, "billing", &["account", "invoice"]);
+        b.open();
+        e.prefetch().enable();
+        let r = req("reader", "renewal");
+        let first = e.recall(&t, r.clone()).await.unwrap();
+        assert_eq!(first.packed.items.len(), 1);
+        assert_eq!(e.prefetch().count(NoWindow), 1);
+
+        advance(Duration::from_millis(500)).await;
+        b.closed.store(true, Ordering::SeqCst);
+        let hit = e.recall(&t, r.clone()).await.unwrap();
+        assert_eq!(hit.outcome, CacheOutcome::Hit);
+        assert_eq!(hit.packed, first.packed);
+        let key = &hit.predictions[0].key;
+        b.wait_for_waiters(1).await;
+        assert_eq!(e.loads_in_flight(), 0);
+        assert_eq!(b.query_calls.load(Ordering::SeqCst), 2);
+        let expected = match event {
+            "store" => {
+                b.open();
+                Stored
+            }
+            "bypass" => {
+                assert!(e.fail_open().enter_bypass(&t.id));
+                b.open();
+                Skipped
+            }
+            "failure" => {
+                b.open();
+                Failed
+            }
+            "write" => {
+                e.remember(
+                    &t,
+                    &SessionId::new("writer").unwrap(),
+                    fact("updated", "invoice"),
+                )
+                .await
+                .unwrap();
+                b.open();
+                Skipped
+            }
+            "next" => {
+                let next = e.recall(&t, r.clone()).await.unwrap();
+                assert_eq!(next.packed, first.packed);
+                Cancelled
+            }
+            "end" => {
+                assert!(e.end_session(&t, &r.session));
+                Cancelled
+            }
+            "expire" => {
+                assert_eq!(
+                    e.sessions()
+                        .expire_idle(server::engine::clock_now(), Duration::ZERO),
+                    1
+                );
+                Cancelled
+            }
+            "deadline" => {
+                advance(Duration::from_millis(350)).await;
+                Deadline
+            }
+            "shutdown" => {
+                e.prefetch().shutdown().await;
+                Cancelled
+            }
+            _ => unreachable!(),
+        };
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(e.prefetch().count(expected), 1, "{event}");
+        b.open();
+        if event == "store" {
+            let entry = store.get(key).await.unwrap();
+            assert!(entry.speculative);
+            assert_eq!(entry.priority, Priority::Speculative);
+            assert_eq!(entry.items.len(), 2);
+            let invoice = EntityId::new("invoice").unwrap();
+            assert!(e.sessions().views(&t.id, &r.session, &[invoice])[0]
+                .seen
+                .is_none());
+            e.recall(&t, r.clone()).await.unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(e.prefetch().count(Skipped), 1);
+            assert!(e
+                .prefetch()
+                .prometheus_text()
+                .contains("baid_prefetch_starts_total 1\n"));
+            assert_eq!(b.query_calls.load(Ordering::SeqCst), 2);
+        } else {
+            e.prefetch().shutdown().await;
+            assert!(!store.contains(key), "{event}");
+        }
     }
 }

@@ -8,8 +8,8 @@ stores) and does two jobs on that path:
   on an old read and silently wipe out a teammate's newer work: a *lost update*. BAiD records
   what each agent read, catches writes made on an outdated view, and can refuse them.
 - **Memory acceleration.** Repeated and shared recalls are answered from RAM, results are
-  trimmed to the agent's token budget, and next recalls will be prefetched while the model
-  is still thinking.
+  trimmed to the agent's token budget, and an experimental option fetches likely neighbourhoods
+  while the model is thinking.
 
 BAiD is a layer, not a database (ADR-001): nothing migrates, and everything it caches can be
 dropped and rebuilt from the store. A later stage, BAiD Engine, is a database of our own,
@@ -40,7 +40,7 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > ([measurements](docs/demo-neo4j.md#what-the-guard-costs)).
 >
 > Next: "why" and "undo" (ADR-020: a write history, why per entity, undo on the admin
-> listener), then prefetch and ranked packing. See the
+> listener), then prefetch budgets and ranked packing. See the
 > [build plan](docs/guard-build-plan.md).
 
 ## Memory safety
@@ -231,7 +231,7 @@ crates/
   session/      sessions, read-your-writes floor, the stale-write ledger
   invalidate/   entity → key index; evicts on writes
   adapters/     Bolt (Neo4j), S3, in-memory; retries, timeouts, circuit breaker
-  exec/         single-flight loads (the prefetch executor comes here)
+  exec/         single-flight loads and cancellable speculative reads
   pack/         trim to a token budget (ranking and dedupe planned)
   predict/      query classes and one-hop neighbourhood proposals
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
@@ -313,11 +313,38 @@ ttl = "5m"              # hard upper bound on cache staleness
 stale_if_error = "30s"  # serve expired entries this long while the store fails (max 120s)
 reservation_ttl = "30s" # store wrappers: an unreported reserved write expires after this (1s-10m)
 
-[tenants.prefetch]      # parsed and validated today; used once prefetch is built
-enabled = true
+[tenants.prefetch]
+enabled = true          # track session gaps and propose neighbourhoods
 k = 4                   # candidates per recall
-calls_per_second = 20   # speculative call budget
+calls_per_second = 20   # refill rate per tenant, fractional rates are allowed
+max_concurrent = 4      # speculative reads per tenant
+safety_margin = "150ms"
+min_useful_window = "50ms"
 ```
+
+### Experimental neighbourhood prefetch
+
+Run `baid serve --execute-prefetch` to let enabled tenants fetch predictions in the
+background. By default the server only makes proposals. The first recall has no timing
+sample. Later recalls can start a read if the estimated gap leaves at least 50 ms after
+the margin with these defaults. A new recall, session end, idle expiry, deadline or
+shutdown cancels unfinished work. Background reads never count as an agent seeing a fact.
+
+The admin `/metrics` endpoint exposes `baid_prefetch_in_flight` and
+`baid_prefetch_tasks_total` by outcome. A stored entry is a low-priority cache fill.
+Ordinary searches cannot use partial neighbourhood hits yet (T31). Enabling execution
+can add backend traffic.
+
+Each tenant starts with one second of credit, rounded up to a whole call and capped
+at `max_concurrent`. A speculative read spends one token when it starts and gets one
+adapter attempt. Cache skips cost nothing. Across tenants, at most 64 speculative tasks
+can run at once. Override that limit with `--prefetch-max-in-flight N` alongside
+`--execute-prefetch`. Excess work is dropped immediately. Three consecutive failures
+or missed deadlines pause that tenant for 30 seconds. Foreground reads keep their
+normal retries and never wait for a speculative slot.
+
+Track actual starts in `baid_prefetch_starts_total` and refusals in
+`baid_prefetch_tasks_total` with states `rate_limited`, `global_busy` and `paused`.
 
 ## Documentation
 

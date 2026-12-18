@@ -10,6 +10,8 @@ publish.workspace = true
 baid-core.workspace = true
 dashmap.workspace = true
 futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }

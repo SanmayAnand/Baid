@@ -67,7 +67,7 @@ use baid_core::{
     Packer, PutOutcome, RecallRequest, SessionId, TenantId, WriteSeq,
 };
 use dashmap::DashMap;
-use exec::{Role, SingleFlight};
+use exec::{Prefetch, Role, SingleFlight, TaskState};
 use futures::FutureExt;
 use invalidate::EntityIndex;
 use session::{Before, Ending, ReadView, Report, ReservationId, Sessions, Source, StaleWrite};
@@ -91,7 +91,7 @@ pub struct Recall {
     pub outcome: CacheOutcome,
     /// Age of the cached entry served (hit or stale); `None` when loaded for this call.
     pub age: Option<Duration>,
-    /// Eligible neighbourhood queries in rank order. Internal only, no speculative I/O yet.
+    /// Eligible neighbourhood queries in rank order. Internal only.
     pub predictions: Vec<Candidate>,
 }
 
@@ -355,6 +355,16 @@ impl Load {
     async fn run(self) -> LoadResult {
         // Even in cache bypass the ledger needs the view from before the call.
         let view = self.read_view();
+        let items = self.fetch().await?;
+        if let Some(v) = &view {
+            if !TenantEpochs::is_bypass(self.epoch) {
+                self.store(&items, v.cache_seq(), false).await;
+            }
+        }
+        Ok(Arc::new(Loaded { items, view }))
+    }
+
+    async fn fetch(&self) -> Result<Vec<MemoryItem>, BackendError> {
         let mut results = call_backend(
             &self.fo,
             self.deadline,
@@ -369,13 +379,30 @@ impl Load {
                 results.len()
             )));
         }
-        let items = results.pop().map(|r| r.items).unwrap_or_default();
-        if let Some(v) = &view {
-            if !TenantEpochs::is_bypass(self.epoch) {
-                self.store(&items, v.cache_seq()).await;
-            }
+        Ok(results.pop().map(|r| r.items).unwrap_or_default())
+    }
+
+    /// Reuse demand's pre-read stamp and guarded insert, never its session read credit.
+    fn speculate(self) -> Option<impl Future<Output = TaskState>> {
+        if self.fo.epochs().get(&self.tenant) != self.epoch
+            // A prediction must not refresh the LRU position of an existing entry.
+            || self.fo.run(Component::Cache, || self.cache.contains(&self.key)) != Some(false)
+        {
+            return None;
         }
-        Ok(Arc::new(Loaded { items, view }))
+        let view = self.read_view()?;
+        Some(async move {
+            let Ok(items) = adapters::speculative_read(self.fetch()).await else {
+                return TaskState::Failed;
+            };
+            // Give the executor's biased select a cancellation point before publishing.
+            tokio::task::yield_now().await;
+            if self.store(&items, view.cache_seq(), true).await {
+                TaskState::Stored
+            } else {
+                TaskState::Skipped
+            }
+        })
     }
 
     /// A reservation takes its number and registers under this same lock (ADR-017).
@@ -398,7 +425,7 @@ impl Load {
 
     /// Caches the result. Best effort: any failure here costs a future miss, never this
     /// answer.
-    async fn store(&self, items: &[MemoryItem], loaded_at: WriteSeq) {
+    async fn store(&self, items: &[MemoryItem], loaded_at: WriteSeq, speculative: bool) -> bool {
         let Some(entry) = self.fo.run(Component::Cache, || {
             CacheEntry::new(
                 items.to_vec(),
@@ -407,19 +434,19 @@ impl Load {
                     loaded_at,
                     source: self.backend.id(),
                     ttl: self.ttl,
-                    speculative: false,
+                    speculative,
                 },
                 self.now,
             )
         }) else {
-            return;
+            return false;
         };
         let deps = entry.entities.to_vec();
         let epochs = self.fo.epochs();
         if epochs.get(&self.tenant) != self.epoch {
             // The tenant entered (or left) cache bypass during the call. Only saves a
             // pointless insert: the check after the put is the guard.
-            return;
+            return false;
         }
         let outcome = self
             .fo
@@ -436,7 +463,7 @@ impl Load {
             {
                 self.fo.enter_bypass(&self.tenant);
             }
-            return;
+            return false;
         }
         match outcome {
             // Indexed after the put: an entry the put refused needs no eviction, and a write
@@ -444,8 +471,12 @@ impl Load {
             Some(PutOutcome::Stored) => {
                 self.fo
                     .run(Component::Index, || self.index.register(&self.key, &deps));
+                true
             }
-            other => debug!(tenant = %self.tenant, outcome = ?other, "result not cached"),
+            other => {
+                debug!(tenant = %self.tenant, outcome = ?other, "result not cached");
+                false
+            }
         }
     }
 }
@@ -458,6 +489,7 @@ pub struct Engine {
     sessions: Arc<Sessions>,
     idempotency: Idempotency,
     flights: SingleFlight<LoadResult>,
+    prefetch: Prefetch,
     index: Arc<EntityIndex>,
     fo: Arc<FailOpen>,
     /// One per tenant, around a reserving check and around a read report (ADR-017).
@@ -491,12 +523,18 @@ impl Engine {
             sessions,
             idempotency: Idempotency::default(),
             flights: SingleFlight::new(),
+            prefetch: Prefetch::default(),
             index,
             fo: Arc::new(FailOpen::default()),
             ledger_locks: DashMap::new(),
             audit: AuditLog::default(),
             history: History::new(),
         }
+    }
+
+    /// Speculative executor and its aggregate task counts.
+    pub fn prefetch(&self) -> &Prefetch {
+        &self.prefetch
     }
 
     /// The write history (ADR-020).
@@ -628,6 +666,7 @@ impl Engine {
         }?;
 
         if let Some(start) = pending {
+            let answered = clock_now();
             let head = self
                 .fo
                 .run(Component::Sessions, || {
@@ -636,12 +675,12 @@ impl Engine {
                     let entities = asked.chain(shown);
                     let class = predict::classify(&req.query, entities.clone());
                     self.sessions.finish_recall(
-                        start,
+                        &start,
                         key,
                         class,
                         reply.outcome,
                         entities,
-                        clock_now(),
+                        answered,
                     )
                 })
                 .unwrap_or_default();
@@ -656,6 +695,30 @@ impl Engine {
                     .predictions
                     .retain(|c| c.confidence >= pf.min_confidence);
                 self.fo.counters().count_neighbours(reply.predictions.len());
+                if self.prefetch.enabled()
+                    && !reply.predictions.is_empty()
+                    && !req.bypasses_cache()
+                    && !TenantEpochs::is_bypass(epoch)
+                    && reply.outcome != CacheOutcome::Stale
+                    && !matches!(
+                        self.backends.breaker(&t.id),
+                        Some(BreakerState::Open | BreakerState::HalfOpen)
+                    )
+                {
+                    let window = self
+                        .fo
+                        .run(Component::Sessions, || {
+                            self.sessions.prefetch_window(&start)
+                        })
+                        .flatten();
+                    for c in &reply.predictions {
+                        let load = self.load(t, &backend, &c.key, &c.query, answered, epoch);
+                        self.prefetch
+                            .submit_if(&c.key, pf, answered, window.as_ref(), move || {
+                                load.speculate()
+                            });
+                    }
+                }
             }
         }
         Ok(reply)

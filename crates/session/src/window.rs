@@ -96,7 +96,7 @@ impl Sessions {
     /// Only the newest request gets a bounded MRU prefix for prediction, from this same lock.
     pub fn finish_recall<'a>(
         &self,
-        start: RecallStart,
+        start: &RecallStart,
         key: Key,
         class: QueryClass,
         outcome: CacheOutcome,
@@ -157,6 +157,22 @@ impl Sessions {
         head
     }
 
+    /// Bind speculative work to the response that produced the prediction. A newer
+    /// request or a reused session ID must never lend its token to an older response.
+    pub fn prefetch_window(&self, start: &RecallStart) -> Option<(Duration, CancellationToken)> {
+        let mut state = self.map.get_mut(&start.id)?;
+        let w = state.window.as_mut()?;
+        if !w.ready || start.number != w.latest || !Arc::ptr_eq(&w.lifetime, &start.lifetime) {
+            return None;
+        }
+        Some((
+            w.think_time?,
+            w.work
+                .get_or_insert_with(CancellationToken::new)
+                .child_token(),
+        ))
+    }
+
     /// Snapshot on demand. A caller can cancel its own child without cancelling siblings.
     /// No new predictions while the latest recall is pending or after it failed.
     pub fn prediction_view(
@@ -213,7 +229,7 @@ mod tests {
         let at = |n| t + Duration::from_secs(n);
         let view = |tenant| sessions.prediction_view(tenant, id, adapter.clone());
         let begin = |n| sessions.begin_recall(&a, id, at(n), Some(2)).1.unwrap();
-        let finish = |ticket, n| {
+        let finish = |ticket: &RecallStart, n| {
             let entity = EntityId::new(format!("e{n}")).unwrap();
             sessions.finish_recall(
                 ticket,
@@ -224,15 +240,18 @@ mod tests {
                 at(n),
             )
         };
-        finish(begin(0), 1);
+        finish(&begin(0), 1);
         let (_, child) = view(&a).unwrap();
         let (_, sibling) = view(&a).unwrap();
         child.cancel();
         assert!(!sibling.is_cancelled());
         let slow = begin(3);
         assert!(sibling.is_cancelled());
-        assert_eq!(finish(begin(6), 7).len(), 2);
-        assert!(finish(slow, 8).is_empty());
+        let current = begin(6);
+        assert_eq!(finish(&current, 7).len(), 2);
+        assert!(sessions.prefetch_window(&slow).is_none());
+        assert!(sessions.prefetch_window(&current).is_some());
+        assert!(finish(&slow, 8).is_empty());
         let (v, token) = view(&a).unwrap();
         assert_eq!(v.think_time, Some(Duration::from_secs(2)));
         assert_eq!(
@@ -245,8 +264,8 @@ mod tests {
 
         let late = begin(10);
         sessions.end(&a, id);
-        finish(begin(11), 12);
-        assert!(finish(late, 13).is_empty());
+        finish(&begin(11), 12);
+        assert!(finish(&late, 13).is_empty());
         let (v, token) = view(&a).unwrap();
         assert_eq!(v.recent.len(), 1);
         assert_eq!(v.last().unwrap().at, at(12));
@@ -254,5 +273,14 @@ mod tests {
         assert_eq!(sessions.expire_idle(at(15), Duration::from_secs(2)), 1);
         assert!(token.is_cancelled());
         assert!(view(&a).is_none());
+
+        // The generation number matches an old response, but its session is gone.
+        finish(&begin(16), 17);
+        finish(&begin(18), 19);
+        let reused = begin(20);
+        finish(&reused, 21);
+        assert_eq!(reused.number, current.number);
+        assert!(sessions.prefetch_window(&reused).is_some());
+        assert!(sessions.prefetch_window(&current).is_none());
     }
 }
