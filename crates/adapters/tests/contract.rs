@@ -565,3 +565,77 @@ async fn an_item_is_read_and_retracted_by_id() {
         s.cleanup(&other).await;
     }
 }
+
+#[tokio::test]
+async fn mixed_batches_match_singletons_across_the_chunk_boundary() {
+    for s in subjects().await {
+        let t = fresh_tenant();
+        let other = fresh_tenant();
+        let mut alpha = fact("alpha", &["x", "y"]);
+        alpha.labels.push("important".into());
+        alpha.as_of = Some(datetime!(2025-01-01 0:00 UTC));
+        s.backend.write(&t, &alpha).await.unwrap();
+        s.backend.write(&t, &fact("beta", &["y"])).await.unwrap();
+        s.backend
+            .write(&other, &fact("foreign", &["x"]))
+            .await
+            .unwrap();
+        let mut qs = vec![
+            BackendQuery::Entity { id: ent("absent") },
+            BackendQuery::Neighbourhood {
+                entity: ent("x"),
+                hops: 2,
+                limit: 3,
+            },
+            search(
+                "alpha",
+                Filters {
+                    entity_ids: vec![ent("x")],
+                    labels: vec!["important".into()],
+                    since: Some(datetime!(2024-01-01 0:00 UTC)),
+                },
+            ),
+            search("   ", Filters::default()),
+            BackendQuery::Entity { id: ent("x") },
+            BackendQuery::Neighbourhood {
+                entity: ent("y"),
+                hops: 1,
+                limit: 2,
+            },
+            search("foreign", Filters::default()),
+        ];
+        if matches!(s.cleanup, Cleanup::Bolt(_)) {
+            assert!(s.backend.capabilities().native_batch);
+        }
+        assert!(s.backend.query_batch(&t, &[]).await.unwrap().is_empty());
+        let mut expected = Vec::new();
+        for q in &qs {
+            expected.extend(
+                s.backend
+                    .query_batch(&t, std::slice::from_ref(q))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(expected[2].items.len(), 1);
+        assert!(expected[6].items.is_empty());
+        qs = qs.into_iter().cycle().take(19).collect();
+        let batch = s.backend.query_batch(&t, &qs).await.unwrap();
+        // Other contract tests write to the same Lucene index concurrently.
+        // Its document frequencies (and absolute scores) can change between calls.
+        assert_eq!(batch.len(), qs.len());
+        for (actual, single) in batch.iter().zip(expected.iter().cycle()) {
+            assert!(
+                actual
+                    .items
+                    .iter()
+                    .map(|m| &m.id)
+                    .eq(single.items.iter().map(|m| &m.id)),
+                "{}",
+                s.name
+            );
+        }
+        s.cleanup(&t).await;
+        s.cleanup(&other).await;
+    }
+}

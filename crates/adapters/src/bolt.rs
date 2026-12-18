@@ -114,27 +114,27 @@ const TX_TIMEOUT_SETTING: &str =
 const RETURN_ITEM: &str = "
     OPTIONAL MATCH (m)-[:MENTIONS]->(x:BaidEntity)
     WITH m, score, collect(x.id) AS entities
-    RETURN m.id AS id, m.tenant AS tenant, m.text AS text, score, entities,
+    RETURN m.id AS id, m.tenant AS tenant, m.text AS text, score, entities, m.created_at AS created,
            CASE WHEN m.as_of IS NULL THEN null ELSE m.as_of.epochMillis END AS as_of_ms
     ORDER BY score DESC, m.created_at DESC, id";
 
 const SEARCH: &str = "
-    CALL db.index.fulltext.queryNodes('baid_memory_text', $q) YIELD node AS m, score
+    CALL db.index.fulltext.queryNodes('baid_memory_text', req.q) YIELD node AS m, score
     WHERE m.tenant = $tenant
-      AND ($since IS NULL OR (m.as_of IS NOT NULL AND m.as_of >= datetime($since)))
-      AND (size($labels) = 0 OR any(l IN coalesce(m.labels, []) WHERE l IN $labels))
-      AND (size($entities) = 0 OR EXISTS {
+      AND (req.since IS NULL OR (m.as_of IS NOT NULL AND m.as_of >= datetime(req.since)))
+      AND (size(req.labels) = 0 OR any(l IN coalesce(m.labels, []) WHERE l IN req.labels))
+      AND (size(req.entities) = 0 OR EXISTS {
             MATCH (m)-[:MENTIONS]->(f:BaidEntity)
-            WHERE f.tenant = $tenant AND f.id IN $entities })
-    WITH m, score ORDER BY score DESC, m.created_at DESC LIMIT $limit";
+            WHERE f.tenant = $tenant AND f.id IN req.entities })
+    WITH m, score ORDER BY score DESC, m.created_at DESC, m.id LIMIT $limit";
 
 const NEIGHBOURS_1: &str = "
-    MATCH (:BaidEntity {tenant: $tenant, id: $entity})<-[:MENTIONS]-(m:BaidMemory)
+    MATCH (:BaidEntity {tenant: $tenant, id: req.entity})<-[:MENTIONS]-(m:BaidMemory)
     WHERE m.tenant = $tenant
-    WITH DISTINCT m, 1.0 AS score ORDER BY m.created_at DESC LIMIT $limit";
+    WITH DISTINCT m, 1.0 AS score ORDER BY m.created_at DESC, m.id LIMIT $limit";
 
 const NEIGHBOURS_2: &str = "
-    MATCH (e:BaidEntity {tenant: $tenant, id: $entity})
+    MATCH (e:BaidEntity {tenant: $tenant, id: req.entity})
     CALL (e) {
         MATCH (e)<-[:MENTIONS]-(m:BaidMemory)
         RETURN m, 1.0 AS score
@@ -144,7 +144,7 @@ const NEIGHBOURS_2: &str = "
         RETURN m, 0.5 AS score
     }
     WITH m, max(score) AS score WHERE m.tenant = $tenant
-    WITH m, score ORDER BY score DESC, m.created_at DESC LIMIT $limit";
+    WITH m, score ORDER BY score DESC, m.created_at DESC, m.id LIMIT $limit";
 
 const WRITE_TAIL: &str = "
     FOREACH (eid IN $entities |
@@ -762,66 +762,100 @@ impl BoltBackend {
         })
     }
 
-    async fn run_one(
+    /// A LIMIT in Cypher cannot depend on a row variable. Group by shape and
+    /// limit, then UNION the groups in one statement. All client data stays in
+    /// parameters. Only fixed templates and local group numbers form the text.
+    async fn read_chunk(
         &self,
         tenant: &TenantId,
-        q: &BackendQuery,
-    ) -> Result<BackendResult, BackendError> {
-        let items = match q {
-            BackendQuery::Search {
-                text,
-                filters,
-                limit,
-            } => {
-                let Some(lucene) = lucene_query(text) else {
-                    return Ok(BackendResult::default());
-                };
-                let since = filters.since.map(rfc3339).transpose()?;
-                let entities: Vec<String> =
-                    filters.entity_ids.iter().map(|e| e.to_string()).collect();
-                self.rows(
-                    tenant,
-                    query(&format!("{SEARCH}{RETURN_ITEM}"))
-                        .param("q", lucene)
-                        .param("tenant", tenant.as_str())
-                        .param("since", since)
-                        .param("labels", filters.labels.clone())
-                        .param("entities", entities)
-                        .param("limit", i64::from(*limit)),
-                )
-                .await?
+        queries: &[BackendQuery],
+    ) -> Result<Vec<BackendResult>, BackendError> {
+        use neo4rs::BoltType;
+        let mut out = vec![BackendResult::default(); queries.len()];
+        let mut groups = std::collections::BTreeMap::new();
+        for (slot, q) in queries.iter().enumerate() {
+            let mut row: HashMap<&str, BoltType> = HashMap::new();
+            let (shape, limit) = match q {
+                BackendQuery::Search {
+                    text,
+                    filters,
+                    limit,
+                } => {
+                    let Some(lucene) = lucene_query(text) else {
+                        continue;
+                    };
+                    let entities: Vec<_> =
+                        filters.entity_ids.iter().map(EntityId::as_str).collect();
+                    row.insert("q", lucene.into());
+                    row.insert("since", filters.since.map(rfc3339).transpose()?.into());
+                    row.insert("entities", entities.into());
+                    row.insert("labels", filters.labels.clone().into());
+                    (SEARCH, *limit)
+                }
+                BackendQuery::Neighbourhood {
+                    entity,
+                    hops,
+                    limit,
+                } => {
+                    row.insert("entity", entity.as_str().into());
+                    (
+                        if *hops >= 2 {
+                            NEIGHBOURS_2
+                        } else {
+                            NEIGHBOURS_1
+                        },
+                        *limit,
+                    )
+                }
+                BackendQuery::Entity { id } => {
+                    row.insert("entity", id.as_str().into());
+                    (NEIGHBOURS_1, 1)
+                }
+            };
+            if queries.len() == 1 {
+                let q = query(&format!("WITH $input AS req {shape}{RETURN_ITEM}"))
+                    .param("tenant", tenant.as_str())
+                    .param("input", row)
+                    .param("limit", i64::from(limit));
+                out[0].items = self.rows(tenant, q).await?;
+                return Ok(out);
             }
-            BackendQuery::Neighbourhood {
-                entity,
-                hops,
-                limit,
-            } => {
-                let cypher = if *hops >= 2 {
-                    NEIGHBOURS_2
-                } else {
-                    NEIGHBOURS_1
-                };
-                self.rows(
-                    tenant,
-                    query(&format!("{cypher}{RETURN_ITEM}"))
-                        .param("tenant", tenant.as_str())
-                        .param("entity", entity.as_str())
-                        .param("limit", i64::from(*limit)),
-                )
-                .await?
-            }
-            BackendQuery::Entity { id } => {
-                self.rows(
-                    tenant,
-                    query(&format!("{NEIGHBOURS_1}{RETURN_ITEM}"))
-                        .param("tenant", tenant.as_str())
-                        .param("entity", id.as_str())
-                        .param("limit", 1_i64),
-                )
-                .await?
-            }
-        };
-        Ok(BackendResult { items })
+            row.insert("slot", (slot as i64).into());
+            groups
+                .entry((shape, limit))
+                .or_insert_with(Vec::new)
+                .push(row);
+        }
+        if groups.is_empty() {
+            return Ok(out);
+        }
+        let mut branches = Vec::new();
+        let mut params: HashMap<String, BoltType> = HashMap::new();
+        for (i, ((shape, limit), rows)) in groups.into_iter().enumerate() {
+            let body = shape.replace("$limit", &format!("$limit{i}"));
+            branches.push(format!(
+                "UNWIND $rows{i} AS req CALL (req) {{ {body}{RETURN_ITEM} }}
+                 RETURN req.slot AS slot, id, tenant, text, score, entities, as_of_ms
+                 ORDER BY slot, score DESC, created DESC, id"
+            ));
+            params.insert(format!("rows{i}"), rows.into());
+            params.insert(format!("limit{i}"), i64::from(limit).into());
+        }
+        let q = query(&branches.join(" UNION ALL "))
+            .param("tenant", tenant.as_str())
+            .params(params);
+        let rows = self.tx_rows(Some(tenant), q).await?;
+        self.shared.guard_tenant(tenant, &rows)?;
+        let source = self.id();
+        for row in &rows {
+            let slot: usize = row.get("slot").map_err(de_err)?;
+            let result = out
+                .get_mut(slot)
+                .ok_or_else(|| BackendError::Unavailable("invalid Bolt batch slot".into()))?;
+            result.items.push(item_from_row(row, &source)?);
+        }
+        crate::BOLT_BATCHES.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
     }
 }
 
@@ -940,9 +974,8 @@ impl Backend for BoltBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        // One query per round trip for now; UNWIND batching comes with plan T27.
         Capabilities {
-            native_batch: false,
+            native_batch: true,
             max_batch: 16,
             neighbourhood: true,
             change_feed: false,
@@ -956,10 +989,13 @@ impl Backend for BoltBackend {
         tenant: &TenantId,
         queries: &[BackendQuery],
     ) -> Result<Vec<BackendResult>, BackendError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
         self.ensure_schema(tenant).await?;
         let mut out = Vec::with_capacity(queries.len());
-        for q in queries {
-            out.push(self.run_one(tenant, q).await?);
+        for chunk in queries.chunks(self.capabilities().max_batch) {
+            out.extend(self.read_chunk(tenant, chunk).await?);
         }
         Ok(out)
     }

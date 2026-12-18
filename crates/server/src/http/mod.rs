@@ -154,7 +154,7 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
             state.engine.prefetch().prometheus_text(),
             state.engine.probes().prometheus_text(),
             state.engine.fail_open().counters().prometheus_text(),
-            state.engine.history().prometheus_text()
+            state.engine.history().prometheus_text() + &adapters::batch_prometheus_text()
         ),
     )
 }
