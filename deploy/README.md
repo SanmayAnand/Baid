@@ -72,6 +72,10 @@ with any Prometheus that scrapes BAiD's admin `/metrics` as job `baid`: import t
 with a Prometheus data source whose uid is `prometheus`. `cargo test -p server --test dashboards`
 checks every query against a real scrape (metric names, counters versus gauges, labels).
 
+Prometheus also loads `prometheus/alerts.yml`, the alert rules described in
+[docs/production.md](../docs/production.md#6-monitoring-and-alerts); the same test checks
+their queries.
+
 ### Export traces
 
 Build with `cargo build --release -p server --features otlp`. Set the collector address

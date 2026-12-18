@@ -331,11 +331,12 @@ api remember '{"session_id":"planner","text":"task 42: post moved to Monday","en
 curl -s localhost:7071/metrics | grep '^baid_stale_writes'     # total 2, refused 1
 ```
 
-The admin listener (`/metrics`, `/reload`, `/flush`, `/why`, `/undo`) stays on 127.0.0.1:7071.
+The admin listener (`/metrics`, `/reload`, `/flush`, `/undo`, the audit log) stays on 127.0.0.1:7071.
 Next: point a tenant at Neo4j or S3 ([Configuration](#configuration)), use the
 [Python SDK](python/README.md) or [`baid mcp`](#from-an-mcp-client), and watch it on the
 Grafana dashboards ([deploy/](deploy/README.md#baid-itself)). Release binaries are on the
-GitHub releases page once a version is tagged ([RELEASING.md](RELEASING.md)).
+GitHub releases page once a version is tagged ([RELEASING.md](RELEASING.md)). To run it for
+real (systemd, TLS, monitoring, alerts), see [docs/production.md](docs/production.md).
 
 ## Getting started (contributors)
 
@@ -467,6 +468,8 @@ Track actual starts in `baid_prefetch_starts_total` and refusals in
 - [Architecture decisions](docs/adr): start with ADR-013 (direction), ADR-012 (stale writes),
   ADR-014 (how BAiD reaches your store) and ADR-003 (prefetch)
 - [Contributing](CONTRIBUTING.md): branches, pull requests, code rules
+- [Running in production](docs/production.md): config and secrets, systemd, TLS, monitoring and
+  alerts, rolling out the guard, day two operations
 - [Releasing](RELEASING.md): server binaries from a `vX.Y.Z` tag, and the nightly run
 - [Security](SECURITY.md): report issues privately; tenant isolation bugs are security bugs
 

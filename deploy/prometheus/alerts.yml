@@ -1,0 +1,64 @@
+# Alert rules for BAiD (docs/production.md). Each needs the scrape job to be named `baid`,
+# as the dashboards do. Severities are suggestions: `page` wakes someone, `ticket` can wait
+# for working hours, `info` is worth a look.
+groups:
+  - name: baid
+    rules:
+      - alert: BaidDown
+        expr: up{job="baid"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: BAiD's admin port has not answered a scrape for 2 minutes.
+          description: Agents cannot recall or remember through BAiD. Check the process and its logs.
+
+      - alert: BaidCacheBypassStuck
+        expr: increase(baid_cache_bypass_flush_failures_total{job="baid"}[10m]) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: A tenant is stuck reading straight from its store.
+          description: >-
+            A write could not be recorded, so the tenant bypasses the cache until its cache is
+            flushed, and the flush keeps failing. Answers stay correct but slower. The admin
+            /readyz names the tenant.
+
+      - alert: BaidInternalErrors
+        expr: sum(rate(baid_internal_errors_total{job="baid"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: BAiD has been reporting internal errors for 10 minutes.
+          description: The engine dashboard's "Internal errors" panel shows the component.
+
+      - alert: BaidStoreFailing
+        expr: >-
+          sum(rate(baid_recalls_total{job="baid",outcome="error"}[5m]))
+            / clamp_min(sum(rate(baid_recalls_total{job="baid"}[5m])), 1e-9) > 0.05
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: More than 5% of recalls have failed for 5 minutes.
+          description: Usually the store (Neo4j or S3) is down or slow. BAiD answers from cache where it safely can.
+
+      - alert: BaidWritesOutsideBaid
+        expr: increase(baid_stale_detected_total{job="baid"}[1h]) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: Something writes to a store without going through BAiD.
+          description: >-
+            Freshness probes found cached results the store contradicted. BAiD cannot check
+            those writes, and its cache may answer from before them for up to the tenant's ttl.
+            Route the writer through BAiD or a store wrapper.
+
+      - alert: BaidAuditEventsDropped
+        expr: increase(baid_audit_dropped_total{job="baid"}[15m]) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: The audit log dropped events.
+          description: Its queue was full or a write to the audit directory failed (disk full or permissions).
