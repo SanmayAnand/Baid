@@ -325,6 +325,19 @@ safety_margin = "150ms"
 min_useful_window = "50ms"
 ```
 
+### Reloading without a restart
+
+Send `SIGHUP`, or `curl -X POST http://127.0.0.1:7071/reload` on the admin listener (the only
+way on Windows). BAiD re-reads the file and the environment and applies the `tenants`
+section: tenants are added and removed, and changed settings apply from the next request
+with the cache kept. A changed adapter, URL, backend timeout or credentials gives the tenant
+a new backend and flushes its cache; a changed `ram_bytes` empties its tier. The answer says
+which tenants changed how. A reload is all or nothing: if the file, a secret or a backend is
+refused, nothing changes. `[server]`, `[cache]`, `[telemetry]` and `[audit]` still need a
+restart (the answer lists them under `ignored`). The process environment is fixed at start,
+so to rotate an API key point `api_key_env` at another variable that was set when BAiD
+started.
+
 ### Experimental neighbourhood prefetch
 
 Run `baid serve --execute-prefetch` to let enabled tenants fetch predictions in the

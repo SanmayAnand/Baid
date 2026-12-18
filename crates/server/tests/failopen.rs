@@ -731,6 +731,34 @@ async fn a_load_from_before_an_admin_flush_cannot_store_its_result() {
     assert_eq!(texts(&next), ["acme v1", "acme v2"]);
 }
 
+/// A config reload gave the tenant a new store while a load was reading the old one. That
+/// load must not cache what the old store returned.
+#[tokio::test]
+async fn a_load_from_a_replaced_backend_cannot_store_its_result() {
+    let r = rig();
+    r.backend.inner.seed(&acme(), "acme old", &["acme"]);
+    let fresh = Arc::new(TestBackend::default());
+    fresh.inner.seed(&acme(), "acme new", &["acme"]);
+    let gate = r.backend.hold();
+    let (first, failed) = tokio::join!(r.recall("s", "acme"), async {
+        settle().await; // the load has read the old store and is waiting
+        let mut reg = Registry::new();
+        reg.insert(acme(), fresh.clone());
+        let failed = r.engine.swap_backends(reg, &[acme()]).await;
+        gate.notify_one();
+        failed
+    });
+    assert!(failed.is_empty());
+    assert_eq!(texts(&first.unwrap()), ["acme old"]);
+    let next = r.recall("s", "acme").await.unwrap();
+    assert_eq!(
+        next.outcome,
+        CacheOutcome::Miss,
+        "the old result was not cached"
+    );
+    assert_eq!(texts(&next), ["acme new"]);
+}
+
 #[tokio::test]
 async fn admin_flush_over_http() {
     let r = rig();

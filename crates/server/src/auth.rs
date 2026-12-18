@@ -86,16 +86,8 @@ impl FromRequestParts<AppState> for Tenant {
             .and_then(|v| v.to_str().ok())
             .and_then(bearer)
             .ok_or(ApiError::Unauthorized)?;
-        let id = state
-            .secrets
-            .api_keys
-            .tenant_for(key)
-            .ok_or(ApiError::Unauthorized)?;
-        let config = state.tenant_config(id).ok_or(ApiError::Unauthorized)?;
-        Ok(Tenant {
-            id: id.clone(),
-            config,
-        })
+        let (id, config) = state.authenticate(key).ok_or(ApiError::Unauthorized)?;
+        Ok(Tenant { id, config })
     }
 }
 

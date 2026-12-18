@@ -57,7 +57,7 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use adapters::{BreakerState, Registry};
@@ -484,7 +484,8 @@ impl Load {
 /// The engine. Cheap to share behind an `Arc`.
 pub struct Engine {
     cache: Arc<dyn CacheStore>,
-    backends: Registry,
+    /// Swapped whole by a config reload; a request keeps the registry it started with.
+    backends: RwLock<Arc<Registry>>,
     packer: Arc<dyn Packer>,
     sessions: Arc<Sessions>,
     idempotency: Idempotency,
@@ -518,7 +519,7 @@ impl Engine {
         let index = Arc::new(EntityIndex::new(Arc::clone(&cache)));
         Engine {
             cache,
-            backends,
+            backends: RwLock::new(Arc::new(backends)),
             packer,
             sessions,
             idempotency: Idempotency::default(),
@@ -530,6 +531,36 @@ impl Engine {
             audit: AuditLog::default(),
             history: History::new(),
         }
+    }
+
+    /// The tenant → backend registry in use now.
+    pub fn backends(&self) -> Arc<Registry> {
+        Arc::clone(&self.backends.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Replaces the registry (config reload). Calls already holding a backend finish on
+    /// it; new calls get the new one.
+    ///
+    /// `moved` are the tenants whose backend was replaced or removed: what their cache
+    /// holds came from the old store, so it is flushed. They are in cache bypass from
+    /// before the swap until after the flush, so a load that took the old backend cannot
+    /// store its result. Returns those whose flush failed: they stay in bypass, correct
+    /// but uncached, until housekeeping's retry succeeds.
+    pub async fn swap_backends(&self, backends: Registry, moved: &[TenantId]) -> Vec<TenantId> {
+        for t in moved {
+            self.fo.begin_flush(t);
+        }
+        *self
+            .backends
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(backends);
+        let mut failed = Vec::new();
+        for t in moved {
+            if self.flush_and_leave(t).await.is_none() {
+                failed.push(t.clone());
+            }
+        }
+        failed
     }
 
     /// Speculative executor and its aggregate task counts.
@@ -616,7 +647,7 @@ impl Engine {
     }
 
     fn backend(&self, t: &Tenant) -> Result<Arc<dyn Backend>, ApiError> {
-        self.backends.get(&t.id).ok_or_else(|| {
+        self.backends().get(&t.id).ok_or_else(|| {
             error!(tenant = %t.id, "no backend configured for an authenticated tenant");
             ApiError::Internal
         })
@@ -640,12 +671,14 @@ impl Engine {
     async fn recall_inner(&self, t: &Tenant, req: RecallRequest) -> Result<Recall, ApiError> {
         req.validate()?;
         let now = clock_now();
+        // The epoch before the backend: a reload moves the epoch on around a backend swap
+        // ([`Self::swap_backends`]), so a load from a replaced backend can never store.
+        let epoch = self.fo.epochs().get(&t.id);
         let backend = self.backend(t)?;
         let query = req.backend_query();
         let adapter = backend.id();
         let key = Key::derive(&t.id, &adapter, &query);
         let pf = &t.config.prefetch;
-        let epoch = self.fo.epochs().get(&t.id);
         // The session's read-your-writes floor. If the tracker fails we do not know it, so
         // this request reads nothing from the cache.
         let (floor, pending) = self
@@ -701,7 +734,7 @@ impl Engine {
                     && !TenantEpochs::is_bypass(epoch)
                     && reply.outcome != CacheOutcome::Stale
                     && !matches!(
-                        self.backends.breaker(&t.id),
+                        self.backends().breaker(&t.id),
                         Some(BreakerState::Open | BreakerState::HalfOpen)
                     )
                 {
@@ -1789,12 +1822,12 @@ impl Engine {
     /// cache bypass, bypassed internal components (G25).
     pub fn degraded(&self) -> Degraded {
         let bypassed = self.fo.epochs().bypassed();
-        let mut tenants: Vec<(TenantId, Vec<DegradedReason>)> = self
-            .backends
+        let backends = self.backends();
+        let mut tenants: Vec<(TenantId, Vec<DegradedReason>)> = backends
             .tenants()
             .filter_map(|tenant| {
                 let mut why = Vec::new();
-                match self.backends.breaker(tenant) {
+                match backends.breaker(tenant) {
                     Some(BreakerState::Open) => why.push(DegradedReason::CircuitOpen),
                     Some(BreakerState::HalfOpen) => why.push(DegradedReason::CircuitHalfOpen),
                     Some(BreakerState::Closed) | None => {}
