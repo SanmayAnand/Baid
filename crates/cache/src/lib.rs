@@ -11,5 +11,5 @@ mod versions;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use store::RamStore;
-pub use tier::{TierConfig, TierStats};
+pub use tier::{PrefetchStats, TierConfig, TierStats};
 pub use versions::WriteLog;

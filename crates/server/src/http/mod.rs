@@ -145,7 +145,12 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
             "text/plain; version=0.0.4; charset=utf-8",
         )],
         format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
+            state
+                .tiers
+                .as_ref()
+                .map(|store| prefetch_outcomes(store.prefetch_stats()))
+                .unwrap_or_default(),
             state.engine.prefetch().prometheus_text(),
             state.engine.probes().prometheus_text(),
             state.engine.fail_open().counters().prometheus_text(),
@@ -213,4 +218,48 @@ async fn whoami(tenant: Tenant) -> impl IntoResponse {
 
 async fn not_found() -> ApiError {
     ApiError::NotFound
+}
+
+/// Process totals are unlabeled. Both ratios use all admitted fills, so their
+/// sum can be less than one while some fills are still pending.
+fn prefetch_outcomes(stats: cache::PrefetchStats) -> String {
+    let ratio = |count: u64| count as f64 / stats.filled.max(1) as f64;
+    format!(
+        "# HELP baid_prefetch_fills_total Speculative entries admitted to RAM.\n\
+         # TYPE baid_prefetch_fills_total counter\n\
+         baid_prefetch_fills_total {}\n\
+         # HELP baid_prefetch_used_total Fills first promoted by demand.\n\
+         # TYPE baid_prefetch_used_total counter\n\
+         baid_prefetch_used_total {}\n\
+         # HELP baid_prefetch_wasted_total Fills removed before promotion.\n\
+         # TYPE baid_prefetch_wasted_total counter\n\
+         baid_prefetch_wasted_total {}\n\
+         # HELP baid_prefetch_pending Fills awaiting demand or removal.\n\
+         # TYPE baid_prefetch_pending gauge\n\
+         baid_prefetch_pending {}\n\
+         # HELP baid_prefetch_precision_ratio Fraction of fills promoted by demand.\n\
+         # TYPE baid_prefetch_precision_ratio gauge\n\
+         baid_prefetch_precision_ratio {}\n\
+         # HELP baid_prefetch_waste_ratio Fraction of fills removed before promotion.\n\
+         # TYPE baid_prefetch_waste_ratio gauge\n\
+         baid_prefetch_waste_ratio {}\n",
+        stats.filled,
+        stats.used,
+        stats.wasted,
+        stats.pending(),
+        ratio(stats.used),
+        ratio(stats.wasted)
+    )
+}
+
+#[test]
+fn ratios_include_pending_fills_in_the_denominator() {
+    let text = prefetch_outcomes(cache::PrefetchStats {
+        filled: 4,
+        used: 1,
+        wasted: 2,
+    });
+    assert!(text.contains("\nbaid_prefetch_precision_ratio 0.25\n"));
+    assert!(text.contains("\nbaid_prefetch_waste_ratio 0.5\n"));
+    assert!(text.contains("\nbaid_prefetch_pending 1\n"));
 }

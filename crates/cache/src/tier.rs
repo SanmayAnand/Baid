@@ -6,8 +6,8 @@
 //! `Hub` to `Normal`. A third level for hubs would need a separate pool; it is not worth
 //! adding until something detects hubs (see ADR-005).
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use baid_core::{CacheEntry, Key, Priority};
 use foyer::{Cache, CacheBuilder, CacheProperties, Event, EventListener, Hint, LruConfig};
@@ -41,6 +41,24 @@ impl TierConfig {
     }
 }
 
+/// Cumulative speculative RAM outcomes for one store, across tenant reloads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefetchStats {
+    /// Speculative puts that passed both write checks.
+    pub filled: u64,
+    /// Fills promoted by a demand read.
+    pub used: u64,
+    /// Fills that left the cache before promotion.
+    pub wasted: u64,
+}
+
+impl PrefetchStats {
+    /// Still awaiting a first hit or removal, including stale-if-error candidates.
+    pub fn pending(&self) -> u64 {
+        self.filled - self.used - self.wasted
+    }
+}
+
 /// Counters for one tier, read by telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TierStats {
@@ -52,7 +70,7 @@ pub struct TierStats {
     pub capacity_bytes: usize,
     /// Entries evicted to make room.
     pub evicted: u64,
-    /// Speculative entries that left (evicted, removed or flushed) without ever being hit:
+    /// Speculative entries that left (including replacement) without promotion:
     /// the numerator of the prefetch waste ratio.
     pub speculative_wasted: u64,
 }
@@ -62,6 +80,13 @@ struct Counters {
     entries: AtomicI64,
     evicted: AtomicU64,
     speculative_wasted: AtomicU64,
+    totals: Arc<Mutex<PrefetchStats>>,
+}
+
+impl Counters {
+    fn outcomes(&self) -> std::sync::MutexGuard<'_, PrefetchStats> {
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Keeps the counters in step with foyer's evictions, removals and clears.
@@ -69,29 +94,61 @@ struct Listener(Arc<Counters>);
 
 impl EventListener for Listener {
     type Key = Key;
-    type Value = Arc<CacheEntry>;
+    type Value = Resident;
 
-    fn on_leave(&self, reason: Event, _key: &Key, value: &Arc<CacheEntry>) {
+    fn on_leave(&self, reason: Event, _key: &Key, _value: &Resident) {
         self.0.entries.fetch_sub(1, Ordering::Relaxed);
         if matches!(reason, Event::Evict) {
             self.0.evicted.fetch_add(1, Ordering::Relaxed);
         }
-        // `Replace` is a re-insert of the same key (a promotion or a fresher load), so the
-        // speculative entry it replaces was not wasted.
-        if value.speculative && !matches!(reason, Event::Replace) {
-            self.0.speculative_wasted.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A foyer handle pins this record through the second write check. Even if a
+/// concurrent put removes it earlier, Drop settles only accepted fills. A demand
+/// reader holds just the payload Arc, so it cannot delay accounting after removal.
+#[derive(Debug)]
+pub(crate) struct Resident {
+    pub(crate) entry: Arc<CacheEntry>,
+    counters: Arc<Counters>,
+    pending: AtomicBool,
+}
+
+impl Resident {
+    pub(crate) fn admit(&self) {
+        if self.entry.speculative {
+            self.counters.outcomes().filled += 1;
+            self.pending.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn promote(&self) {
+        if self.pending.swap(false, Ordering::Relaxed) {
+            self.counters.outcomes().used += 1;
         }
     }
 }
 
-/// Approximate weight of one cache record: the entry plus the key.
-fn weigh(key: &Key, entry: &Arc<CacheEntry>) -> usize {
-    const KEY_OVERHEAD: usize = std::mem::size_of::<Key>() + 16;
-    entry.approx_bytes as usize + key.tenant().as_str().len() + KEY_OVERHEAD
+impl Drop for Resident {
+    fn drop(&mut self) {
+        if *self.pending.get_mut() {
+            self.counters
+                .speculative_wasted
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters.outcomes().wasted += 1;
+        }
+    }
+}
+
+/// Approximate weight of the payload, key and resident metadata.
+fn weigh(key: &Key, value: &Resident) -> usize {
+    const OVERHEAD: usize = std::mem::size_of::<Key>() + 16 + std::mem::size_of::<Resident>()
+        - std::mem::size_of::<Arc<CacheEntry>>();
+    value.entry.approx_bytes as usize + key.tenant().as_str().len() + OVERHEAD
 }
 
 pub(crate) struct Tier {
-    pub(crate) cache: Cache<Key, Arc<CacheEntry>>,
+    pub(crate) cache: Cache<Key, Resident>,
     pub(crate) config: TierConfig,
     // Ordinary mutations share this lock. Promotion needs an uninterrupted compare
     // and replace, including against eviction caused by an insert on a different key.
@@ -100,8 +157,11 @@ pub(crate) struct Tier {
 }
 
 impl Tier {
-    pub(crate) fn new(config: TierConfig) -> Self {
-        let counters = Arc::new(Counters::default());
+    pub(crate) fn new(config: TierConfig, totals: Arc<Mutex<PrefetchStats>>) -> Self {
+        let counters = Arc::new(Counters {
+            totals,
+            ..Counters::default()
+        });
         let cache = CacheBuilder::new(config.capacity_bytes)
             .with_shards(config.shards.max(1))
             .with_weighter(weigh)
@@ -118,14 +178,27 @@ impl Tier {
         }
     }
 
-    pub(crate) fn insert(&self, key: Key, entry: Arc<CacheEntry>) {
+    pub(crate) fn insert(
+        &self,
+        key: Key,
+        entry: Arc<CacheEntry>,
+    ) -> foyer::CacheEntry<Key, Resident> {
         let hint = match entry.priority {
             Priority::Speculative => Hint::Low,
             Priority::Normal | Priority::Hub => Hint::Normal,
         };
-        self.cache
-            .insert_with_properties(key, entry, CacheProperties::default().with_hint(hint));
+        let value = Resident {
+            entry,
+            counters: self.counters.clone(),
+            pending: AtomicBool::new(false),
+        };
+        let handle = self.cache.insert_with_properties(
+            key,
+            value,
+            CacheProperties::default().with_hint(hint),
+        );
         self.counters.entries.fetch_add(1, Ordering::Relaxed);
+        handle
     }
 
     pub(crate) fn stats(&self) -> TierStats {
