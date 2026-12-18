@@ -122,7 +122,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **TG6** Audit report: stale and unchecked writes per day, by entity and session, with their cost. Events go in an append-only per-tenant log on the BAiD host, with an admin export (ADR-016; P1). Admin `GET /audit/{tenant}/events` and `/audit/{tenant}/report`.
 
 ### Phase 7: operations and launch
-- [~] **T34** Admin API, SIGHUP reload, freshness probe. The admin listener serves `/healthz`, `/readyz`, `/metrics`, the audit export and report, and `POST /undo/{tenant}`; flush, SIGHUP reload and the freshness probe remain.
+- [~] **T34** Admin API, SIGHUP reload, freshness probe. The admin listener serves `/healthz`, `/readyz`, `/metrics`, the audit export and report, `POST /undo/{tenant}`, and `POST /flush` and `/flush/{tenant}` (through cache bypass, so a load in flight cannot put its result back); SIGHUP reload and the freshness probe remain.
 - [~] **T35** Grafana dashboards and the README quick start. The engine dashboard is provisioned (T21) and the SDK README has a quick start; guard dashboards and a server quick start in the README remain.
 - [ ] **T36** NVMe tier (foyer hybrid, postcard with a format byte).
 - [~] **T37** nightly and release CI. The SDK is released from `python-v*` tags (`publish-python.yml`); a nightly run (proptest cases scaled with `BAID_PROPTEST_CASES`) and server release builds remain.

@@ -234,6 +234,8 @@ pub struct Counters {
     stale_served: AtomicU64,
     bypass_entered: AtomicU64,
     bypass_flush_failures: AtomicU64,
+    admin_flushes: AtomicU64,
+    flushed_entries: AtomicU64,
     task_restarts: AtomicU64,
     neighbour_candidates: AtomicU64,
     stale_writes: AtomicU64,
@@ -340,6 +342,16 @@ impl Counters {
     /// bypass (G24).
     pub fn bypass_flush_failures(&self) -> u64 {
         self.bypass_flush_failures.load(Ordering::Relaxed)
+    }
+
+    /// `baid_cache_flushes_total`: tenant caches flushed through the admin API.
+    pub fn admin_flushes(&self) -> u64 {
+        self.admin_flushes.load(Ordering::Relaxed)
+    }
+
+    /// `baid_cache_flushed_entries_total`: entries those flushes dropped.
+    pub fn flushed_entries(&self) -> u64 {
+        self.flushed_entries.load(Ordering::Relaxed)
     }
 
     pub(crate) fn count_neighbours(&self, n: usize) {
@@ -611,6 +623,16 @@ impl Counters {
                 self.bypass_flush_failures(),
             ),
             (
+                "baid_cache_flushes_total",
+                "Tenant caches flushed through the admin API.",
+                self.admin_flushes(),
+            ),
+            (
+                "baid_cache_flushed_entries_total",
+                "Cache entries dropped by admin flushes.",
+                self.flushed_entries(),
+            ),
+            (
                 "baid_task_restarts_total",
                 "Background tasks restarted after a panic.",
                 self.task_restarts(),
@@ -694,6 +716,14 @@ impl Counters {
 
     pub(crate) fn count_bypass_flush_failure(&self) {
         self.bypass_flush_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_admin_flush(&self, entries: usize) {
+        self.admin_flushes.fetch_add(1, Ordering::Relaxed);
+        self.flushed_entries.fetch_add(
+            u64::try_from(entries).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     pub(crate) fn count_task_restart(&self) {
@@ -898,6 +928,13 @@ impl FailOpen {
             error!(tenant = %tenant, "write record failed; tenant's cache bypassed until it is flushed");
         }
         entered
+    }
+
+    /// Starts an admin flush: the tenant enters cache bypass without counting as a failed
+    /// write record, so loads that started before the flush cannot put their results back.
+    /// Returns false if it was already in bypass.
+    pub(crate) fn begin_flush(&self, tenant: &TenantId) -> bool {
+        self.epochs.enter(tenant)
     }
 
     /// Takes `tenant` out of bypass after a successful flush, if no other failure moved its

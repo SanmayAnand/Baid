@@ -3,6 +3,7 @@
 pub mod api;
 pub mod audit;
 pub mod error;
+pub mod flush;
 pub mod undo;
 pub mod why;
 
@@ -110,8 +111,9 @@ impl ResponseForPanic for PanicTo500 {
     }
 }
 
-/// Admin API: health probes, Prometheus metrics and the audit log ([`audit`]); flush and
-/// reload come later. Unauthenticated: bind it to loopback or a private network.
+/// Admin API: health probes, Prometheus metrics, the audit log ([`audit`]), undo
+/// ([`undo`]) and cache flush ([`flush`]). Unauthenticated: bind it to loopback or a
+/// private network.
 pub fn admin_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -120,6 +122,8 @@ pub fn admin_router(state: AppState) -> Router {
         .route("/audit/{tenant}/events", get(audit::events))
         .route("/audit/{tenant}/report", get(audit::report))
         .route("/undo/{tenant}", post(undo::undo))
+        .route("/flush", post(flush::all))
+        .route("/flush/{tenant}", post(flush::tenant))
         .fallback(not_found)
         .layer(CatchPanicLayer::custom(PanicTo500(state.clone())))
         .layer(
