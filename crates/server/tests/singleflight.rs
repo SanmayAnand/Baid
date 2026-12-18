@@ -648,6 +648,9 @@ async fn speculative_reads_are_isolated_from_demand() {
             tokio::task::yield_now().await;
         }
         assert_eq!(e.prefetch().count(expected), 1, "{event}");
+        let stats = store.prefetch_stats();
+        assert_eq!(stats.filled, u64::from(event == "store"), "{event}");
+        assert_eq!(stats.pending(), stats.filled, "{event}");
         b.open();
         if event == "store" {
             let entry = store.get(key).await.unwrap();
@@ -670,5 +673,55 @@ async fn speculative_reads_are_isolated_from_demand() {
             e.prefetch().shutdown().await;
             assert!(!store.contains(key), "{event}");
         }
+    }
+}
+
+/// Searches do not yet consume partial neighbourhoods. Seed an exact-key
+/// prediction so the real foreground path can either accept or reject it.
+#[tokio::test(start_paused = true)]
+async fn only_accepted_demand_promotes_a_fill() {
+    use baid_core::{CacheEntry, CacheOutcome, CacheStore, Key, LoadInfo, PutOutcome};
+    use tokio::time::advance;
+
+    for accept in [true, false] {
+        let b = Gated::new();
+        b.open();
+        let (e, store) = engine_and_store(b.clone());
+        let t = tenant();
+        let mut r = req("reader", "renewal");
+        let key = Key::derive(&t.id, &b.id(), &r.backend_query());
+        let entry = CacheEntry::new(
+            Vec::new(),
+            LoadInfo {
+                query_entities: &[],
+                loaded_at: store.write_seq(&t.id),
+                source: b.id(),
+                ttl: Duration::from_secs(60),
+                speculative: true,
+            },
+            server::engine::clock_now(),
+        );
+        assert_eq!(store.put(key, entry).await, PutOutcome::Stored);
+        advance(Duration::from_secs(1)).await;
+        if !accept {
+            r.max_staleness = Some(Duration::ZERO);
+        }
+        let answer = e.recall(&t, r.clone()).await.unwrap();
+        assert_eq!(
+            answer.outcome,
+            if accept {
+                CacheOutcome::Hit
+            } else {
+                CacheOutcome::Miss
+            }
+        );
+        r.max_staleness = None;
+        e.recall(&t, r).await.unwrap();
+        let stats = store.prefetch_stats();
+        assert_eq!((stats.filled, stats.pending()), (1, 0));
+        assert_eq!(
+            (stats.used, stats.wasted),
+            (u64::from(accept), u64::from(!accept))
+        );
     }
 }

@@ -65,6 +65,11 @@ jobs:
           cargo test --locked -p exec --test prefetch -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/prefetch.log"
           lean --run crates/exec/tests/lean/Prefetch.lean "$RUNNER_TEMP/prefetch.log"
           lean --run crates/exec/tests/lean/Budget.lean "$RUNNER_TEMP/prefetch.log"
+      - name: Check speculative cache outcomes against Lean
+        shell: bash
+        run: |
+          cargo test --locked -p cache --lib prefetch_lifecycle_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/outcomes.log"
+          lean --run crates/cache/tests/lean/Outcomes.lean "$RUNNER_TEMP/outcomes.log"
       - run: cargo test --workspace
 
   engine-invariants:

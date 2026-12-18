@@ -19,7 +19,7 @@
 //! Removing in the put's second check may also drop a fresher entry that another loader
 //! put for the same key in between. That costs a miss, never a wrong answer.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,7 +29,7 @@ use baid_core::{
 use dashmap::DashMap;
 
 use crate::clock::{Clock, SystemClock};
-use crate::tier::{Tier, TierConfig, TierStats};
+use crate::tier::{PrefetchStats, Tier, TierConfig, TierStats};
 use crate::versions::WriteLog;
 
 /// Test-only hook run between the first staleness check and the insert.
@@ -40,6 +40,7 @@ type Hook = Arc<dyn Fn(&RamStore) + Send + Sync>;
 pub struct RamStore {
     tiers: DashMap<TenantId, Arc<Tier>>,
     writes: WriteLog,
+    totals: Arc<Mutex<PrefetchStats>>,
     clock: Arc<dyn Clock>,
     #[cfg(test)]
     before_insert: std::sync::Mutex<Option<Hook>>,
@@ -51,6 +52,7 @@ impl RamStore {
         RamStore {
             tiers: DashMap::new(),
             writes: WriteLog::new(),
+            totals: Arc::default(),
             clock,
             #[cfg(test)]
             before_insert: std::sync::Mutex::new(None),
@@ -69,7 +71,8 @@ impl RamStore {
 
     /// Creates (or replaces, dropping its entries) the tier for `tenant`.
     pub fn add_tenant(&self, tenant: TenantId, config: TierConfig) {
-        self.tiers.insert(tenant, Arc::new(Tier::new(config)));
+        self.tiers
+            .insert(tenant, Arc::new(Tier::new(config, self.totals.clone())));
     }
 
     /// Drops a tenant's tier and all its entries. Returns true if it existed.
@@ -80,6 +83,11 @@ impl RamStore {
     /// Counters for one tenant's tier.
     pub fn stats(&self, tenant: &TenantId) -> Option<TierStats> {
         self.tier(tenant).map(|t| t.stats())
+    }
+
+    /// A consistent snapshot across active and retired tiers.
+    pub fn prefetch_stats(&self) -> PrefetchStats {
+        *self.totals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The write log.
@@ -97,7 +105,7 @@ impl RamStore {
     /// differs.
     fn current(&self, key: &Key, grace: Duration) -> Option<Arc<CacheEntry>> {
         let tier = self.tier(key.tenant())?;
-        let entry = Arc::clone(tier.cache.get(key)?.value());
+        let entry = Arc::clone(&tier.cache.get(key)?.value().entry);
         if !self.is_current(key.tenant(), &entry) {
             // Written since it was loaded: never serve it, and free the space.
             let _shared = tier
@@ -140,7 +148,7 @@ impl RamStore {
         self.run_hook();
 
         let (_exclusive, _shared);
-        if let Some(expected) = served {
+        let previous = if let Some(expected) = served {
             _exclusive = tier
                 .mutations
                 .write()
@@ -148,20 +156,26 @@ impl RamStore {
             let Some(current) = tier.cache.get(&key) else {
                 return PutOutcome::StaleVersion;
             };
-            if !Arc::ptr_eq(current.value(), expected) {
+            if !Arc::ptr_eq(&current.value().entry, expected) {
                 return PutOutcome::StaleVersion;
             }
+            Some(current)
         } else {
             _shared = tier
                 .mutations
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-        }
-        tier.insert(key.clone(), Arc::clone(&entry));
+            None
+        };
+        let inserted = tier.insert(key.clone(), Arc::clone(&entry));
 
         if !self.is_current(&tenant, &entry) {
             tier.cache.remove(&key);
             return PutOutcome::StaleVersion;
+        }
+        inserted.value().admit();
+        if let Some(old) = previous {
+            old.value().promote();
         }
         PutOutcome::Stored
     }
@@ -396,7 +410,7 @@ mod tests {
             block_on(f.store.get_stale(k, Duration::from_secs(grace)))
                 .map(|e| e.items[0].text.to_string())
         };
-        block_on(f.store.put(k.clone(), f.entry("acme", "x", "hello", false)));
+        block_on(f.store.put(k.clone(), f.entry("acme", "x", "hello", true)));
         assert_eq!(stale(&k, 0).as_deref(), Some("hello"), "fresh is fine");
         f.clock.advance(Duration::from_secs(60)); // ttl reached
         assert_eq!(f.text(&k), None, "get refuses it");
@@ -405,6 +419,7 @@ mod tests {
         f.clock.advance(Duration::from_secs(30));
         assert_eq!(stale(&k, 30), None, "the window is exclusive at its end");
         assert!(f.store.contains(&k), "expired entries are left for LRU");
+        assert_eq!(f.store.prefetch_stats().pending(), 1);
     }
 
     /// Stale-if-error relaxes only the TTL: an entry a write invalidated is never served,
@@ -474,8 +489,9 @@ mod tests {
             s.mark_written(&t("acme"), &[e("x")]);
             s.remove(&k2); // key not inserted yet: the writer's evict finds nothing
         })));
-        let out = block_on(f.store.put(k.clone(), f.entry("acme", "x", "old", false)));
+        let out = block_on(f.store.put(k.clone(), f.entry("acme", "x", "old", true)));
         f.store.set_hook(None);
+        assert_eq!(f.store.prefetch_stats(), PrefetchStats::default());
         assert_eq!(out, PutOutcome::StaleVersion);
         assert!(!f.store.contains(&k), "pre-write data must not survive");
     }
@@ -544,6 +560,89 @@ mod tests {
                 .count()
         });
         assert_eq!(winners, 1);
+        assert_eq!(
+            f.store.prefetch_stats(),
+            PrefetchStats {
+                filled: 1,
+                used: 1,
+                wasted: 0
+            }
+        );
+    }
+
+    /// Enumerate every four-step history of a single key. Lean computes its own
+    /// expected counters from the base-five history index.
+    #[test]
+    fn prefetch_lifecycle_trace() {
+        println!();
+        for trace in 0..625 {
+            let f = fixture(&["acme"], 1 << 20);
+            let k = key("acme", "x");
+            let mut ops = trace;
+            for step in 0..4 {
+                match ops % 5 {
+                    op @ (0 | 1) => {
+                        let entry = f.entry("acme", "x", "value", op == 0);
+                        assert_eq!(block_on(f.store.put(k.clone(), entry)), PutOutcome::Stored);
+                    }
+                    2 => {
+                        if let Some(hit) = block_on(f.store.get(&k)) {
+                            f.store.promote(&k, &hit);
+                        }
+                    }
+                    3 => {
+                        f.store.remove(&k);
+                    }
+                    _ => {
+                        block_on(f.store.flush(FlushScope::All));
+                    }
+                }
+                ops /= 5;
+                let s = f.store.prefetch_stats();
+                assert_eq!(
+                    s.wasted,
+                    f.store.stats(&t("acme")).unwrap().speculative_wasted
+                );
+                println!(
+                    "FILL {trace} {step} {} {} {} {}",
+                    s.filled,
+                    s.used,
+                    s.wasted,
+                    s.pending()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retiring_a_tier_accounts_for_outstanding_fills_once() {
+        let f = fixture(&["acme", "beta"], 1 << 20);
+        let put = |tenant: &str| {
+            let entry = f.entry(tenant, "x", "guess", true);
+            assert_eq!(
+                block_on(f.store.put(key(tenant, "x"), entry)),
+                PutOutcome::Stored
+            );
+        };
+        put("acme");
+        put("beta");
+        let old = block_on(f.store.get(&key("acme", "x"))).unwrap();
+        f.store
+            .add_tenant(t("acme"), TierConfig::with_capacity(2 << 20));
+        assert_eq!(f.store.prefetch_stats().wasted, 1);
+        put("acme");
+        assert!(!f.store.promote(&key("acme", "x"), &old));
+        assert!(f.store.remove_tenant(&t("beta")));
+        assert_eq!(
+            f.store.prefetch_stats(),
+            PrefetchStats {
+                filled: 3,
+                used: 0,
+                wasted: 2
+            }
+        );
+        block_on(f.store.flush(FlushScope::All));
+        assert_eq!(f.store.prefetch_stats().wasted, 3);
     }
 
     #[test]
@@ -572,6 +671,7 @@ mod tests {
         assert!(spec_left < 3, "a speculative entry made room");
         let s = f.store.stats(&t("acme")).unwrap();
         assert_eq!(s.speculative_wasted, (3 - spec_left) as u64);
+        assert_eq!(f.store.prefetch_stats().wasted, s.speculative_wasted);
         assert!(s.usage_bytes <= s.capacity_bytes);
     }
 
@@ -620,7 +720,7 @@ mod tests {
             let tier = f.store.tier(&t("acme")).unwrap();
             if let Some(raw) = tier.cache.get(&k) {
                 assert!(
-                    f.store.is_current(&t("acme"), raw.value()),
+                    f.store.is_current(&t("acme"), &raw.value().entry),
                     "round {round}: stale entry survived a write"
                 );
             }

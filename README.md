@@ -358,6 +358,17 @@ The admin `/metrics` endpoint exposes `baid_prefetch_in_flight` and
 Ordinary searches cannot use partial neighbourhood hits yet (T31). Enabling execution
 can add backend traffic.
 
+The admin scrape counts each accepted speculative RAM fill once in
+`baid_prefetch_fills_total`. Its first successful promotion by a demand read increments
+`baid_prefetch_used_total`. A replacement, eviction, flush or tenant removal before
+promotion increments `baid_prefetch_wasted_total`. A delayed hit cannot promote a
+replacement. Entries still awaiting either outcome appear in `baid_prefetch_pending`,
+including expired entries retained for stale fallback.
+
+`baid_prefetch_precision_ratio` is used divided by fills. `baid_prefetch_waste_ratio`
+is wasted divided by fills. Both start at zero and include pending fills in the
+denominator. These totals survive tenant reloads and reset on process restart.
+
 Each tenant starts with one second of credit, rounded up to a whole call and capped
 at `max_concurrent`. A speculative read spends one token when it starts and gets one
 adapter attempt. Cache skips cost nothing. Across tenants, at most 64 speculative tasks
