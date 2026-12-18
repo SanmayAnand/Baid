@@ -1,6 +1,7 @@
-//! The Grafana dashboards in `deploy/grafana/dashboards/` (T35) against a real `/metrics`
-//! scrape: every metric a query names is exported, `rate` and `increase` only take
-//! counters, every label a query groups by is on the metric, and ids are unique.
+//! The Grafana dashboards in `deploy/grafana/dashboards/` (T35) and the alert rules in
+//! `deploy/prometheus/alerts.yml` against a real `/metrics` scrape: every metric a query
+//! names is exported, `rate` and `increase` only take counters, every label a query groups
+//! by or matches on is on the metric, and dashboard ids are unique.
 
 #![allow(clippy::unwrap_used)] // test file
 
@@ -69,6 +70,45 @@ fn metrics_in(expr: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// The label names `name{...}` matches on in a query.
+fn matched_labels(expr: &str, name: &str) -> Vec<String> {
+    expr.split(&format!("{name}{{"))
+        .skip(1)
+        .flat_map(|s| s.split('}').next().unwrap().split(','))
+        .map(|m| m.split(['=', '!', '~']).next().unwrap().trim().to_owned())
+        .filter(|l| !l.is_empty() && l != "job")
+        .collect()
+}
+
+/// Every check on one query: each `baid_*` metric is exported, `rate` and `increase` take
+/// only counters, and every label it groups by or matches on is on the metric.
+fn check(
+    place: &str,
+    expr: &str,
+    metrics: &HashMap<String, (String, HashSet<String>)>,
+    problems: &mut Vec<String>,
+) {
+    for (name, rated) in metrics_in(expr) {
+        let Some((kind, labels)) = metrics.get(&name) else {
+            problems.push(format!("{place}: {name} is not exported"));
+            continue;
+        };
+        if rated != (kind == "counter") {
+            problems.push(format!(
+                "{place}: {name} is a {kind}; rate/increase only for counters"
+            ));
+        }
+        for l in grouped_by(expr)
+            .into_iter()
+            .chain(matched_labels(expr, &name))
+        {
+            if !labels.contains(&l) {
+                problems.push(format!("{place}: {name} has no label {l}"));
+            }
+        }
+    }
+}
+
 /// The labels of every `by (...)` in a query.
 fn grouped_by(expr: &str) -> Vec<String> {
     expr.split("by (")
@@ -115,30 +155,33 @@ async fn every_dashboard_query_matches_what_baid_exports() {
             );
             for t in p["targets"].as_array().unwrap() {
                 let expr = t["expr"].as_str().unwrap();
-                let names = metrics_in(expr);
                 assert!(
-                    !names.is_empty(),
+                    !metrics_in(expr).is_empty(),
                     "{file} / {title}: no baid_ metric in `{expr}`"
                 );
-                for (name, rated) in names {
-                    let Some((kind, labels)) = metrics.get(&name) else {
-                        problems.push(format!("{file} / {title}: {name} is not exported"));
-                        continue;
-                    };
-                    if rated != (kind == "counter") {
-                        problems.push(format!(
-                            "{file} / {title}: {name} is a {kind}; rate/increase only for counters"
-                        ));
-                    }
-                    for l in grouped_by(expr) {
-                        if !labels.contains(&l) {
-                            problems.push(format!("{file} / {title}: {name} has no label {l}"));
-                        }
-                    }
-                }
+                check(&format!("{file} / {title}"), expr, &metrics, &mut problems);
             }
         }
     }
+
+    // The alert rules shipped next to the Prometheus config, read the same way.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/prometheus/alerts.yml");
+    let rules: serde_json::Value =
+        serde_norway::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut alerts = 0;
+    for group in rules["groups"].as_array().unwrap() {
+        for rule in group["rules"].as_array().unwrap() {
+            let name = rule["alert"].as_str().unwrap();
+            check(
+                &format!("alerts.yml / {name}"),
+                rule["expr"].as_str().unwrap(),
+                &metrics,
+                &mut problems,
+            );
+            alerts += 1;
+        }
+    }
+    assert!(alerts >= 5, "the alert rules were read");
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -154,6 +197,13 @@ fn the_checks_catch_mistakes() {
     assert_eq!(
         metrics_in("rate(baid_s3_gets_saved_total[1m])"),
         [("baid_s3_gets_saved_total".to_owned(), true)]
+    );
+    assert_eq!(
+        matched_labels(
+            "rate(baid_r{job=\"baid\",outcome=\"error\"}[5m]) / rate(baid_r[5m])",
+            "baid_r"
+        ),
+        ["outcome"]
     );
     assert_eq!(
         grouped_by("sum by (source, ending) (x)"),
