@@ -116,8 +116,9 @@ pub trait CacheStore: Send + Sync + 'static {
     /// which case nothing is stored and [`PutOutcome::StaleVersion`] is returned.
     async fn put(&self, key: Key, entry: CacheEntry) -> PutOutcome;
 
-    /// Marks a speculative entry as used (first hit). Returns true if it was speculative.
-    fn promote(&self, key: &Key) -> bool;
+    /// Promotes the speculative entry returned by a demand read. Returns true only if
+    /// `served` was still the same resident instance and this call promoted it first.
+    fn promote(&self, key: &Key, served: &Arc<CacheEntry>) -> bool;
 
     /// Removes one key. Returns true if it was present.
     fn remove(&self, key: &Key) -> bool;

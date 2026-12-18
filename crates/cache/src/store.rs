@@ -19,7 +19,7 @@
 //! Removing in the put's second check may also drop a fresher entry that another loader
 //! put for the same key in between. That costs a miss, never a wrong answer.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -100,6 +100,10 @@ impl RamStore {
         let entry = Arc::clone(tier.cache.get(key)?.value());
         if !self.is_current(key.tenant(), &entry) {
             // Written since it was loaded: never serve it, and free the space.
+            let _shared = tier
+                .mutations
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             tier.cache.remove(key);
             return None;
         }
@@ -116,7 +120,12 @@ impl RamStore {
     }
 
     /// The single insert path, used by `put` and `promote`. See the module docs.
-    fn guarded_insert(&self, key: Key, entry: Arc<CacheEntry>) -> PutOutcome {
+    fn guarded_insert(
+        &self,
+        key: Key,
+        entry: Arc<CacheEntry>,
+        served: Option<&Arc<CacheEntry>>,
+    ) -> PutOutcome {
         let tenant = key.tenant().clone();
         let Some(tier) = self.tier(&tenant) else {
             return PutOutcome::UnknownTenant;
@@ -130,6 +139,24 @@ impl RamStore {
         #[cfg(test)]
         self.run_hook();
 
+        let (_exclusive, _shared);
+        if let Some(expected) = served {
+            _exclusive = tier
+                .mutations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(current) = tier.cache.get(&key) else {
+                return PutOutcome::StaleVersion;
+            };
+            if !Arc::ptr_eq(current.value(), expected) {
+                return PutOutcome::StaleVersion;
+            }
+        } else {
+            _shared = tier
+                .mutations
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         tier.insert(key.clone(), Arc::clone(&entry));
 
         if !self.is_current(&tenant, &entry) {
@@ -180,33 +207,31 @@ impl CacheStore for RamStore {
     }
 
     async fn put(&self, key: Key, entry: CacheEntry) -> PutOutcome {
-        self.guarded_insert(key, Arc::new(entry))
+        self.guarded_insert(key, Arc::new(entry), None)
     }
 
-    fn promote(&self, key: &Key) -> bool {
-        let Some(tier) = self.tier(key.tenant()) else {
-            return false;
-        };
-        let Some(current) = tier.cache.get(key) else {
-            return false;
-        };
-        if !current.value().speculative {
-            return false;
-        }
-        let promoted = Arc::new(current.value().promoted());
-        drop(current);
-        // Through the guarded path: if a write invalidated the entry since it was loaded,
-        // the promotion is refused instead of resurrecting it.
-        self.guarded_insert(key.clone(), promoted) == PutOutcome::Stored
+    fn promote(&self, key: &Key, served: &Arc<CacheEntry>) -> bool {
+        served.speculative
+            && self.guarded_insert(key.clone(), Arc::new(served.promoted()), Some(served))
+                == PutOutcome::Stored
     }
 
     fn remove(&self, key: &Key) -> bool {
-        self.tier(key.tenant())
-            .is_some_and(|t| t.cache.remove(key).is_some())
+        self.tier(key.tenant()).is_some_and(|tier| {
+            let _shared = tier
+                .mutations
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            tier.cache.remove(key).is_some()
+        })
     }
 
     async fn flush(&self, scope: FlushScope) -> usize {
         let clear = |tier: &Tier| {
+            let _exclusive = tier
+                .mutations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             let n = tier.stats().entries;
             tier.cache.clear();
             usize::try_from(n).unwrap_or(usize::MAX)
@@ -460,12 +485,13 @@ mod tests {
         let f = fixture(&["acme"], 1 << 20);
         let k = key("acme", "x");
         block_on(f.store.put(k.clone(), f.entry("acme", "x", "guess", true)));
-        assert!(block_on(f.store.get(&k)).unwrap().speculative);
-        assert!(f.store.promote(&k));
+        let served = block_on(f.store.get(&k)).unwrap();
+        assert!(served.speculative);
+        assert!(f.store.promote(&k, &served));
         let got = block_on(f.store.get(&k)).unwrap();
         assert!(!got.speculative);
         assert_eq!(got.priority, Priority::Normal);
-        assert!(!f.store.promote(&k), "already promoted");
+        assert!(!f.store.promote(&k, &served), "already promoted");
         let s = f.store.stats(&t("acme")).unwrap();
         assert_eq!((s.speculative_wasted, s.entries), (0, 1));
     }
@@ -475,8 +501,49 @@ mod tests {
         let f = fixture(&["acme"], 1 << 20);
         let k = key("acme", "x");
         block_on(f.store.put(k.clone(), f.entry("acme", "x", "guess", true)));
+        let served = block_on(f.store.get(&k)).unwrap();
         f.store.mark_written(&t("acme"), &[e("x")]);
-        assert!(!f.store.promote(&k));
+        assert!(!f.store.promote(&k, &served));
+    }
+
+    #[test]
+    fn delayed_hit_cannot_promote_a_same_version_replacement() {
+        let f = fixture(&["acme"], 1 << 20);
+        let k = key("acme", "x");
+        let fill = || block_on(f.store.put(k.clone(), f.entry("acme", "x", "guess", true)));
+        assert_eq!(fill(), PutOutcome::Stored);
+        let old = block_on(f.store.get(&k)).unwrap();
+        assert_eq!(fill(), PutOutcome::Stored);
+        let replacement = block_on(f.store.get(&k)).unwrap();
+        assert!(!f.store.promote(&k, &old));
+        assert!(Arc::ptr_eq(
+            &block_on(f.store.get(&k)).unwrap(),
+            &replacement
+        ));
+        assert!(f.store.promote(&k, &replacement));
+    }
+
+    #[test]
+    fn racing_hits_have_one_promotion_winner() {
+        let f = fixture(&["acme"], 1 << 20);
+        let k = key("acme", "x");
+        block_on(f.store.put(k.clone(), f.entry("acme", "x", "guess", true)));
+        let served = block_on(f.store.get(&k)).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|scope| {
+            let hits: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        f.store.promote(&k, &served)
+                    })
+                })
+                .collect();
+            hits.into_iter()
+                .filter_map(|hit| hit.join().unwrap().then_some(()))
+                .count()
+        });
+        assert_eq!(winners, 1);
     }
 
     #[test]
