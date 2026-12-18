@@ -1,0 +1,78 @@
+name: Nightly
+
+# Deeper and wider than ci.yml, once a day (T37): the staleness and isolation properties
+# with many more cases, the workspace on the minimum supported Rust and on beta, advisories
+# published since the last change, and the adapters against live Neo4j and S3. GitHub emails
+# a failed scheduled run to whoever last changed the schedule. Run it by hand from the
+# Actions tab, with any number of cases. A pull request that changes this file runs it once.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: Cases per property test
+        default: "4096"
+  pull_request:
+    paths:
+      - ".github/workflows/nightly.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  properties:
+    name: properties, many cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # BAiD's own tests read BAID_PROPTEST_CASES; proptest's defaults read PROPTEST_CASES.
+      BAID_PROPTEST_CASES: ${{ inputs.cases || '4096' }}
+      PROPTEST_CASES: ${{ inputs.cases || '4096' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: No stale read, read-your-writes (staleness property, paused and real clocks)
+        run: cargo test --locked --release -p server --test staleness
+      - name: Tenant isolation in the RAM tier
+        run: cargo test --locked --release -p cache --test isolation
+      - name: Cache key properties
+        run: cargo test --locked --release -p baid-core --lib key
+
+  toolchains:
+    name: test on Rust ${{ matrix.toolchain }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The workspace's rust-version, and the next stable release.
+        toolchain: ["1.91", beta]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.toolchain }}
+      # `+toolchain` beats rust-toolchain.toml, which pins stable.
+      - run: cargo +${{ matrix.toolchain }} test --locked --workspace
+
+  advisories:
+    name: new advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
+  contract:
+    name: live adapters
+    uses: ./.github/workflows/contract.yml

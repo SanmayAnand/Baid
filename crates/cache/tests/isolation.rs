@@ -86,7 +86,10 @@ fn ids(items: &[MemoryItem]) -> Vec<String> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    // The nightly run raises the case count with BAID_PROPTEST_CASES.
+    #![proptest_config(ProptestConfig::with_cases(
+        std::env::var("BAID_PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+    ))]
 
     #[test]
     fn no_read_crosses_tenants(ops in prop::collection::vec(any_op(), 1..300)) {
