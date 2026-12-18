@@ -377,6 +377,7 @@ Track actual starts in `baid_prefetch_starts_total` and refusals in
 - [Architecture decisions](docs/adr): start with ADR-013 (direction), ADR-012 (stale writes),
   ADR-014 (how BAiD reaches your store) and ADR-003 (prefetch)
 - [Contributing](CONTRIBUTING.md): branches, pull requests, code rules
+- [Releasing](RELEASING.md): server binaries from a `vX.Y.Z` tag, and the nightly run
 - [Security](SECURITY.md): report issues privately; tenant isolation bugs are security bugs
 
 ## Licence

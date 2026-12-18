@@ -2,6 +2,7 @@ name: Adapter contract
 
 # The Backend contract and the live adapter tests, against real Neo4j and S3 (SeaweedFS).
 # The offline half of the contract (memory and in-memory S3) already runs in ci.yml.
+# nightly.yml also runs it every day, so backend and dependency drift shows up without a PR.
 
 on:
   pull_request:
@@ -13,6 +14,7 @@ on:
       - "Cargo.lock"
       - ".github/workflows/contract.yml"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
