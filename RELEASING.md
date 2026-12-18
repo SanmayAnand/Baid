@@ -19,7 +19,8 @@ release. Publishing the draft is the owner's. The Python SDK has its own tags an
    ```
 
 3. **Check the draft**: the workflow checks the tag against `Cargo.toml`, builds the five
-   targets (each binary runs `--version` before it is packed), and creates the draft
+   targets (each binary runs `--version` before it is packed; the Intel macOS one, cross-built
+   on Apple silicon, is checked with `file`), and creates the draft
    release `BAiD v0.2.0` with notes generated from the merged pull requests. Edit the notes
    (config changes and anything an operator must do first go at the top), then publish.
 

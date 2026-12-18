@@ -53,11 +53,13 @@ jobs:
       matrix:
         include:
           # The older Ubuntu links against an older glibc, so the binary runs on more systems.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: x86_64-apple-darwin, os: macos-13 }
-          - { target: aarch64-apple-darwin, os: macos-14 }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, arch: x86-64 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, arch: aarch64 }
+          # GitHub's macOS runners are Apple silicon; the Intel build is cross-compiled there
+          # and can only be checked, not run.
+          - { target: x86_64-apple-darwin, os: macos-latest, arch: x86_64, cross: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, arch: arm64 }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, arch: x86-64 }
     defaults:
       run:
         shell: bash
@@ -79,7 +81,11 @@ jobs:
           exe=baid
           [ "${{ runner.os }}" = Windows ] && exe=baid.exe
           bin="target/${{ matrix.target }}/release/$exe"
-          "$bin" --version
+          if [ "${{ matrix.cross }}" = true ]; then
+            file "$bin" | grep -q "${{ matrix.arch }}"
+          else
+            "$bin" --version
+          fi
           mkdir -p "dist/$name"
           cp "$bin" LICENSE NOTICE README.md "dist/$name/"
           cd dist
