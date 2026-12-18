@@ -200,6 +200,12 @@ sits idle during the model's thinking time. BAiD uses that:
   admin listener: `curl -X POST http://127.0.0.1:7071/flush/acme` (`/flush` for every
   tenant). Sessions and the stale-write ledger are kept, and a read already in flight cannot
   put its old result back.
+- To find out whether something writes to the store behind BAiD's back, set a tenant's
+  `freshness_sample` (say `0.01`): that share of cache hits is re-read from the store in the
+  background and compared. A result the store contradicts is evicted, counted in
+  `baid_stale_detected_total`, and logged with a suggestion to shorten the tenant's `ttl`.
+  BAiD's own writes are never counted, and the probe makes one read attempt at most four
+  at a time. Outcomes are in `baid_freshness_probes_total`.
 - While the store times out or its circuit breaker is open, BAiD may answer from an entry that
   expired up to `stale_if_error` ago (default 30 s), marked `"cache": "stale"` with `age_ms`.
   The rules above still hold.
@@ -315,6 +321,7 @@ guard = "shadow"        # stale writes: off | shadow | protect
 ttl = "5m"              # hard upper bound on cache staleness
 stale_if_error = "30s"  # serve expired entries this long while the store fails (max 120s)
 reservation_ttl = "30s" # store wrappers: an unreported reserved write expires after this (1s-10m)
+freshness_sample = 0    # share of cache hits re-read to find writes made outside BAiD (0-1, 0 = off)
 
 [tenants.prefetch]
 enabled = true          # track session gaps and propose neighbourhoods

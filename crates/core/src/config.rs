@@ -208,6 +208,10 @@ pub struct TenantConfig {
     /// first. `0` turns the history off. At most [`MAX_HISTORY_RECORDS`].
     #[serde(default = "defaults::history_max_records")]
     pub history_max_records: u32,
+    /// Share of cache hits re-read from the store in the background to find writes made
+    /// outside BAiD (T34). 0 to 1; `0`, the default, turns the freshness probe off.
+    #[serde(default)]
+    pub freshness_sample: f64,
 }
 
 /// Largest `history_max_records`.
@@ -438,6 +442,11 @@ impl Config {
                 "must be 0 to 1000000",
             );
             is.check(
+                (0.0..=1.0).contains(&t.freshness_sample),
+                format!("{p}.freshness_sample"),
+                "must be between 0 and 1",
+            );
+            is.check(
                 t.ram_bytes >= ByteSize::mib(1),
                 format!("{p}.ram_bytes"),
                 "must be at least 1MiB",
@@ -666,6 +675,20 @@ adapter_url = "s3://memories"
             "tokenizer = \"cl100k_base\"\nhistory_max_records = 0",
         ));
         assert_eq!(parsed.tenants[0].history_max_records, 0);
+    }
+
+    #[test]
+    fn freshness_sample_is_off_by_default_and_a_share() {
+        let mut c = parse(EXAMPLE);
+        assert_eq!(c.tenants[0].freshness_sample, 0.0);
+        for ok in [0.0, 0.01, 1.0] {
+            c.tenants[0].freshness_sample = ok;
+            assert!(fields(&c).is_empty(), "{ok} is in range");
+        }
+        for bad in [-0.1, 1.5, f64::NAN] {
+            c.tenants[0].freshness_sample = bad;
+            assert_eq!(fields(&c), ["tenants[acme].freshness_sample"], "{bad}");
+        }
     }
 
     #[test]

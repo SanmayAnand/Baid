@@ -79,7 +79,10 @@ use crate::failopen::{fallback_pack, Component, ComponentPolicy, FailOpen, Tenan
 use crate::history::{EntityHistory, History, HistoryPath, WriteRecord};
 use crate::http::error::ApiError;
 
+mod probe;
 mod undo;
+
+pub use probe::{ProbeOutcome, Probes};
 pub use undo::{Conflict, ConflictReason, Later, Undo, UndoError, ADMIN_SESSION};
 
 /// What a recall returns.
@@ -491,6 +494,7 @@ pub struct Engine {
     idempotency: Idempotency,
     flights: SingleFlight<LoadResult>,
     prefetch: Prefetch,
+    probes: Probes,
     index: Arc<EntityIndex>,
     fo: Arc<FailOpen>,
     /// One per tenant, around a reserving check and around a read report (ADR-017).
@@ -525,6 +529,7 @@ impl Engine {
             idempotency: Idempotency::default(),
             flights: SingleFlight::new(),
             prefetch: Prefetch::default(),
+            probes: Probes::default(),
             index,
             fo: Arc::new(FailOpen::default()),
             ledger_locks: DashMap::new(),
@@ -561,6 +566,11 @@ impl Engine {
             }
         }
         failed
+    }
+
+    /// The freshness probe (T34): sampled re-reads of cache hits.
+    pub fn probes(&self) -> &Probes {
+        &self.probes
     }
 
     /// Speculative executor and its aggregate task counts.
@@ -768,6 +778,7 @@ impl Engine {
     ) -> Result<Recall, ApiError> {
         if let Some(floor) = reads {
             if let Some(e) = self.servable(key, now, req, floor).await {
+                self.maybe_probe(t, &e, &load);
                 let age = now.saturating_duration_since(e.created_at);
                 return Ok(self.packed(
                     t,
@@ -879,6 +890,20 @@ impl Engine {
     /// The cached entry for `key`, if this request may be served from it: present, valid
     /// under the write log (checked by the store), within `max_staleness`, and loaded after
     /// this session's own last write. Promotes a speculative entry on use.
+    /// Re-reads a sampled hit in the background to find writes made outside BAiD (T34).
+    fn maybe_probe(&self, t: &Tenant, served: &Arc<CacheEntry>, load: &impl Fn() -> Load) {
+        if !self.probes.sampled(&t.id, t.config.freshness_sample) {
+            return;
+        }
+        let Some(at_hit) = self
+            .fo
+            .run(Component::Cache, || self.cache.write_seq(&t.id))
+        else {
+            return;
+        };
+        self.probes.submit(load().probe(Arc::clone(served), at_hit));
+    }
+
     async fn servable(
         &self,
         key: &Key,
