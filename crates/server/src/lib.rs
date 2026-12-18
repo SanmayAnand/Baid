@@ -17,5 +17,6 @@ pub mod engine;
 pub mod failopen;
 pub mod history;
 pub mod http;
+pub mod reload;
 pub mod run;
 pub mod state;

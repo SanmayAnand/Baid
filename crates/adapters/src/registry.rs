@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use baid_core::{AdapterKind, Backend, BackendError, Config, MemoryBackend, TenantId};
+use baid_core::{
+    AdapterKind, Backend, BackendError, Config, MemoryBackend, TenantConfig, TenantId,
+};
 
 use crate::bolt::{BoltBackend, BoltConfig};
 use crate::resilient::{BreakerState, Resilient};
@@ -63,8 +65,8 @@ impl<B: Backend> BreakerProbe for Resilient<B> {
     }
 }
 
-/// Tenant → backend.
-#[derive(Default)]
+/// Tenant → backend. Cloning shares the backends (and their breakers).
+#[derive(Clone, Default)]
 pub struct Registry {
     backends: HashMap<TenantId, Arc<dyn Backend>>,
     breakers: HashMap<TenantId, Arc<dyn BreakerProbe>>,
@@ -85,60 +87,69 @@ impl Registry {
     ) -> Result<Self, BuildError> {
         let mut r = Registry::new();
         for t in &config.tenants {
-            let deadline = t.backend_timeout.get();
-            match t.adapter {
-                AdapterKind::Memory => {
-                    r.insert_resilient(
-                        t.id.clone(),
-                        Arc::new(Resilient::with_defaults(MemoryBackend::new(), deadline)),
-                    );
-                }
-                AdapterKind::Bolt => {
-                    let creds = credentials(&t.id);
-                    let bolt = BoltBackend::connect(BoltConfig {
-                        user: creds.user,
-                        password: creds.password,
-                        max_connections: 16,
-                        call_timeout: deadline,
-                        ..BoltConfig::new(t.adapter_url.clone())
-                    })
-                    .await
-                    .map_err(|source| BuildError::Invalid {
-                        tenant: t.id.clone(),
-                        source,
-                    })?;
-                    r.insert_resilient(
-                        t.id.clone(),
-                        Arc::new(Resilient::with_defaults(bolt, deadline)),
-                    );
-                }
-                AdapterKind::S3 => {
-                    let creds = credentials(&t.id);
-                    let s3 = S3Backend::connect(S3Config {
-                        url: t.adapter_url.clone(),
-                        access_key: creds.user,
-                        secret_key: creds.password,
-                        call_timeout: deadline,
-                        scan_limit: S3_SCAN_LIMIT,
-                    })
-                    .map_err(|source| BuildError::Invalid {
-                        tenant: t.id.clone(),
-                        source,
-                    })?;
-                    r.insert_resilient(
-                        t.id.clone(),
-                        Arc::new(Resilient::with_defaults(s3, deadline)),
-                    );
-                }
-                kind => {
-                    return Err(BuildError::Unsupported {
-                        tenant: t.id.clone(),
-                        kind,
-                    })
-                }
-            }
+            r.build(t, credentials(&t.id)).await?;
         }
         Ok(r)
+    }
+
+    /// Builds one tenant's backend, wrapped with retries and a circuit breaker, and sets
+    /// (or replaces) it. On error the registry is unchanged.
+    pub async fn build(&mut self, t: &TenantConfig, creds: Credentials) -> Result<(), BuildError> {
+        let deadline = t.backend_timeout.get();
+        let invalid = |source| BuildError::Invalid {
+            tenant: t.id.clone(),
+            source,
+        };
+        match t.adapter {
+            AdapterKind::Memory => {
+                self.insert_resilient(
+                    t.id.clone(),
+                    Arc::new(Resilient::with_defaults(MemoryBackend::new(), deadline)),
+                );
+            }
+            AdapterKind::Bolt => {
+                let bolt = BoltBackend::connect(BoltConfig {
+                    user: creds.user,
+                    password: creds.password,
+                    max_connections: 16,
+                    call_timeout: deadline,
+                    ..BoltConfig::new(t.adapter_url.clone())
+                })
+                .await
+                .map_err(invalid)?;
+                self.insert_resilient(
+                    t.id.clone(),
+                    Arc::new(Resilient::with_defaults(bolt, deadline)),
+                );
+            }
+            AdapterKind::S3 => {
+                let s3 = S3Backend::connect(S3Config {
+                    url: t.adapter_url.clone(),
+                    access_key: creds.user,
+                    secret_key: creds.password,
+                    call_timeout: deadline,
+                    scan_limit: S3_SCAN_LIMIT,
+                })
+                .map_err(invalid)?;
+                self.insert_resilient(
+                    t.id.clone(),
+                    Arc::new(Resilient::with_defaults(s3, deadline)),
+                );
+            }
+            kind => {
+                return Err(BuildError::Unsupported {
+                    tenant: t.id.clone(),
+                    kind,
+                })
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops a tenant's backend. Returns true if it had one.
+    pub fn remove(&mut self, tenant: &TenantId) -> bool {
+        self.breakers.remove(tenant);
+        self.backends.remove(tenant).is_some()
     }
 
     /// Sets (or replaces) a tenant's backend. It reports no breaker state.

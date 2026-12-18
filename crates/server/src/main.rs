@@ -60,6 +60,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         admin_listen: args.admin_listen,
     };
     let config = load(&cli.config, &overrides)?;
+    let reload_overrides = overrides.clone();
     let _telemetry = telemetry::init(config.telemetry.otlp_endpoint.as_deref(), false)?;
     let secrets = resolve_secrets(&config, |k| std::env::var(k).ok())?;
 
@@ -77,6 +78,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     );
 
     let state = State::build(config, secrets).await?;
+    state.set_reload_source(cli.config.clone(), reload_overrides);
     if args.execute_prefetch {
         match args.prefetch_max_in_flight {
             Some(cap) => state.engine.prefetch().enable_with_limit(cap),

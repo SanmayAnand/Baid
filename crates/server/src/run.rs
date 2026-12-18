@@ -59,7 +59,11 @@ pub async fn serve(
         state.engine.prefetch().shutdown().await;
         Ok(())
     };
-    if let Err(err) = tokio::try_join!(listeners, chores, audit, prefetch) {
+    let reloads = async {
+        reload_on_hangup(&state, &shutdown).await;
+        Ok(())
+    };
+    if let Err(err) = tokio::try_join!(listeners, chores, audit, prefetch, reloads) {
         state.engine.prefetch().shutdown().await;
         return Err(err);
     }
@@ -136,6 +140,33 @@ pub async fn housekeeping(state: AppState, shutdown: CancellationToken) {
         }
     }
 }
+
+/// Reloads the configuration on every SIGHUP until shutdown ([`AppState::reload`]). Where
+/// there is no SIGHUP (Windows), the admin listener's `POST /reload` does the same.
+#[cfg(unix)]
+async fn reload_on_hangup(state: &AppState, shutdown: &CancellationToken) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut hangup) = signal(SignalKind::hangup()) else {
+        warn!("cannot listen for SIGHUP; use POST /reload on the admin listener");
+        return;
+    };
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            got = hangup.recv() => {
+                if got.is_none() {
+                    return;
+                }
+                info!("SIGHUP: reloading the configuration");
+                // The outcome is logged either way; a refused reload changes nothing.
+                let _ = state.reload().await;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn reload_on_hangup(_: &AppState, _: &CancellationToken) {}
 
 /// Waits for Ctrl-C (or SIGTERM on Unix), then marks the service not ready and cancels
 /// `shutdown`.
