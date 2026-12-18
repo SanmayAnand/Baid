@@ -57,7 +57,7 @@ fn metrics_in(expr: &str) -> Vec<(String, bool)> {
     while let Some(i) = rest.find("baid_") {
         let name: String = rest[i..]
             .chars()
-            .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+            .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
             .collect();
         let before = &rest[..i];
         out.push((
@@ -150,6 +150,10 @@ fn the_checks_catch_mistakes() {
             ("baid_a_total".to_owned(), true),
             ("baid_b".to_owned(), false)
         ]
+    );
+    assert_eq!(
+        metrics_in("rate(baid_s3_gets_saved_total[1m])"),
+        [("baid_s3_gets_saved_total".to_owned(), true)]
     );
     assert_eq!(
         grouped_by("sum by (source, ending) (x)"),
