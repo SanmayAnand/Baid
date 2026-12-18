@@ -319,8 +319,8 @@ impl CacheStore for Pausing {
         Self::hold(&self.put);
         self.inner.put(key, entry).await
     }
-    fn promote(&self, key: &Key) -> bool {
-        self.inner.promote(key)
+    fn promote(&self, key: &Key, served: &Arc<CacheEntry>) -> bool {
+        self.inner.promote(key, served)
     }
     fn remove(&self, key: &Key) -> bool {
         self.inner.remove(key)

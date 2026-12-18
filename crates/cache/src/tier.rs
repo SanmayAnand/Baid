@@ -7,7 +7,7 @@
 //! adding until something detects hubs (see ADR-005).
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use baid_core::{CacheEntry, Key, Priority};
 use foyer::{Cache, CacheBuilder, CacheProperties, Event, EventListener, Hint, LruConfig};
@@ -93,6 +93,9 @@ fn weigh(key: &Key, entry: &Arc<CacheEntry>) -> usize {
 pub(crate) struct Tier {
     pub(crate) cache: Cache<Key, Arc<CacheEntry>>,
     pub(crate) config: TierConfig,
+    // Ordinary mutations share this lock. Promotion needs an uninterrupted compare
+    // and replace, including against eviction caused by an insert on a different key.
+    pub(crate) mutations: RwLock<()>,
     counters: Arc<Counters>,
 }
 
@@ -110,6 +113,7 @@ impl Tier {
         Tier {
             cache,
             config,
+            mutations: RwLock::new(()),
             counters,
         }
     }

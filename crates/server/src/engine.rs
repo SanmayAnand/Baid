@@ -875,6 +875,10 @@ impl Engine {
         if e.loaded_at < floor || !within_max {
             return None;
         }
+        if e.speculative {
+            self.fo
+                .run(Component::Cache, || self.cache.promote(key, &e));
+        }
         self.fo.counters().count_stale_served();
         warn!(tenant = %t.id, error = %err, age_ms = age.as_millis(), "backend failing; served a stale entry");
         Some(self.packed(
@@ -887,9 +891,6 @@ impl Engine {
         ))
     }
 
-    /// The cached entry for `key`, if this request may be served from it: present, valid
-    /// under the write log (checked by the store), within `max_staleness`, and loaded after
-    /// this session's own last write. Promotes a speculative entry on use.
     /// Re-reads a sampled hit in the background to find writes made outside BAiD (T34).
     fn maybe_probe(&self, t: &Tenant, served: &Arc<CacheEntry>, load: &impl Fn() -> Load) {
         if !self.probes.sampled(&t.id, t.config.freshness_sample) {
@@ -904,6 +905,9 @@ impl Engine {
         self.probes.submit(load().probe(Arc::clone(served), at_hit));
     }
 
+    /// The cached entry for `key`, if this request may be served from it: present, valid
+    /// under the write log (checked by the store), within `max_staleness`, and loaded after
+    /// this session's own last write. Promotes a speculative entry on use.
     async fn servable(
         &self,
         key: &Key,
@@ -920,7 +924,8 @@ impl Engine {
             return None;
         }
         if e.speculative {
-            self.fo.run(Component::Cache, || self.cache.promote(key));
+            self.fo
+                .run(Component::Cache, || self.cache.promote(key, &e));
         }
         Some(e)
     }
