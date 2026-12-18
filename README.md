@@ -196,7 +196,10 @@ sits idle during the model's thinking time. BAiD uses that:
 - A session always sees its own writes.
 - A write can *add* a result to another session's cached search (a new fact that now matches);
   other sessions see such additions within the tenant's TTL, the same bound as writes made
-  outside BAiD.
+  outside BAiD. After changing the store outside BAiD, drop a tenant's cached results on the
+  admin listener: `curl -X POST http://127.0.0.1:7071/flush/acme` (`/flush` for every
+  tenant). Sessions and the stale-write ledger are kept, and a read already in flight cannot
+  put its old result back.
 - While the store times out or its circuit breaker is open, BAiD may answer from an entry that
   expired up to `stale_if_error` ago (default 30 s), marked `"cache": "stale"` with `age_ms`.
   The rules above still hold.

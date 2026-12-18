@@ -71,7 +71,7 @@ use exec::{Prefetch, Role, SingleFlight, TaskState};
 use futures::FutureExt;
 use invalidate::EntityIndex;
 use session::{Before, Ending, ReadView, Report, ReservationId, Sessions, Source, StaleWrite};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::audit::{AuditLog, Event, Outcome, WritePath};
 use crate::auth::Tenant;
@@ -1732,9 +1732,15 @@ impl Engine {
     /// Flushes a bypassed tenant's cache and, if that succeeds, ends the bypass (G24).
     /// Returns true if the tenant is out of bypass afterwards.
     async fn leave_bypass(&self, tenant: &TenantId) -> bool {
+        self.flush_and_leave(tenant).await.is_some()
+    }
+
+    /// [`Self::leave_bypass`], with the number of entries this call flushed. `None` while
+    /// the tenant is still in bypass.
+    async fn flush_and_leave(&self, tenant: &TenantId) -> Option<usize> {
         let from = self.fo.epochs().get(tenant);
         if !TenantEpochs::is_bypass(from) {
-            return true;
+            return Some(0);
         }
         let flushed = self
             .fo
@@ -1743,12 +1749,28 @@ impl Engine {
                 self.cache.flush(FlushScope::Tenant(tenant.clone())),
             )
             .await;
-        if flushed.is_none() {
+        let Some(entries) = flushed else {
             self.fo.counters().count_bypass_flush_failure();
             warn!(tenant = %tenant, "flush failed; tenant stays in cache bypass");
-            return false;
-        }
-        self.fo.leave_bypass(tenant, from)
+            return None;
+        };
+        // Only a flush moves an odd epoch on, so a lost race still leaves the tenant out.
+        (self.fo.leave_bypass(tenant, from)
+            || !TenantEpochs::is_bypass(self.fo.epochs().get(tenant)))
+        .then_some(entries)
+    }
+
+    /// Drops a tenant's cache entries (admin `POST /flush`). The tenant passes through
+    /// cache bypass (G24) to do it, so a load that started before the flush cannot put
+    /// its result back afterwards. Returns the entries dropped, or `None` if the flush
+    /// failed: the tenant then stays in bypass, correct but slower, and housekeeping
+    /// retries.
+    pub async fn flush(&self, tenant: &TenantId) -> Option<usize> {
+        self.fo.begin_flush(tenant);
+        let entries = self.flush_and_leave(tenant).await?;
+        self.fo.counters().count_admin_flush(entries);
+        info!(tenant = %tenant, entries, "cache flushed");
+        Some(entries)
     }
 
     /// Retries the flush for every tenant in cache bypass. Returns how many are still in

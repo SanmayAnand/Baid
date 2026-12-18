@@ -682,6 +682,122 @@ async fn a_bypass_cycle_inside_the_put_is_caught_after_it() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Admin flush (T34)
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_admin_flush_drops_the_tenants_entries() {
+    let r = rig();
+    r.cached_v1().await;
+    assert_eq!(r.engine.flush(&acme()).await, Some(1));
+    assert_eq!(r.epoch(), 2, "through bypass and out again");
+    assert_eq!(r.counters().admin_flushes(), 1);
+    assert_eq!(r.counters().flushed_entries(), 1);
+    assert_eq!(
+        r.counters().bypass_entered(),
+        0,
+        "not a failed write record"
+    );
+    assert_eq!(
+        r.recall("s", "acme").await.unwrap().outcome,
+        CacheOutcome::Miss
+    );
+    assert_eq!(
+        r.recall("s", "acme").await.unwrap().outcome,
+        CacheOutcome::Hit
+    );
+}
+
+/// The store changed outside BAiD while a load was reading it. That load must not put its
+/// old result back after the flush the operator ran for the change.
+#[tokio::test]
+async fn a_load_from_before_an_admin_flush_cannot_store_its_result() {
+    let r = rig();
+    r.backend.inner.seed(&acme(), "acme v1", &["acme"]);
+    let gate = r.backend.hold();
+    let (first, ()) = tokio::join!(r.recall("s", "acme"), async {
+        settle().await; // the load has read v1 and is waiting
+        r.backend.inner.write_now(&acme(), &fact("acme v2", "acme"));
+        assert_eq!(r.engine.flush(&acme()).await, Some(0));
+        gate.notify_one();
+    });
+    assert_eq!(texts(&first.unwrap()), ["acme v1"]);
+    let next = r.recall("s", "acme").await.unwrap();
+    assert_eq!(
+        next.outcome,
+        CacheOutcome::Miss,
+        "the old result was not cached"
+    );
+    assert_eq!(texts(&next), ["acme v1", "acme v2"]);
+}
+
+#[tokio::test]
+async fn admin_flush_over_http() {
+    let r = rig();
+    let store = r.store.clone();
+    let (st, backend, _) = state(r);
+    backend.inner.seed(&acme(), "acme v1", &["acme"]);
+    let recall = json!({ "session_id": "s", "query": "acme" });
+    send(
+        public_router(st.clone()),
+        "POST",
+        "/v1/recall",
+        Some(recall.clone()),
+    )
+    .await;
+
+    let (s, body) = send(admin_router(st.clone()), "POST", "/flush/nope", None).await;
+    assert_eq!(
+        (s, &body["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found"))
+    );
+
+    // A failing flush answers 503 and leaves the tenant correct but uncached.
+    store.on.flush.store(true, Ordering::SeqCst);
+    let (s, body) = send(admin_router(st.clone()), "POST", "/flush", None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "unavailable");
+    assert_eq!(body["error"]["retryable"], true);
+    assert!(body["error"]["message"].as_str().unwrap().contains("acme"));
+    assert_eq!(
+        st.engine.degraded().tenants,
+        [(acme(), vec![DegradedReason::CacheBypass])]
+    );
+    let (_, body) = send(
+        public_router(st.clone()),
+        "POST",
+        "/v1/recall",
+        Some(recall),
+    )
+    .await;
+    assert_eq!(body["cache"], "miss");
+
+    store.on.flush.store(false, Ordering::SeqCst);
+    let (s, body) = send(admin_router(st.clone()), "POST", "/flush/acme", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({ "tenants": [{ "tenant": "acme", "entries": 1 }], "entries": 1 }),
+        "the entry cached before the failed flush goes now"
+    );
+    assert!(
+        st.engine.degraded().is_empty(),
+        "the flush ended the bypass"
+    );
+
+    let (s, body) = send(admin_router(st.clone()), "POST", "/flush", None).await;
+    assert_eq!((s, &body["entries"]), (StatusCode::OK, &json!(0)));
+    let resp = admin_router(st.clone())
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let text =
+        String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert!(text.contains("baid_cache_flushes_total 2\n"), "{text}");
+    assert!(text.contains("baid_cache_bypass_flush_failures_total 1\n"));
+}
+
+// ---------------------------------------------------------------------------------------
 // G23: stale-if-error
 // ---------------------------------------------------------------------------------------
 

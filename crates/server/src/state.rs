@@ -123,6 +123,11 @@ impl State {
         self.tenants.get(id).cloned()
     }
 
+    /// Every configured tenant, in no particular order.
+    pub fn tenant_ids(&self) -> Vec<TenantId> {
+        self.tenants.keys().cloned().collect()
+    }
+
     /// False once shutdown has begun, so load balancers stop sending traffic.
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
