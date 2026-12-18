@@ -132,6 +132,11 @@ async fn metrics_count_stale_writes_made_through_the_api() {
 
     let (_, _, text) = get(&admin, "/metrics").await;
     assert_eq!(value(&text, "baid_neighbour_candidates_total"), 1);
+    assert_eq!(value(&text, "baid_prefetch_in_flight"), 0);
+    assert_eq!(
+        value(&text, r#"baid_prefetch_tasks_total{state="stored"}"#),
+        0
+    );
     assert_eq!(value(&text, "baid_stale_writes_total"), 1, "{text}");
     assert_eq!(value(&text, "baid_stale_writes_refused_total"), 1, "{text}");
     assert_eq!(value(&text, "baid_unchecked_writes_total"), 1, "{text}");

@@ -54,7 +54,15 @@ pub async fn serve(
         }
         Ok(())
     };
-    tokio::try_join!(listeners, chores, audit)?;
+    let prefetch = async {
+        shutdown.cancelled().await;
+        state.engine.prefetch().shutdown().await;
+        Ok(())
+    };
+    if let Err(err) = tokio::try_join!(listeners, chores, audit, prefetch) {
+        state.engine.prefetch().shutdown().await;
+        return Err(err);
+    }
     Ok(())
 }
 
