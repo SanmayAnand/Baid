@@ -438,3 +438,22 @@ async fn protect_mode_refuses_a_write_based_on_a_changed_entity_over_http() {
     assert_eq!(e["stale_reads"][0]["by"], "planner", "{v}");
     assert_eq!(e["stale_writes"], json!([]), "{v}");
 }
+
+#[tokio::test]
+async fn a_cache_hit_repacks_the_original_facts_for_the_exact_budget() {
+    let app = app().await;
+    let text = " cat".repeat(65);
+    remember(&app, ACME, "writer", &text, &["shelter"]).await;
+    for (budget, outcome, tokens) in [(64, "miss", 0), (65, "hit", 65), (64, "hit", 0)] {
+        let body = json!({"session_id":"reader", "query":"cat", "token_budget":budget});
+        let (s, v) = send(&app, "POST", "/v1/recall", Some(ACME), &body.to_string()).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["cache"], outcome);
+        assert_eq!(v["tokens"], tokens);
+        assert_eq!(v["dropped"], u32::from(tokens == 0));
+        if tokens != 0 {
+            assert_eq!(v["items"][0]["tokens"], tokens);
+            assert_eq!(v["items"][0]["text"], text);
+        }
+    }
+}

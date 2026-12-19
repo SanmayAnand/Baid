@@ -49,6 +49,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-lean
+      - name: Check ranked packing and budget accounting with Lean
+        shell: bash
+        run: |
+          cargo test --locked -p pack --test ranking -- --nocapture --test-threads=1 > "$RUNNER_TEMP/packing.log" || { tail -25 "$RUNNER_TEMP/packing.log"; exit 1; }
+          lean --run crates/pack/tests/lean/Ranking.lean "$RUNNER_TEMP/packing.log"
       - name: Check coalesced S3 read batches with Lean
         shell: bash
         run: |

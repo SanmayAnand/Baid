@@ -101,7 +101,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [~] **T28** Replay mode `prefetch` and Lean checks implemented (#150). Target a 50% cut in median task memory wait against `off` across all four profiles.
 
 ### Phase 5: packing and prediction (track A)
-- [ ] **T29** Packer: dedupe, rank, trim, stable order, tiktoken counts.
+- [~] **T29** Ranked whole-item packing, stable score ties, conservative deduplication and shared `cl100k_base` counts (#163, #164). Lean checks 256 cases. The G33 baseline refresh is tracked under #163.
 - [ ] **T30** Transition and popularity predictors, and the ensemble.
 - [ ] **T31** Partial hits through neighbourhood entries.
 

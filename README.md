@@ -40,9 +40,7 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 > 36 MiB per tenant at its default cap
 > ([measurements](docs/demo-neo4j.md#what-the-guard-costs)).
 >
-> Next: "why" and "undo" (ADR-020: a write history, why per entity, undo on the admin
-> listener), then prefetch budgets and ranked packing. See the
-> [build plan](docs/guard-build-plan.md).
+> See the [build plan](docs/guard-build-plan.md) for acceleration measurements and next steps.
 
 ## Memory safety
 
@@ -211,8 +209,13 @@ sits idle during the model's thinking time. BAiD uses that:
 
 - **Hits are memory lookups (today).** Repeated and shared questions are answered from a RAM
   cache, with one backend call shared by concurrent misses on the same question.
-- **Packing (today, basic).** Results are trimmed to the request's `token_budget`. Ranking,
-  near-duplicate removal and exact token counts are planned.
+- **Packing.** Higher relevance comes first. Ties keep backend order. BAiD drops duplicate
+  IDs and whitespace variants with the same source, timestamp and entity set. Oversized
+  facts are skipped whole so a shorter one can still fit. Each recall repacks the raw
+  result for its own `token_budget`, including on a cache hit. With the T29 shared counter
+  (#164), `cl100k_base` counts each item's plain text without chat framing. If packing
+  fails, the fallback charges one token per UTF-8 byte as a conservative upper bound.
+  The admin scrape includes `baid_packed_tokens_total` and `baid_packed_dropped_total`.
 - **Prefetch (planned).** While the agent thinks, BAiD predicts its next recalls and loads
   them, within a fixed per-tenant budget, so the next recall is a hit (ADR-003).
 
@@ -269,7 +272,7 @@ crates/
   invalidate/   entity → key index; evicts on writes
   adapters/     Bolt (Neo4j), S3, in-memory; retries, timeouts, circuit breaker
   exec/         single-flight loads and cancellable speculative reads
-  pack/         trim to a token budget (ranking and dedupe planned)
+  pack/         rank, deduplicate and fit whole facts to a token budget
   predict/      query classes and one-hop neighbourhood proposals
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)

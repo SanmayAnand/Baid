@@ -1,7 +1,4 @@
 //! Context packing: fit recalled items into the agent's token budget.
-//!
-//! So far: [`TruncatingPacker`], which keeps backend order. Ranking, near-duplicate
-//! removal and exact tiktoken counts come with plan T29.
 
 use std::collections::HashSet;
 
@@ -11,35 +8,63 @@ use baid_core::{MemoryItem, PackedContext, Packer, TokenBudget};
 /// harness counts exactly as the packer does (G33).
 pub use baid_core::estimate_tokens;
 
-/// Keeps items in the order given, drops repeated ids, and skips any item that would push
-/// the total past the budget (smaller later items may still fit).
+/// Prefer higher finite relevance, preserving backend order within a tie.
+/// Keep whole facts. Never truncate a qualification or negation to fit.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct TruncatingPacker;
+pub struct RankedPacker;
 
-impl Packer for TruncatingPacker {
+/// Original public constructor, retained for existing engine clients.
+pub use RankedPacker as TruncatingPacker;
+
+impl Packer for RankedPacker {
     fn pack(&self, items: &[MemoryItem], budget: TokenBudget) -> PackedContext {
-        let limit = budget.get();
-        let mut seen = HashSet::new();
-        let mut out = PackedContext::default();
-        for item in items {
-            if !seen.insert(&item.id) {
-                out.dropped += 1;
-                continue;
-            }
-            let tokens = if item.tokens > 0 {
-                item.tokens
+        let score = |item: &MemoryItem| {
+            if item.score.is_finite() {
+                item.score
             } else {
-                estimate_tokens(&item.text)
-            };
-            if out.tokens.saturating_add(tokens) > limit {
-                out.dropped += 1;
+                f32::NEG_INFINITY
+            }
+        };
+        let mut ranked: Vec<_> = items.iter().collect();
+        ranked.sort_by(|a, b| {
+            score(b)
+                .partial_cmp(&score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut ids = HashSet::new();
+        let mut facts = HashSet::new();
+        let mut out = PackedContext::default();
+        for item in ranked {
+            if out.tokens == budget.get() {
+                break;
+            }
+            let id = (&item.source, &item.id);
+            if ids.contains(&id) {
                 continue;
             }
+            // A stored count may come from a different encoding. Recount the
+            // actual text and never mutate the shared backend/cache response.
+            let tokens = estimate_tokens(&item.text);
+            if tokens > budget.get() - out.tokens {
+                continue;
+            }
+            // Collapse whitespace only. Case, numbers, punctuation, attribution,
+            // entity set and the time a fact was true can all change its meaning.
+            let mut entities: Vec<_> = item.entities.iter().collect();
+            entities.sort_unstable();
+            entities.dedup();
+            let words: Vec<_> = item.text.split_whitespace().collect();
+            if words.is_empty() || !facts.insert((&item.source, item.as_of, entities, words)) {
+                continue;
+            }
+            ids.insert(id);
             out.tokens += tokens;
             let mut kept = item.clone();
             kept.tokens = tokens;
             out.items.push(kept);
         }
+        out.dropped = u32::try_from(items.len() - out.items.len()).unwrap_or(u32::MAX);
         out
     }
 }

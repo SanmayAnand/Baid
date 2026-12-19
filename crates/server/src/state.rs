@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use adapters::{BuildError, Credentials, Registry};
 use baid_core::{Config, TenantConfig, TenantId};
 use cache::RamStore;
-use pack::TruncatingPacker;
+use pack::RankedPacker;
 use session::Sessions;
 
 use crate::audit::{AuditLog, AuditWriter};
@@ -134,7 +134,7 @@ impl State {
     }
 
     /// Builds the production engine from config: a RAM tier per tenant, one backend per
-    /// tenant, the truncating packer, a session tracker and, with `[audit] dir`, the audit
+    /// tenant, the ranked packer, a session tracker and, with `[audit] dir`, the audit
     /// log (whose directory is created here).
     pub async fn build(config: Config, secrets: Secrets) -> Result<AppState, StateError> {
         let backends = Registry::from_config(&config, |t| credentials(&secrets, t)).await?;
@@ -151,10 +151,17 @@ impl State {
         let engine = Engine::new(
             tiers.clone(),
             backends,
-            Arc::new(TruncatingPacker),
+            Arc::new(RankedPacker),
             Arc::new(Sessions::new()),
         )
         .with_audit(log);
+        // Warm the embedded vocabulary before serving traffic, under the
+        // same failure boundary as a normal pack call.
+        engine
+            .fail_open()
+            .run(crate::failopen::Component::Packer, || {
+                baid_core::estimate_tokens("")
+            });
         Ok(Arc::new(Self::assemble(
             config,
             secrets,
