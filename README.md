@@ -362,7 +362,7 @@ cargo run -p server --example guard_demo -- --mode protect --audit-dir target/au
 cargo run --release -p server --example guard_overhead
 
 # run the server against a config (each tenant's API key comes from its api_key_env)
-cargo run -p server -- -c baid.toml check-config
+cargo run -p server -- -c baid.toml check-config            # add --connect to reach every store
 cargo run -p server -- -c baid.toml
 
 # the MCP server for one agent, against that server

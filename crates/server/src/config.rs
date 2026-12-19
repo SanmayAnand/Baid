@@ -16,7 +16,9 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use baid_core::{Config, ConfigError, ConfigIssue, TenantId};
+use std::time::{Duration, Instant};
+
+use baid_core::{Config, ConfigError, ConfigIssue, Health, TenantId};
 use figment::providers::{Env, Format, Serialized, Toml};
 use figment::Figment;
 
@@ -335,4 +337,57 @@ adapter_url = "s3://globex"
         .unwrap_err();
         assert!(e.to_string().contains("same API key"), "{e}");
     }
+}
+
+/// How long `check-config --connect` waits for one store.
+pub const STORE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What `check-config --connect` found for one tenant's store.
+#[derive(Debug)]
+pub struct StoreCheck {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// Its adapter, such as `bolt`.
+    pub adapter: &'static str,
+    /// How long the round trip took, or why the store was not reached.
+    pub result: Result<Duration, String>,
+}
+
+/// One round trip to every tenant's store, all at once, each try bounded by `limit`: the same
+/// probe `/readyz` uses (`RETURN 1` on Neo4j, a listing of the prefix on S3), so it needs
+/// the address, the credentials and, on S3, the bucket to be right.
+pub async fn check_stores(
+    config: &Config,
+    registry: &adapters::Registry,
+    limit: Duration,
+) -> Vec<StoreCheck> {
+    let checks = config.tenants.iter().map(|t| async move {
+        let result = match registry.get(&t.id) {
+            None => Err("no backend was built for it".to_owned()),
+            Some(backend) => {
+                // A failed probe is tried once more: the first one also opens the connection,
+                // which on a store that has just started can outlast the tenant's backend
+                // timeout. A wrong address or password fails both.
+                let mut result = Err(String::new());
+                for _ in 0..2 {
+                    let start = Instant::now();
+                    result = match tokio::time::timeout(limit, backend.health()).await {
+                        Err(_) => Err(format!("no answer within {} s", limit.as_secs())),
+                        Ok(Health::Down { reason }) => Err(reason),
+                        Ok(Health::Up | Health::Degraded { .. }) => Ok(start.elapsed()),
+                    };
+                    if result.is_ok() {
+                        break;
+                    }
+                }
+                result
+            }
+        };
+        StoreCheck {
+            tenant: t.id.clone(),
+            adapter: t.adapter.as_str(),
+            result,
+        }
+    });
+    futures::future::join_all(checks).await
 }

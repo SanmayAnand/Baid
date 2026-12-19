@@ -29,8 +29,9 @@ pub struct Cli {
 pub enum Command {
     /// Run the server (the default).
     Serve(ServeArgs),
-    /// Load and validate the config and its secrets, then exit.
-    CheckConfig,
+    /// Load and validate the config and its secrets, then exit. Does not contact the stores
+    /// unless `--connect` is given, so it can run before every start.
+    CheckConfig(CheckConfigArgs),
     /// Read the audit log of stale and unchecked writes (ADR-016).
     #[command(subcommand)]
     Audit(AuditCommand),
@@ -50,6 +51,15 @@ pub struct McpArgs {
     /// every run, and is what other agents see in BAiD's reports (`by`).
     #[arg(long, default_value = "mcp")]
     pub session: String,
+}
+
+/// Flags for `check-config`.
+#[derive(Debug, Default, Args)]
+pub struct CheckConfigArgs {
+    /// Also make one round trip to every tenant's store (a wrong address, password or
+    /// bucket fails here instead of on the first call). Fails if any store is not reached.
+    #[arg(long)]
+    pub connect: bool,
 }
 
 /// `baid audit` subcommands.
@@ -167,6 +177,14 @@ mod tests {
     #[test]
     fn check_config_subcommand() {
         let cli = Cli::try_parse_from(["baid", "check-config"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::CheckConfig)));
+        assert!(matches!(
+            cli.command,
+            Some(Command::CheckConfig(CheckConfigArgs { connect: false }))
+        ));
+        let cli = Cli::try_parse_from(["baid", "check-config", "--connect"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::CheckConfig(CheckConfigArgs { connect: true }))
+        ));
     }
 }
