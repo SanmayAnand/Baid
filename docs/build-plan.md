@@ -12,7 +12,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
   Live adapter and loader tests: `just test-live` and `.github/workflows/contract.yml`.
 - **Done:** G29, the Bolt connection desync under load (A + D, see the gaps table).
 - **Current plan:** [`docs/guard-build-plan.md`](guard-build-plan.md) (tracks, tasks and decisions since the change of direction, ADR-013). Phases 3-5 below are its acceleration track (track A).
-- **Track A:** T19-T27 done (T19 baselines in `bench/reports/`, see [the benchmark instructions](../bench/README.md)); next is T28.
+- **Track A:** T19-T27 done (T19 baselines in `bench/reports/`, see [the benchmark instructions](../bench/README.md)); T28 replay is implemented, with the four-profile result tracked in #150.
 - **Stale-write detection:** TG1-TG4 merged (#15, #16, #17). Contract work merged: C1 `stale_write` not retryable (#20), C2 unchecked writes (#22), C4 refusals over HTTP (#26), C3 `/metrics` (#28). The ledger-only API for store wrappers (C5, ADR-014) is done, and the LangGraph store wrapper on it (I1). TG5 is deferred.
 - **Product (P track):** the audit log and report (TG6), the MCP server over stdio and at `/mcp` (T32), the Python SDK `baid-sdk` (T33), the overhead benchmark, and "why" and "undo" (ADR-020) are done.
 - Under C8, [ADR-017](adr/017-record-the-write-on-check.md) covers direct recall replies that outlive a reservation. The Rust schedule test and Lean model check the guard on that path.
@@ -98,7 +98,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **T25** Per-tenant token buckets, a server-wide concurrency cap and automatic cooldown on failed or late speculative reads. One token buys one adapter attempt. Lean checks 2,160 budget decisions.
 - [x] **T26** Track first demand promotion, unused departure and pending fills across tenant reloads. The admin scrape exposes precision and waste. Lean checks 2,500 cache transitions.
 - [x] **T27** Bolt groups up to 16 reads per statement with parameterized `UNWIND`. S3 shares prefix listings and whole item GETs within each tenant chunk. Lean checks 256 ordered batches. The G26 offline loader is tracked separately under #146.
-- [ ] **T28** Replay mode `prefetch`, targeting a memory-wait cut of at least 50%.
+- [~] **T28** Replay mode `prefetch` and Lean checks implemented (#150). Target a 50% cut in median task memory wait against `off` across all four profiles.
 
 ### Phase 5: packing and prediction (track A)
 - [ ] **T29** Packer: dedupe, rank, trim, stable order, tiktoken counts.
