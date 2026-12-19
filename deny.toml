@@ -13,7 +13,6 @@ ignore = [
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz: unmaintained, transitive via neo4rs 0.8, no known vulnerability. Remove when moving to neo4rs 0.9 stable." },
     { id = "RUSTSEC-2026-0559", reason = "chrono-tz-build: unmaintained, transitive via neo4rs 0.8, no known vulnerability. Remove when moving to neo4rs 0.9 stable." },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile: unmaintained, transitive via neo4rs 0.8, no known vulnerability. Remove when moving to neo4rs 0.9 stable." },
-    { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained, transitive via object_store 0.14 (non-optional dependency), no known vulnerability. Remove when object_store drops it." },
 ]
 
 [licenses]
