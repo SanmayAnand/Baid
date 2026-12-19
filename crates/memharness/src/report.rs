@@ -52,7 +52,7 @@ pub struct StepOut {
     pub start_delay_us: u64,
     /// Items returned (recalls).
     pub items: u64,
-    /// Estimated tokens of the items returned (recalls).
+    /// Tokens of the items returned (recalls).
     pub tokens: u64,
     /// Client calls issued at the measured boundary (adapter or public HTTP).
     pub calls: u64,
@@ -538,8 +538,8 @@ pub fn assumptions(
         if cached {
             "Tokens are the packed token counts returned by BAiD. Calls count HTTP requests issued by the replay client. Concurrent misses can share a backend load.".into()
         } else {
-            "Tokens are `baid_core::estimate_tokens` (UTF-8 bytes / 4, rounded up) of every item \
-         returned, with no packing (G33). T29 moves to exact tiktoken counts."
+            "Tokens count ordinary `cl100k_base` tokens separately for every item \
+         returned, with no packing or chat framing (G33)."
                 .into()
         },
         "Percentiles are nearest-rank over integer microseconds; `memharness report --check` \

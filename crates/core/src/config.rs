@@ -185,7 +185,7 @@ pub struct TenantConfig {
     /// turns it off.
     #[serde(default = "defaults::stale_if_error")]
     pub stale_if_error: HumanDuration,
-    /// Tokenizer used for token counts.
+    /// Tokenizer used for token counts. Currently supports `cl100k_base`.
     #[serde(default = "defaults::tokenizer")]
     pub tokenizer: String,
     /// This tenant's share of the RAM tier.
@@ -282,7 +282,7 @@ mod defaults {
         65_536
     }
     pub fn tokenizer() -> String {
-        "cl100k_base".into()
+        crate::tokens::TOKENIZER.into()
     }
     pub fn tenant_ram() -> ByteSize {
         ByteSize::mib(256)
@@ -413,6 +413,11 @@ impl Config {
                 !t.adapter_url.trim().is_empty(),
                 format!("{p}.adapter_url"),
                 "must not be empty",
+            );
+            is.check(
+                t.tokenizer == crate::tokens::TOKENIZER,
+                format!("{p}.tokenizer"),
+                "must be cl100k_base",
             );
             is.check(
                 t.ttl.get() >= Duration::from_secs(1) && t.ttl.get() <= Duration::from_secs(86_400),
@@ -568,6 +573,12 @@ safety_margin = "150ms"
         assert_eq!(t.prefetch.safety_margin.get(), Duration::from_millis(150));
         assert_eq!(t.ram_bytes, ByteSize::mib(256), "default applied");
         assert_eq!(c.cache.ram_bytes, ByteSize::gib(2));
+    }
+
+    #[test]
+    fn unsupported_tokenizers_are_not_silently_miscounted() {
+        let c = parse(&EXAMPLE.replace("cl100k_base", "unknown_encoding"));
+        assert_eq!(fields(&c), ["tenants[acme].tokenizer"]);
     }
 
     #[test]

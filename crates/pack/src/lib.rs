@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use baid_core::{MemoryItem, PackedContext, Packer, TokenBudget};
 
-/// Rough token count when the item has none. It lives in `baid-core` so the benchmark
+/// Shared token count when the item has none. It lives in `baid-core` so the benchmark
 /// harness counts exactly as the packer does (G33).
 pub use baid_core::estimate_tokens;
 
@@ -55,7 +55,7 @@ mod tests {
     fn item(id: &str, bytes: usize) -> MemoryItem {
         MemoryItem {
             id: NodeId::new(id).unwrap(),
-            text: Arc::from("x".repeat(bytes)),
+            text: Arc::from(" cat".repeat(bytes.div_ceil(4))),
             score: 1.0,
             tokens: 0,
             entities: Default::default(),
