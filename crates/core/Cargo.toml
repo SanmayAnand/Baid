@@ -16,6 +16,7 @@ blake3.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 smallvec = { workspace = true, features = ["serde", "union"] }
 thiserror.workspace = true
+tiktoken-rs.workspace = true
 time = { workspace = true, features = ["serde", "formatting", "parsing"] }
 unicode-normalization.workspace = true
 

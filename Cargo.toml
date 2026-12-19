@@ -47,7 +47,7 @@ mcp = { path = "crates/mcp" }
 # where they use them.
 # Entries no crate used yet (ahash, bytes, hdrhistogram, metrics,
 # metrics-exporter-prometheus, opentelemetry-otlp, postcard, rustls,
-# tiktoken-rs, and the telemetry crate) were removed; add each back
+# and the telemetry crate) were removed; add each back
 # with the crate that first uses it (track A, docs/guard-build-plan.md).
 anyhow = "1.0.104"
 async-trait = "0.1.92"
@@ -67,6 +67,7 @@ serde = "1.0.229"
 serde_json = "1.0.154"
 smallvec = "1.16.5"
 thiserror = "2.0.21"
+tiktoken-rs = "0.12.1"
 time = "0.3.55"
 tokio = "1.54.1"
 tokio-util = "0.7.20"
