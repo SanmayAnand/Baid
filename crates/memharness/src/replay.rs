@@ -442,8 +442,8 @@ pub fn expected_counts(
 /// Why a replay stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
-    /// A cache-only server could not complete the pass.
-    #[error("cache-only pass failed: {0}")]
+    /// A BAiD server could not complete the pass.
+    #[error("HTTP replay pass failed: {0}")]
     Server(String),
     /// The dataset could not be read.
     #[error(transparent)]
@@ -609,7 +609,7 @@ pub async fn replay<T: Target>(
     .await
 }
 
-/// Run the same guarded purge and count checks around every pass of either replay mode.
+/// Run the same guarded purge and count checks around every pass of every replay mode.
 pub async fn replay_with<T, F, Fut>(
     target: &T,
     trace: &str,

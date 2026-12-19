@@ -69,7 +69,7 @@ pub struct StepOut {
     pub cache: Option<CacheSource>,
 }
 
-/// The source of a successful cache-only recall.
+/// The source of a successful HTTP recall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheSource {
@@ -125,6 +125,61 @@ impl Default for Calls {
     }
 }
 
+/// Process totals after all speculative reads have finished, before teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchCounts {
+    pub starts: u64,
+    pub fills: u64,
+    pub used: u64,
+    pub wasted: u64,
+    pub pending: u64,
+}
+
+impl PrefetchCounts {
+    /// A busy process can still change its counters. Only accept a drained snapshot.
+    pub fn from_scrape(text: &str) -> Result<Option<Self>, String> {
+        let value = |name: &str| {
+            let mut values = text.lines().filter_map(|line| {
+                let (key, v) = line.split_once(' ')?;
+                (key == name).then_some(v)
+            });
+            match (values.next(), values.next()) {
+                (Some(v), None) => v.parse::<u64>().map_err(|_| format!("invalid {name}")),
+                _ => Err(format!("missing or duplicate {name}")),
+            }
+        };
+        if value("baid_prefetch_in_flight")? != 0 {
+            return Ok(None);
+        }
+        let totals = Self {
+            starts: value("baid_prefetch_starts_total")?,
+            fills: value("baid_prefetch_fills_total")?,
+            used: value("baid_prefetch_used_total")?,
+            wasted: value("baid_prefetch_wasted_total")?,
+            pending: value("baid_prefetch_pending")?,
+        };
+        let resolved = totals.used.checked_add(totals.wasted);
+        if resolved.and_then(|n| n.checked_add(totals.pending)) != Some(totals.fills)
+            || totals.fills > totals.starts
+        {
+            return Err("inconsistent prefetch counters".into());
+        }
+        Ok(Some(totals))
+    }
+
+    /// The raw Prometheus snapshot shares the corresponding step file's stem.
+    pub fn read(steps: &Path) -> io::Result<Self> {
+        let text = std::fs::read_to_string(steps.with_extension("prom"))?;
+        Self::from_scrape(&text)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("unfinished prefetch reads"))
+    }
+}
+
+fn http_mode(mode: &str) -> bool {
+    matches!(mode, "cache-only" | "prefetch")
+}
+
 /// One run, summarised.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSummary {
@@ -150,6 +205,9 @@ pub struct RunSummary {
     /// Successful HTTP recalls, grouped by cache source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_recalls: Option<CacheCounts>,
+    /// Background work, separate from the foreground HTTP request counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<PrefetchCounts>,
     /// Errors per task.
     pub errors_per_task: Dist,
     /// Recall latency, µs.
@@ -200,7 +258,7 @@ pub fn summarise_for(mode: &str, run: u32, steps: &[StepOut]) -> RunSummary {
     let (mut recall_lat, mut remember_lat) = (Vec::new(), Vec::new());
     let mut s = RunSummary {
         run,
-        cache_recalls: (mode == "cache-only").then(CacheCounts::default),
+        cache_recalls: http_mode(mode).then(CacheCounts::default),
         ..RunSummary::default()
     };
     for st in steps.iter().filter(|st| st.run == run) {
@@ -239,7 +297,7 @@ pub fn summarise_for(mode: &str, run: u32, steps: &[StepOut]) -> RunSummary {
     s.recall_wait_us = dist(col(|t| t.recall_wait));
     s.tokens = dist(col(|t| t.tokens));
     let calls = dist(col(|t| t.calls));
-    s.calls = if mode == "cache-only" {
+    s.calls = if http_mode(mode) {
         Calls::HttpCalls(calls)
     } else {
         Calls::BackendCalls(calls)
@@ -348,7 +406,7 @@ pub struct TraceRef {
 pub struct Header {
     /// Layout version.
     pub format: u32,
-    /// Replay mode (`off`, later `cache-only`, `prefetch`).
+    /// Replay mode (`off`, `cache-only`, `prefetch`).
     pub mode: String,
     /// Backend target (`bolt`, `s3`).
     pub target: String,
@@ -435,9 +493,11 @@ pub fn assumptions(
     time_scale_permille: u64,
     max_concurrent: u32,
 ) -> Vec<String> {
-    let cached = mode == "cache-only";
+    let cached = http_mode(mode);
     vec![
-        if cached {
+        if mode == "prefetch" {
+            "Loopback HTTP with tenant prefetch and --execute-prefetch enabled. The stale-write guard and stale-if-error are disabled. Background reads drain after the final request, outside memory wait.".into()
+        } else if cached {
             "Cache-only requests use the public recall and remember APIs over loopback HTTP. Prefetch, the stale-write guard and stale-if-error are disabled.".into()
         } else {
             format!(
@@ -540,37 +600,51 @@ pub fn checked_steps(r: &Report, root: &Path) -> Result<Vec<StepOut>, String> {
     {
         return Err("unsupported report format or inconsistent run count or warm-up".into());
     }
+    let first = u32::from(!r.header.warmup);
+    let mut prefetch = std::collections::BTreeMap::new();
     let mut steps = Vec::new();
-    for p in &r.header.raw {
+    for (run, p) in (first..).zip(&r.header.raw) {
         let path = Path::new(p);
         if !path.components().all(|c| matches!(c, Component::Normal(_))) {
             return Err(format!("raw path must stay under the report root: {p}"));
         }
-        steps.extend(read_raw(&root.join(path)).map_err(|e| format!("{p}: {e}"))?);
+        let path = root.join(path);
+        let rows = read_raw(&path).map_err(|e| format!("{p}: {e}"))?;
+        if r.header.mode == "prefetch" {
+            if rows.is_empty() || rows.iter().any(|s| s.run != run) {
+                return Err(format!("unexpected run in {p}"));
+            }
+            prefetch.insert(
+                run,
+                PrefetchCounts::read(&path).map_err(|e| format!("{p}: {e}"))?,
+            );
+        }
+        steps.extend(rows);
     }
-    if r.header.mode == "cache-only"
+    if http_mode(&r.header.mode)
         && steps.iter().any(|s| {
             let successful_recall = s.kind == StepKind::Recall && s.error.is_none();
             successful_recall != s.cache.is_some()
                 || (successful_recall && (s.digest.is_none() || s.content_digest.is_none()))
         })
     {
-        return Err("invalid cache source or digest on a cache-only step".into());
+        return Err("invalid cache source or digest on an HTTP replay step".into());
     }
-    let first = u32::from(!r.header.warmup);
     let seen: std::collections::BTreeSet<_> = steps.iter().map(|step| step.run).collect();
     if !seen.iter().copied().eq(first..=r.header.runs) {
         return Err("raw output is missing a run or includes an unexpected run".into());
     }
+    let recompute = |run| RunSummary {
+        prefetch: prefetch.get(&run).copied(),
+        ..summarise_for(&r.header.mode, run, &steps)
+    };
     if let Some(w) = &r.warmup {
-        let again = summarise_for(&r.header.mode, 0, &steps);
+        let again = recompute(0);
         if &again != w {
             return Err(format!("warm-up differs: report {w:?}, raw {again:?}"));
         }
     }
-    let runs: Vec<RunSummary> = (1..=r.header.runs)
-        .map(|n| summarise_for(&r.header.mode, n, &steps))
-        .collect();
+    let runs: Vec<RunSummary> = (1..=r.header.runs).map(recompute).collect();
     if runs != r.runs {
         return Err("run summaries differ from the raw output".into());
     }
@@ -681,12 +755,24 @@ pub fn markdown(r: &Report) -> String {
     {
         line(format!("| {k} | {v} |"));
     }
-    if h.mode == "cache-only" {
+    if http_mode(&h.mode) {
         line("\n## Cache responses\n".into());
         line("| measured run | hits | misses |\n|---|---|---|".into());
         for run in &r.runs {
             if let Some(c) = run.cache_recalls {
                 line(format!("| {} | {} | {} |", run.run, c.hits, c.misses));
+            }
+        }
+    }
+    if h.mode == "prefetch" {
+        line("\n## Speculative reads after draining each pass\n".into());
+        line("| measured run | starts | fills | used | wasted | pending |\n|---|---|---|---|---|---|".into());
+        for run in &r.runs {
+            if let Some(c) = run.prefetch {
+                line(format!(
+                    "| {} | {} | {} | {} | {} | {} |",
+                    run.run, c.starts, c.fills, c.used, c.wasted, c.pending
+                ));
             }
         }
     }
@@ -805,6 +891,20 @@ mod tests {
             content_digest: None,
             cache: None,
         }
+    }
+
+    #[test]
+    fn only_drained_consistent_prefetch_snapshots_count() {
+        let text = "baid_prefetch_in_flight 0\nbaid_prefetch_starts_total 8\n\
+            baid_prefetch_fills_total 6\nbaid_prefetch_used_total 1\n\
+            baid_prefetch_wasted_total 2\nbaid_prefetch_pending 3";
+        let parse = PrefetchCounts::from_scrape;
+        assert_eq!(parse(text).unwrap().unwrap().used, 1);
+        assert_eq!(parse("baid_prefetch_in_flight 1").unwrap(), None);
+        assert!(parse(&text.replace("pending 3", "pending 4")).is_err());
+        assert!(parse(&text.replace("starts_total 8", "starts_total 4")).is_err());
+        assert!(parse(&format!("{text}\nbaid_prefetch_pending 3")).is_err());
+        assert!(parse("").is_err());
     }
 
     #[test]

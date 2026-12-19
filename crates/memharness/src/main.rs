@@ -1,7 +1,7 @@
 //! `memharness`: benchmark harness. See the library docs; `just load` runs datagen and load.
 
-mod cache_only;
 mod compare;
+mod http_replay;
 mod replay_cli;
 
 use std::net::SocketAddr;

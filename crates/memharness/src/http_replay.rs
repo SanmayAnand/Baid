@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{anyhow, ensure, Context, Result};
 use baid_core::{BackendResult, Fact, MemoryItem, SessionId, TenantId};
 use memharness::replay::{self, Answer, PassOptions, ReplayClient};
-use memharness::report::{CacheSource, StepOut};
+use memharness::report::{CacheSource, PrefetchCounts, StepOut};
 use memharness::trace::{Recall, Remember, Session};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -127,8 +127,15 @@ impl ReplayClient for HttpClient {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Server<'a> {
+    pub binary: &'a Path,
+    /// Only prefetch passes collect a final scrape alongside each raw step file.
+    pub prefetch_dir: Option<&'a Path>,
+}
+
 pub(crate) async fn pass(
-    binary: &Path,
+    server: Server<'_>,
     conn: &Conn,
     target: Target,
     tenants: &[TenantId],
@@ -151,7 +158,7 @@ pub(crate) async fn pass(
         ),
     };
     let url = url.context("missing target backend URL")?;
-    let mut command = Command::new(binary);
+    let mut command = Command::new(server.binary);
     // Keep unrelated service and audit settings on the host out of this benchmark.
     for (k, _) in std::env::vars_os() {
         if [
@@ -177,7 +184,7 @@ pub(crate) async fn pass(
         keys.insert(tenant.clone(), key);
         let mut row = serde_json::json!({
             "id": tenant, "api_key_env": var, "adapter": adapter, "adapter_url": url,
-            "guard": "off", "prefetch": {"enabled": false}, "stale_if_error": "0s",
+            "guard": "off", "prefetch": {"enabled": server.prefetch_dir.is_some()}, "stale_if_error": "0s",
             "backend_timeout": "30s", "ram_bytes": "256MiB", "ttl": "300s",
         });
         if let Some(user) = user {
@@ -205,18 +212,22 @@ pub(crate) async fn pass(
             .timeout(Duration::from_secs(40))
             .build()?,
     };
-    drop(listener);
+    let admin = TcpListener::bind(("127.0.0.1", 0))?;
+    let admin_addr = admin.local_addr()?;
+    drop((listener, admin));
     let mut child = command
         .arg("--config")
         .arg(config.path())
         .args(["serve", "--listen"])
         .arg(addr.to_string())
-        .args(["--admin-listen", "127.0.0.1:0"])
+        .arg("--admin-listen")
+        .arg(admin_addr.to_string())
+        .args(server.prefetch_dir.map(|_| "--execute-prefetch"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("launching {}", binary.display()))?;
+        .with_context(|| format!("launching {}", server.binary.display()))?;
     let started = Instant::now();
     let probe_key = http
         .keys
@@ -243,7 +254,44 @@ pub(crate) async fn pass(
         );
         sleep(Duration::from_millis(50)).await;
     }
-    let steps = replay::pass(Arc::new(http), trace, sessions, &opts).await;
+    let http = Arc::new(http);
+    let steps = replay::pass(http.clone(), trace, sessions, &opts).await;
+    if let Some(dir) = server.prefetch_dir {
+        // Admission is synchronous. Wait for all outstanding reads outside agent timings.
+        let url = format!("http://{admin_addr}/metrics");
+        let scrape = tokio::time::timeout(Duration::from_secs(40), async {
+            // The server reads cache totals before the in-flight gauge. A last fill
+            // can land between those two reads, so scrape again after observing zero.
+            let mut drained = false;
+            loop {
+                let text = http
+                    .client
+                    .get(&url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                let metrics: String = text
+                    .lines()
+                    .filter(|s| s.starts_with("baid_prefetch_"))
+                    .map(|s| format!("{s}\n"))
+                    .collect();
+                let idle = PrefetchCounts::from_scrape(&metrics)
+                    .map_err(anyhow::Error::msg)?
+                    .is_some();
+                if idle && drained {
+                    return Ok::<_, anyhow::Error>(metrics);
+                }
+                drained = idle;
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("waiting for prefetch reads to finish")??;
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(format!("run-{}.prom", opts.run)), scrape)?;
+    }
     child
         .kill()
         .await
