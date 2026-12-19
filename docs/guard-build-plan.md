@@ -50,7 +50,7 @@ Size: **S** fits in part of a session, **M** about one session, **L** several.
   LangGraph wrapper (S0-S9, I1-I5), the audit log (P1), the MCP server (P3), the overhead
   benchmark (P4), and "why" and "undo" (P5-P8, #109-#118). TG5/I2 stay deferred.
 - Track A: T19-T27 are done (#107, #119, #120, #122, #124, #127, #128, #130, #141).
-  T27 covers batched reads (#146). T28 adds prefetch replay.
+  T27 covers batched reads (#146). [T28 replay](../bench/reports/t28-prefetch.md) met the wait target on one of four profiles (#150).
 - Fork `main` is level with upstream. `park/t19` and `backup/main-2026-11-28` keep old work.
 
 ## ADR numbers
@@ -172,7 +172,7 @@ T19 are in `docs/build-plan.md` on the T19 branch.
 | A2 | T20: replay mode `cache-only` (BAiD's cache against `off`) | `crates/memharness` | A1 | report shows memory wait and accuracy against `off` | M | [x] paired replay and Lean verification |
 | A3 | T21: telemetry (metrics, `/metrics`, tracing, OTLP) | `crates/telemetry`, `server` | C3 (its first slice) | every counter exported; dashboards read them | M | [x] Prometheus, operation spans, OTLP/gRPC and engine dashboard |
 | A4 | T22-T26: session window and think time, neighbour predictor, executor with deadlines, budget governor, speculative entries | `session`, `predict`, `exec`, `cache` | A2, A3 | prefetch precision and waste measured | L | [x] T22 session window (#122), T23 neighbour predictor (#124), T24 executor (#127, #128), T25 budget governor (#130) and T26 fill outcomes (#141) |
-| A5 | T27-T28: batched reads (Bolt `UNWIND`, S3 coalescing); replay mode `prefetch`, target: memory wait cut by at least 50% | `adapters`, `memharness` | A4 | report across all four locality profiles | L | [~] T27 adapter reads implemented (#146). T28 replay remains. |
+| A5 | T27-T28: batched reads (Bolt `UNWIND`, S3 coalescing); replay mode `prefetch`, target: memory wait cut by at least 50% | `adapters`, `memharness` | A4 | report across all four locality profiles | L | [~] T27 reads implemented (#146). [T28 measurements](../bench/reports/t28-prefetch.md) show zero promoted fills. The 50% target remains open (#150). |
 | A6 | T29-T31: ranked packing with dedupe and tiktoken counts; transition and popularity predictors; partial hits | `pack`, `predict` | A5 | tokens per task measured against `off` | L | [ ] |
 | A7 | T36: NVMe tier | `cache` | A2 | hit rate and latency with the disk tier | M | [ ] |
 
