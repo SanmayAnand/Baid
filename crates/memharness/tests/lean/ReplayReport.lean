@@ -95,11 +95,31 @@ def checked (result : Except String α) : IO α :=
   | .ok value => pure value
   | .error e => throw (IO.userError e)
 
+def metric (text name : String) : Except String Nat := do
+  let rows := (text.splitOn "\n").filter (·.startsWith ("baid_prefetch_" ++ name ++ " "))
+  let [row] := rows | throw s!"missing or duplicate {name}"
+  let [_, n] := row.splitOn " " | throw s!"invalid {name}"
+  let some value := n.toNat? | throw s!"invalid value for {name}"
+  return value
+
+def checkPrefetch (summary : Json) (text : String) : Except String Unit := do
+  let counters ← summary.getObjVal? "prefetch"
+  unless (← metric text "in_flight") == 0 do throw "unfinished prefetch"
+  for k in ["starts", "fills", "used", "wasted", "pending"] do
+    checkValue counters k (← metric text (if k == "pending" then k else k ++ "_total"))
+  let fills ← metric text "fills_total"
+  let used ← metric text "used_total"
+  let wasted ← metric text "wasted_total"
+  let pending ← metric text "pending"
+  unless fills == used + wasted + pending && fills ≤ (← metric text "starts_total") do
+    throw "inconsistent prefetch accounting"
+
 def main (args : List String) : IO Unit := do
   let [root, path] := args
     | throw (IO.userError "Usage: lean --run ReplayReport.lean ROOT REPORT.json")
   let report ← checked (Json.parse (← IO.FS.readFile path))
   let header ← checked (report.getObjVal? "header")
+  let mode ← checked (header.getObjValAs? String "mode")
   let files ← checked (header.getObjValAs? (List String) "raw")
   let warmup ← checked (report.getObjVal? "warmup")
   let runs ← checked (report.getObjValAs? (List Json) "runs")
@@ -107,5 +127,9 @@ def main (args : List String) : IO Unit := do
   unless summaries.length == files.length do throw (IO.userError "Unexpected raw file count")
   for (summary, file) in summaries.zip files do
     let contents ← IO.FS.readFile (System.FilePath.join root file)
+    if mode == "prefetch" then
+      let _ ← checked (summary.getObjVal? "http_calls")
+      let scrape := (System.FilePath.join root file).withExtension "prom"
+      checked (checkPrefetch summary (← IO.FS.readFile scrape))
     checked (checkRun summary ((contents.splitOn "\n").filter (· != "")))
   IO.println s!"Lean checked {summaries.length} run(s) in {path}"

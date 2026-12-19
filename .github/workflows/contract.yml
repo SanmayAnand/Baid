@@ -10,6 +10,9 @@ on:
       - "crates/adapters/**"
       - "crates/core/**"
       - "crates/memharness/**"
+      - "crates/server/src/engine.rs"
+      - "crates/server/src/http/mod.rs"
+      - "crates/exec/src/prefetch.rs"
       - "deploy/**"
       - "Cargo.lock"
       - ".github/workflows/contract.yml"
@@ -31,6 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-lean
 
       - name: Start Neo4j and SeaweedFS
         run: |
@@ -40,13 +44,14 @@ jobs:
 
       - name: Contract, live adapter and loader tests
         env:
+          BAID_TEST_LEAN: "1"
           BAID_TEST_NEO4J_URL: bolt://127.0.0.1:7687
           BAID_TEST_NEO4J_PASSWORD: baid-dev-password
           BAID_TEST_S3_URL: s3://baid/contract?endpoint=http://127.0.0.1:8333
         run: |
           cargo test -p adapters --test bolt_fresh_schema --test bolt_live --test contract -- --test-threads=4
           cargo build -p server --bin baid
-          cargo test -p memharness --test live --test cache_replay -- --test-threads=1
+          cargo test -p memharness --test live --test cache_replay -- --nocapture --test-threads=1
 
       - name: Service logs
         if: failure()
