@@ -220,3 +220,21 @@ async fn recall_outcomes_count_each_completed_engine_call() {
         );
     }
 }
+
+#[tokio::test]
+async fn packed_metrics_include_hits_and_count_a_formatting_duplicate_once_per_call() {
+    let (public, admin) = routers().await;
+    for text in ["ticket due Friday", "ticket  due Friday"] {
+        assert_eq!(
+            post(&public, "/v1/remember", remember("writer", text)).await,
+            StatusCode::OK
+        );
+    }
+    for n in 1..=2 {
+        let recall = json!({"session_id":"reader", "query":"ticket"});
+        assert_eq!(post(&public, "/v1/recall", recall).await, StatusCode::OK);
+        let (_, _, text) = get(&admin, "/metrics").await;
+        assert_eq!(value(&text, "baid_packed_dropped_total"), n);
+        assert!(value(&text, "baid_packed_tokens_total") >= n);
+    }
+}

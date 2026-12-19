@@ -238,6 +238,8 @@ pub struct Counters {
     flushed_entries: AtomicU64,
     task_restarts: AtomicU64,
     neighbour_candidates: AtomicU64,
+    packed_tokens: AtomicU64,
+    packed_dropped: AtomicU64,
     stale_writes: AtomicU64,
     stale_refused: AtomicU64,
     stale_reads: AtomicU64,
@@ -352,6 +354,13 @@ impl Counters {
     /// `baid_cache_flushed_entries_total`: entries those flushes dropped.
     pub fn flushed_entries(&self) -> u64 {
         self.flushed_entries.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_packed(&self, context: &PackedContext) {
+        self.packed_tokens
+            .fetch_add(context.tokens.into(), Ordering::Relaxed);
+        self.packed_dropped
+            .fetch_add(context.dropped.into(), Ordering::Relaxed);
     }
 
     pub(crate) fn count_neighbours(&self, n: usize) {
@@ -602,6 +611,16 @@ impl Counters {
             }
         }
         let plain = [
+            (
+                "baid_packed_tokens_total",
+                "Tokens reported in delivered contexts, including fallback budget charges.",
+                self.packed_tokens.load(Ordering::Relaxed),
+            ),
+            (
+                "baid_packed_dropped_total",
+                "Recalled items omitted from delivered contexts.",
+                self.packed_dropped.load(Ordering::Relaxed),
+            ),
             (
                 "baid_neighbour_candidates_total",
                 "One-hop candidates meeting the confidence threshold, before execution.",
@@ -955,11 +974,9 @@ pub fn fallback_pack(items: &[MemoryItem], budget: TokenBudget) -> PackedContext
     let mut seen = HashSet::new();
     let mut out = PackedContext::default();
     for item in items {
-        let tokens = if item.tokens > 0 {
-            item.tokens
-        } else {
-            u32::try_from(item.text.len() / 4 + 1).unwrap_or(u32::MAX)
-        };
+        // Never call a potentially failing tokenizer here. A byte-level BPE
+        // cannot emit more ordinary tokens than there are UTF-8 bytes.
+        let tokens = u32::try_from(item.text.len()).unwrap_or(u32::MAX);
         if !seen.insert(&item.id) || out.tokens.saturating_add(tokens) > limit {
             out.dropped = out.dropped.saturating_add(1);
             continue;
@@ -1118,9 +1135,9 @@ mod tests {
     fn item(id: &str, tokens: u32) -> MemoryItem {
         MemoryItem {
             id: NodeId::new(id).unwrap(),
-            text: Arc::from("x"),
+            text: Arc::from("x".repeat(tokens as usize)),
             score: 1.0,
-            tokens,
+            tokens: 1, // a backend hint must not defeat the fallback bound
             entities: Default::default(),
             as_of: None,
             source: AdapterId::new("a").unwrap(),

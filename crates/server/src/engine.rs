@@ -944,6 +944,7 @@ impl Engine {
             .fo
             .run(Component::Packer, || self.packer.pack(items, req.budget))
             .unwrap_or_else(|| fallback_pack(items, req.budget));
+        self.fo.counters().count_packed(&packed);
         if let Some(view) = view {
             let shown = packed.items.iter().flat_map(|i| i.entities.iter());
             let asked = req.filters.entity_ids.iter();
