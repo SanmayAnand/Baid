@@ -13,8 +13,15 @@ pub(crate) struct Args {
     #[arg(long)]
     off: PathBuf,
     /// Cache-only report JSON.
+    #[arg(
+        long,
+        required_unless_present = "prefetch",
+        conflicts_with = "prefetch"
+    )]
+    cache_only: Option<PathBuf>,
+    /// Prefetch report JSON.
     #[arg(long)]
-    cache_only: PathBuf,
+    prefetch: Option<PathBuf>,
     /// Directory containing both reports' raw paths.
     #[arg(long, default_value = "bench")]
     root: PathBuf,
@@ -94,11 +101,18 @@ fn read(path: &Path) -> Result<Report> {
 
 pub(crate) fn run(args: Args) -> Result<bool> {
     let direct = read(&args.off)?;
-    let cached = read(&args.cache_only)?;
+    let (mode, path) = match &args.prefetch {
+        Some(path) => ("prefetch", path),
+        None => (
+            "cache-only",
+            args.cache_only.as_ref().context("missing cache report")?,
+        ),
+    };
+    let cached = read(path)?;
     let (a, b) = (&direct.header, &cached.header);
     ensure!(
-        a.mode == "off" && b.mode == "cache-only",
-        "expected off and cache-only modes"
+        a.mode == "off" && b.mode == mode,
+        "expected off and {mode} modes"
     );
     ensure!(
         a.dataset == b.dataset
@@ -140,14 +154,14 @@ pub(crate) fn run(args: Args) -> Result<bool> {
     for (key, row) in off {
         let other = cache
             .remove(&key)
-            .with_context(|| format!("missing cache-only step {key:?}"))?;
+            .with_context(|| format!("missing {mode} step {key:?}"))?;
         runs[(row.run - 1) as usize]
             .agreement
             .observe(&row, &other)
             .with_context(|| format!("run/session/step {key:?}"))?;
     }
-    ensure!(cache.is_empty(), "cache-only report contains extra steps");
-    let output = serde_json::json!({
+    ensure!(cache.is_empty(), "{mode} report contains extra steps");
+    let mut output = serde_json::json!({
         "trace": a.trace, "dataset": a.dataset, "target": a.target, "runs": runs,
         "off_revision": a.git_rev, "cache_revision": b.git_rev,
         "off_git_dirty": a.git_dirty, "cache_git_dirty": b.git_dirty,
@@ -156,14 +170,48 @@ pub(crate) fn run(args: Args) -> Result<bool> {
         "off_publication_problems": a.not_for_publication,
         "cache_publication_problems": b.not_for_publication,
     });
+    if mode == "prefetch" {
+        // G31 uses the nearest-rank median across measured runs, excluding warm-up.
+        let median_p50 = |r: &Report| {
+            let mut values: Vec<_> = r.runs.iter().map(|s| s.memory_wait_us.p50).collect();
+            values.sort_unstable();
+            memharness::stats::median(&values).context("no measured runs")
+        };
+        let baseline = median_p50(&direct)?;
+        let observed = median_p50(&cached)?;
+        let eligible = report::publication_problems(a.runs, a.warmup, a.time_scale_permille)
+            .is_empty()
+            && [&direct, &cached].iter().all(|r| {
+                r.header.not_for_publication.is_empty()
+                    && r.warmup.iter().chain(&r.runs).all(|s| s.errors == 0)
+            });
+        output["cache_mode"] = mode.into();
+        output["t28"] = serde_json::json!({
+            "off_median_p50_us": baseline, "prefetch_median_p50_us": observed,
+            "halved": halved(baseline, observed, eligible),
+        });
+    }
     serde_json::to_writer_pretty(io::stdout().lock(), &output)?;
     println!();
     Ok(true)
 }
 
+fn halved(baseline: u64, observed: u64, eligible: bool) -> Option<bool> {
+    (eligible && baseline > 0).then_some(observed <= baseline / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threshold_is_exact_and_excludes_smoke_runs() {
+        assert_eq!(halved(100, 50, true), Some(true));
+        assert_eq!(halved(101, 51, true), Some(false));
+        assert_eq!(halved(100, 1, false), None);
+        assert_eq!(halved(0, 0, true), None);
+        assert_eq!(halved(u64::MAX, u64::MAX, true), Some(false));
+    }
 
     fn row(run: u32) -> StepOut {
         StepOut {

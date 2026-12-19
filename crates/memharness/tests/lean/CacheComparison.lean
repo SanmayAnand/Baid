@@ -66,6 +66,31 @@ def verify (c : Counts) (j : Json) : Except String Unit := do
     let got ← j.getObjValAs? Nat k
     unless got == expected do throw s!"{k}: report {got}, Lean {expected}"
 
+def headline (report : Json) : Except String (Nat × Bool) := do
+  let h ← report.getObjVal? "header"
+  let runs ← report.getObjValAs? (Array Json) "runs"
+  let waits ← runs.mapM fun r => do (← r.getObjVal? "memory_wait_us").getObjValAs? Nat "p50"
+  let some mid := (waits.qsort (· < ·))[(waits.size - 1) / 2]? | throw "no runs"
+  let warmup ← report.getObjVal? "warmup"
+  let mut valid := runs.size ≥ 3 && warmup != Json.null &&
+    (← h.getObjValAs? Nat "time_scale_permille") == 1000 &&
+    (← h.getObjValAs? (List String) "not_for_publication").isEmpty
+  if valid then
+    for run in runs.push warmup do
+      if (← run.getObjValAs? Nat "errors") != 0 then valid := false
+  return (mid, valid)
+
+def checkTarget (direct cached comparison : Json) : Except String Unit := do
+  let h ← cached.getObjVal? "header"
+  if (← h.getObjValAs? String "mode") != "prefetch" then return
+  let (a, okA) ← headline direct
+  let (b, okB) ← headline cached
+  let t ← comparison.getObjVal? "t28"
+  let expected := if okA && okB && a > 0 then Json.bool (2*b ≤ a) else Json.null
+  unless (← t.getObjValAs? Nat "off_median_p50_us") == a &&
+         (← t.getObjValAs? Nat "prefetch_median_p50_us") == b &&
+         (← t.getObjVal? "halved") == expected do throw "incorrect T28 target"
+
 def main (args : List String) : IO Unit := do
   let [offRoot, off, cacheRoot, cache, path] := args
     | throw (IO.userError "Usage: lean --run CacheComparison.lean OFF_ROOT OFF.json CACHE_ROOT CACHE.json COMPARISON.json")
@@ -80,7 +105,9 @@ def main (args : List String) : IO Unit := do
   for (key, direct) in a.toList do
     let some cached := b.find? key | throw (IO.userError s!"missing step {key}")
     counts := counts.insert key.1 (← checked (observe ((counts.find? key.1).getD {}) direct cached))
-  let runs ← checked ((← readJson path).getObjValAs? (List Json) "runs")
+  let comparison ← readJson path
+  checked (checkTarget directReport cacheReport comparison)
+  let runs ← checked (comparison.getObjValAs? (List Json) "runs")
   for summary in runs do
     let n ← checked (summary.getObjValAs? Nat "run")
     let some c := counts.find? n | throw (IO.userError s!"unexpected run {n}")

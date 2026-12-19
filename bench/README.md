@@ -155,3 +155,27 @@ a new ID to the same text. Packing and concurrent writes can also change the del
 These numbers measure what the agent received. A mismatch needs inspection before it can
 be attributed to cache invalidation. HTTP request counts include hits and concurrent
 requests that share a backend load.
+
+## T28 prefetch replay
+
+Use the T20 loop with `for mode in off cache-only prefetch`. Keep the store, trace,
+server build and settings fixed. After each profile, also run this comparison.
+
+```sh
+prefetch="bench/reports/$name-prefetch-bolt.json"
+pair="bench/reports/$name-prefetch-comparison-bolt.json"
+"$bench" compare --off "$off" --prefetch "$prefetch" --root bench > "$pair"
+lean --run crates/memharness/tests/lean/CacheComparison.lean bench "$off" bench "$prefetch" "$pair"
+```
+
+Each cold server enables tenant prefetch and `--execute-prefetch` with default limits.
+After the last reply, the harness waits for outstanding reads to finish and saves
+`run-N.prom` beside `run-N.jsonl`. Keep both files for Rust and Lean verification.
+Starts count speculative backend reads. A fill is counted as used only on its first
+demand promotion. Unused removals are wasted and entries still resident are pending.
+
+The comparison's `cache_*` fields describe the selected HTTP mode. `t28.halved` checks
+whether the median of measured per-run p50 task waits is at most half the direct value.
+It is null for scaled runs, missing warm-up, fewer than three runs, call errors, other
+publication problems or a zero baseline. Inspect p95, mean, ordered answers and the
+cache-only baseline alongside it to distinguish cache gains from prefetch effects.

@@ -15,6 +15,7 @@ use crate::{Conn, DatasetSel, Target, CALL_DEADLINE, DRIVER_TIMEOUT};
 enum Mode {
     Off,
     CacheOnly,
+    Prefetch,
 }
 
 #[derive(clap::Args)]
@@ -24,7 +25,7 @@ pub(crate) struct ReplayArgs {
     /// Replay direct adapter calls or BAiD's public HTTP endpoints.
     #[arg(long, value_enum, default_value = "off")]
     mode: Mode,
-    /// BAiD executable to start fresh for each cache-only pass (default: sibling of memharness).
+    /// BAiD executable to start fresh for each HTTP replay pass (default: sibling of memharness).
     #[arg(long, value_name = "PATH")]
     baid_bin: Option<PathBuf>,
     /// Directory containing the trace manifest and trace.jsonl.
@@ -94,9 +95,9 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
         Target::S3 => "s3",
     };
     let binary = match (a.mode, a.baid_bin.as_deref()) {
-        (Mode::Off, Some(_)) => bail!("--baid-bin requires --mode cache-only"),
+        (Mode::Off, Some(_)) => bail!("--baid-bin requires --mode cache-only or prefetch"),
         (Mode::Off, None) => None,
-        (Mode::CacheOnly, path) => {
+        (Mode::CacheOnly | Mode::Prefetch, path) => {
             let path = match path {
                 Some(p) => p.to_owned(),
                 _ => std::env::current_exe()?
@@ -114,18 +115,27 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
             .finalize())
     };
     let initial_hash = binary.as_deref().map(fingerprint).transpose()?;
-    let mode = if binary.is_some() {
-        "cache-only"
-    } else {
-        "off"
+    let mode = match a.mode {
+        Mode::Off => "off",
+        Mode::CacheOnly => "cache-only",
+        Mode::Prefetch => "prefetch",
     };
+    let stem = report::report_stem(trace.name(), mode, target);
+    let raw_dir = PathBuf::from("raw")
+        .join(&stem)
+        .join(started.unix_timestamp_nanos().to_string());
+    let metrics_dir = a.out.join(&raw_dir);
+    let server = binary.as_deref().map(|binary| crate::http_replay::Server {
+        binary,
+        prefetch_dir: (a.mode == Mode::Prefetch).then_some(metrics_dir.as_path()),
+    });
     let outcome = match a.target {
         Target::Bolt => {
             let backend = Arc::new(a.conn.bolt(opts.max_concurrent + 4).await?);
             run_backend(
                 backend,
                 &a,
-                binary.as_deref(),
+                server,
                 trace.name(),
                 &sessions,
                 &expected,
@@ -138,7 +148,7 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
             run_backend(
                 backend,
                 &a,
-                binary.as_deref(),
+                server,
                 trace.name(),
                 &sessions,
                 &expected,
@@ -147,7 +157,6 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
             .await?
         }
     };
-    let stem = report::report_stem(trace.name(), mode, target);
     let mut notes = report::publication_problems(opts.runs, opts.warmup, opts.time_scale.0);
     let mut backend = a.backend_settings;
     let version = a.backend_version.unwrap_or_else(|| "unrecorded".to_owned());
@@ -170,9 +179,6 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
             ("backend timeout".into(), "30 s".into()),
         ];
     }
-    let raw_dir = PathBuf::from("raw")
-        .join(&stem)
-        .join(started.unix_timestamp_nanos().to_string());
     let (warmup, runs, raw) = save_steps(mode, &a.out, &raw_dir, &outcome)?;
     let failed: u64 = warmup.iter().chain(&runs).map(|r| r.errors).sum();
     if failed > 0 {
@@ -218,14 +224,14 @@ pub(crate) async fn replay_cmd(a: ReplayArgs) -> Result<bool> {
 async fn run_backend<T: replay::Target>(
     backend: Arc<T>,
     args: &ReplayArgs,
-    binary: Option<&Path>,
+    server: Option<crate::http_replay::Server<'_>>,
     trace: &str,
     sessions: &[memharness::trace::Session],
     expected: &std::collections::BTreeMap<baid_core::TenantId, adapters::StoredCounts>,
     opts: &ReplayOptions,
 ) -> Result<ReplayOutcome> {
     let scope: Vec<_> = expected.keys().cloned().collect();
-    if let Some(binary) = binary {
+    if let Some(server) = server {
         Ok(replay::replay_with(
             backend.as_ref(),
             trace,
@@ -234,8 +240,8 @@ async fn run_backend<T: replay::Target>(
             expected,
             opts,
             |pass_opts| async {
-                crate::cache_only::pass(
-                    binary,
+                crate::http_replay::pass(
+                    server,
                     &args.conn,
                     args.target,
                     &scope,
@@ -268,7 +274,11 @@ fn save_steps(
         let path = dir.join(format!("run-{run}.jsonl"));
         report::write_raw(&root.join(&path), steps)?;
         raw.push(path.to_string_lossy().replace('\\', "/"));
-        Ok::<_, std::io::Error>(report::summarise_for(mode, run, steps))
+        let mut summary = report::summarise_for(mode, run, steps);
+        if mode == "prefetch" {
+            summary.prefetch = Some(report::PrefetchCounts::read(&root.join(path))?);
+        }
+        Ok::<_, std::io::Error>(summary)
     };
     let warmup = outcome
         .warmup

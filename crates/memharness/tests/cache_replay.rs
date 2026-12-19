@@ -19,7 +19,7 @@ fn exec(cmd: &mut Command) -> Output {
 }
 
 #[test]
-fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
+fn cache_replay_checks_all_modes_and_the_paired_cli_report() {
     let Ok(url) = std::env::var("BAID_TEST_NEO4J_URL") else {
         return;
     };
@@ -47,11 +47,11 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
             .args(["load", "--target", "bolt", "--dataset"])
             .arg(&ds),
     );
-    let report = |mode| {
+    let report = |mode: &str| {
         root.join("reports")
             .join(format!("{}-{mode}-bolt.json", manifest.name))
     };
-    for mode in ["off", "cache-only"] {
+    for mode in ["off", "cache-only", "prefetch"] {
         let mut cmd = cli();
         cmd.args([
             "replay",
@@ -72,7 +72,7 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
         .arg(&trace)
         .arg("--out")
         .arg(root);
-        if mode == "cache-only" {
+        if mode != "off" {
             cmd.arg("--baid-bin").arg(&bin);
         }
         exec(&mut cmd);
@@ -84,6 +84,13 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
                 .arg("--check")
                 .arg(report(mode)),
         );
+    }
+    let prefetch: memharness::report::Report =
+        serde_json::from_slice(&std::fs::read(report("prefetch")).unwrap()).unwrap();
+    for run in prefetch.warmup.iter().chain(&prefetch.runs) {
+        let c = run.prefetch.unwrap();
+        assert_eq!(c.fills, c.used + c.wasted + c.pending);
+        assert!(run.cache_recalls.is_some());
     }
     let cached_report: memharness::report::Report =
         serde_json::from_slice(&std::fs::read(report("cache-only")).unwrap()).unwrap();
@@ -101,18 +108,18 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
             "repeated recall served from cache"
         );
     }
-    let compare = || {
+    let compare = |mode: &str| {
         let mut cmd = cli();
         cmd.arg("compare")
             .arg("--off")
             .arg(report("off"))
-            .arg("--cache-only")
-            .arg(report("cache-only"))
+            .arg(format!("--{mode}"))
+            .arg(report(mode))
             .arg("--root")
             .arg(root);
         cmd
     };
-    let counts: Value = serde_json::from_slice(&exec(&mut compare()).stdout).unwrap();
+    let counts: Value = serde_json::from_slice(&exec(&mut compare("cache-only")).stdout).unwrap();
     let runs = counts["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2);
     for r in runs {
@@ -125,9 +132,72 @@ fn cache_replay_checks_both_modes_and_the_paired_cli_report() {
         assert_eq!(r["cache_errors"], 0);
         assert_eq!(r["off_errors"], 0);
     }
+    let output = exec(&mut compare("prefetch"));
+    let paired: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(paired["cache_mode"], "prefetch");
+    assert_eq!(paired["t28"].get("halved"), Some(&Value::Null));
+    assert_eq!(
+        paired["runs"][0]["successful_pairs"],
+        manifest.counts.recalls
+    );
+    let lean = || {
+        Command::new("lean")
+            .arg("--run")
+            .arg("tests/lean/ReplayReport.lean")
+            .arg(root)
+            .arg(report("prefetch"))
+            .output()
+            .unwrap()
+    };
+    let check_lean = std::env::var_os("BAID_TEST_LEAN").is_some();
+    if check_lean {
+        let checked = lean();
+        assert!(checked.status.success(), "{checked:?}");
+        let path = root.join("comparison.json");
+        std::fs::write(&path, output.stdout).unwrap();
+        exec(
+            Command::new("lean")
+                .args(["--run", "tests/lean/CacheComparison.lean"])
+                .arg(root)
+                .arg(report("off"))
+                .arg(root)
+                .arg(report("prefetch"))
+                .arg(path),
+        );
+        println!("Lean verified prefetch counters, timing and paired answers");
+    }
+    let scrape = root.join(&prefetch.header.raw[1]).with_extension("prom");
+    // Even a valid snapshot with a changed start count must invalidate the report.
+    let raw = std::fs::read_to_string(&scrape).unwrap();
+    // Scaled gaps can suppress every start. The executor must still see proposals.
+    assert!(raw
+        .lines()
+        .any(|line| line.starts_with("baid_prefetch_tasks_total{")
+            && line.rsplit_once(' ').is_some_and(|(_, n)| n != "0")));
+    let starts = prefetch.runs[0].prefetch.unwrap().starts;
+    let key = "baid_prefetch_starts_total";
+    std::fs::write(
+        scrape,
+        raw.replace(&format!("{key} {starts}"), &format!("{key} {}", starts + 1)),
+    )
+    .unwrap();
+    assert!(!cli()
+        .arg("report")
+        .arg("--root")
+        .arg(root)
+        .arg("--check")
+        .arg(report("prefetch"))
+        .output()
+        .unwrap()
+        .status
+        .success());
+    if check_lean {
+        assert!(!lean().status.success(), "Lean accepted a changed scrape");
+        println!("Lean rejected tampered prefetch evidence");
+    }
     let path = report("off");
     let mut changed: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     changed["header"]["trace"]["blake3"] = "another trace".into();
     std::fs::write(path, serde_json::to_vec(&changed).unwrap()).unwrap();
-    assert!(!compare().output().unwrap().status.success());
+    assert!(!compare("cache-only").output().unwrap().status.success());
 }
