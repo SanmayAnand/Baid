@@ -38,6 +38,7 @@ struct Agreement {
     comparable_text_pairs: u64,
     ordered_text_matches: u64,
     cache_hits: u64,
+    cache_partials: u64,
     cache_misses: u64,
 }
 
@@ -76,6 +77,7 @@ impl Agreement {
                 .context("missing cache source on successful recall")?
             {
                 CacheSource::Hit => self.cache_hits += 1,
+                CacheSource::Partial => self.cache_partials += 1,
                 CacheSource::Miss => self.cache_misses += 1,
             }
         }
@@ -251,6 +253,9 @@ mod tests {
         );
         assert_eq!((a.comparable_text_pairs, a.ordered_text_matches), (1, 1));
         assert_eq!((a.cache_hits, a.cache_misses), (1, 2));
+        cached.cache = Some(CacheSource::Partial);
+        a.observe(&row(1), &cached).unwrap();
+        assert_eq!((a.cache_hits, a.cache_partials, a.cache_misses), (1, 1, 2));
     }
 
     #[test]

@@ -110,3 +110,65 @@ async fn batch_trace() {
     assert_eq!(r[0], r[1]);
     assert_eq!(counters(), (lists + 1, gets + 2));
 }
+
+#[tokio::test]
+async fn cached_s3_payload_keeps_the_scan_order_and_label_fallback() {
+    let b = S3Backend::with_store(
+        Arc::new(object_store::memory::InMemory::new()),
+        "reuse",
+        Duration::from_secs(5),
+        16,
+    );
+    let t = TenantId::new("t").unwrap();
+    let e = EntityId::new("a").unwrap();
+    for text in ["alpha", "alpha beta"] {
+        b.write(
+            &t,
+            &Fact {
+                text: text.into(),
+                entities: vec![e.clone()],
+                labels: vec![],
+                as_of: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let n = b
+        .query_batch(
+            &t,
+            &[BackendQuery::Neighbourhood {
+                entity: e.clone(),
+                hops: 1,
+                limit: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    let cached = [baid_core::Neighbourhood {
+        entity: &e,
+        items: &n[0].items,
+        under_limit: false,
+    }];
+    let mut q = BackendQuery::Search {
+        text: "alpha beta".into(),
+        filters: Filters {
+            entity_ids: vec![e.clone()],
+            ..Default::default()
+        },
+        limit: 10,
+    };
+    let direct = b.query_batch(&t, std::slice::from_ref(&q)).await.unwrap();
+    let got = b.search_cached(&t, &q, &cached).await.unwrap().unwrap();
+    assert_eq!(got, direct[0]);
+    assert_eq!(got.items.len(), 2);
+    assert!(got
+        .items
+        .iter()
+        .any(|i| Arc::ptr_eq(&i.text, &n[0].items[0].text)));
+    if let BackendQuery::Search { filters, .. } = &mut q {
+        filters.labels.push("external".into());
+    }
+    assert!(b.search_cached(&t, &q, &cached).await.unwrap().is_none());
+}

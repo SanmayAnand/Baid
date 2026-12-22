@@ -32,6 +32,7 @@ structure Counts where
   texts : Nat := 0
   sameText : Nat := 0
   hits : Nat := 0
+  partials : Nat := 0
   misses : Nat := 0
   offErrors : Nat := 0
   cacheErrors : Nat := 0
@@ -49,6 +50,7 @@ def observe (c : Counts) (a b : Json) : Except String Counts := do
   if be.isNone then
     match ← b.getObjValAs? String "cache" with
     | "hit" => c := { c with hits := c.hits + 1 }
+    | "partial" => c := { c with partials := c.partials + 1 }
     | "miss" => c := { c with misses := c.misses + 1 }
     | s => throw s!"unknown cache outcome {s}"
   if ae.isSome || be.isSome then return c
@@ -60,6 +62,8 @@ def observe (c : Counts) (a b : Json) : Except String Counts := do
   | _, _ => return c
 
 def verify (c : Counts) (j : Json) : Except String Unit := do
+  if c.partials > 0 || (j.getObjVal? "cache_partials").isOk then
+    unless (← j.getObjValAs? Nat "cache_partials") == c.partials do throw "wrong partial count"
   for (k, expected) in [("recall_pairs", c.pairs), ("successful_pairs", c.ok),
     ("ordered_id_matches", c.ids), ("comparable_text_pairs", c.texts), ("ordered_text_matches", c.sameText),
     ("cache_hits", c.hits), ("cache_misses", c.misses), ("off_errors", c.offErrors), ("cache_errors", c.cacheErrors)] do
