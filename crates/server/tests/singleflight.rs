@@ -676,6 +676,24 @@ async fn speculative_reads_are_isolated_from_demand() {
     }
 }
 
+async fn warm_account(e: &Engine, t: &Tenant, store: &RamStore) -> Arc<baid_core::CacheEntry> {
+    use baid_core::CacheStore;
+    e.prefetch().enable();
+    let r = req("reader", "renewal");
+    e.recall(t, r.clone()).await.unwrap();
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let warm = e.recall(t, r).await.unwrap();
+    let nkey = &warm.predictions[0].key;
+    for _ in 0..64 {
+        if store.contains(nkey) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    e.prefetch().shutdown().await;
+    store.get(nkey).await.unwrap()
+}
+
 /// One real one-hop fill, followed by a different search. The direct answer
 /// is an independent reference for the entire packed reply in every case.
 #[tokio::test(start_paused = true)]
@@ -697,20 +715,7 @@ async fn partial_trace() {
             &["account"],
         );
         b.seed(&t.id, "billing two", &["other"]);
-        e.prefetch().enable();
-        let r = req("reader", "renewal");
-        e.recall(&t, r.clone()).await.unwrap();
-        advance(Duration::from_millis(500)).await;
-        let warm = e.recall(&t, r).await.unwrap();
-        let nkey = &warm.predictions[0].key;
-        for _ in 0..64 {
-            if store.contains(nkey) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        e.prefetch().shutdown().await;
-        let source = store.get(nkey).await.unwrap();
+        let source = warm_account(&e, &t, &store).await;
         assert!(source.speculative);
         assert_eq!(source.items.len(), 2);
         advance(Duration::from_secs(2)).await;
@@ -770,24 +775,13 @@ async fn partial_trace() {
 
 #[tokio::test(start_paused = true)]
 async fn mixed_search_keeps_the_fresh_entity_at_its_own_read_version() {
-    use baid_core::{CacheOutcome, CacheStore};
+    use baid_core::CacheOutcome;
     let b = Arc::new(MemoryBackend::new());
     let (e, store) = engine_and_store(b.clone());
     let t = tenant();
     b.seed(&t.id, "renewal", &["account"]);
     b.seed(&t.id, "billing account", &["account"]);
-    e.prefetch().enable();
-    let r = req("reader", "renewal");
-    e.recall(&t, r.clone()).await.unwrap();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let warm = e.recall(&t, r).await.unwrap();
-    for _ in 0..64 {
-        if store.contains(&warm.predictions[0].key) {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    e.prefetch().shutdown().await;
+    warm_account(&e, &t, &store).await;
     e.remember(
         &t,
         &SessionId::new("writer").unwrap(),
