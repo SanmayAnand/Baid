@@ -7,7 +7,7 @@ who reviews which folder. The work plan, with task ids and status, is
 
 ## Setup
 
-You need Rust (stable, 1.91 or newer; `rust-toolchain.toml` picks it), [just](https://github.com/casey/just),
+You need Rust (stable, 1.95 or newer; `rust-toolchain.toml` picks it), [just](https://github.com/casey/just),
 Docker (for the local stack, later) and, optionally, [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
 
 ```bash

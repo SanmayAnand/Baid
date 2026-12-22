@@ -4,7 +4,8 @@ name: Nightly
 # with many more cases, the workspace on the minimum supported Rust and on beta, advisories
 # published since the last change, and the adapters against live Neo4j and S3. GitHub emails
 # a failed scheduled run to whoever last changed the schedule. Run it by hand from the
-# Actions tab, with any number of cases. A pull request that changes this file runs it once.
+# Actions tab, with any number of cases. A pull request that changes this file or the
+# dependencies runs it too, so one that raises the minimum Rust fails before it merges.
 
 on:
   schedule:
@@ -17,6 +18,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/nightly.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
 
 permissions:
   contents: read
@@ -52,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         # The workspace's rust-version, and the next stable release.
-        toolchain: ["1.91", beta]
+        toolchain: ["1.95", beta]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
