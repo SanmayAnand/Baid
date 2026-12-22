@@ -103,7 +103,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 ### Phase 5: packing and prediction (track A)
 - [~] **T29** Ranked whole-item packing, stable score ties, conservative deduplication and shared `cl100k_base` counts (#163, #164). Lean checks 256 cases. The G33 baseline refresh is tracked under #163.
 - [ ] **T30** Transition and popularity predictors, and the ensemble.
-- [ ] **T31** Partial hits through neighbourhood entries.
+- [x] **T31** Partial hits through fresh one-hop entries (#170). Only packed facts promote a fill. Lean checks 128 demand cases and verifies separate partial counts in replay reports. The full latency target remains under T28.
 
 ### Phase 6: surfaces
 - [x] **T32** MCP server (rmcp, ADR-019): `recall`, `remember` and `why` tools over the stdio bridge (`baid mcp`, P3) and as stateless Streamable HTTP at `/mcp` on the public listener. Each `/mcp` request carries the API key and a `BAiD-Session` header, and its tool call runs through the public `/v1` routes in process (`tests/mcp_http.rs`).
