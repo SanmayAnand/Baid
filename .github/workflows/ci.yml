@@ -66,6 +66,11 @@ jobs:
         run: |
           cargo test --locked --workspace --test singleflight session_window_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/window.log"
           lean --run crates/server/tests/lean/SessionWindow.lean "$RUNNER_TEMP/window.log"
+      - name: Check learned transitions and popularity with Lean
+        shell: bash
+        run: |
+          cargo test --locked -p predict --test learning -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/learning.log"
+          lean --run crates/predict/tests/lean/Learning.lean "$RUNNER_TEMP/learning.log"
       - name: Check neighbourhood proposals against Lean
         shell: bash
         run: |

@@ -1,4 +1,7 @@
-//! Local next-query prediction (ADR-003). No backend calls or per-tenant learned state.
+//! Local next-query prediction (ADR-003). No backend calls.
+
+mod learn;
+pub use learn::{ensemble, Model};
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -109,6 +112,6 @@ impl Predictor for Neighbour {
         Self::candidates(&view.tenant, &view.adapter, &view.entities, k)
     }
 
-    // Learning class transitions belongs to T30.
+    // MRU itself is stateless. The tenant model learns across sessions.
     fn observe(&self, _: &TenantId, _: Option<&QueryClass>, _: &QueryClass) {}
 }
