@@ -359,10 +359,10 @@ struct Load {
 impl Load {
     async fn run(mut self, reads: Option<(WriteSeq, Option<Duration>)>) -> LoadResult {
         // Even in cache bypass the ledger needs the view from before the call.
-        let mut view = self.read_view();
+        let view = self.read_view();
         let mut sources = Vec::new();
-        let result = if let (Some((floor, age)), Some(v)) = (reads, view.as_mut()) {
-            self.partial(floor, age, v, &mut sources).await?
+        let result = if let (Some((floor, age)), Some(_)) = (reads, &view) {
+            self.partial(floor, age, &mut sources).await?
         } else {
             None
         };
@@ -372,7 +372,10 @@ impl Load {
         };
         if let Some(v) = &view {
             if !TenantEpochs::is_bypass(self.epoch) {
-                self.store(&items, v.cache_seq(), false).await;
+                let at = sources
+                    .iter()
+                    .fold(v.cache_seq(), |at, s| at.min(s.entry.loaded_at));
+                self.store(&items, at, false).await;
             }
         }
         Ok(Arc::new(Loaded {
@@ -802,7 +805,7 @@ impl Engine {
                     req,
                     CacheOutcome::Hit,
                     Some(age),
-                    Some(&ReadView::at(e.loaded_at)),
+                    Some((&ReadView::at(e.loaded_at), &[])),
                 ));
             }
         }
@@ -824,7 +827,7 @@ impl Engine {
                             req,
                             CacheOutcome::Miss,
                             None,
-                            Some(&ReadView::at(e.loaded_at)),
+                            Some((&ReadView::at(e.loaded_at), &[])),
                         ));
                     }
                 }
@@ -852,7 +855,7 @@ impl Engine {
                     req,
                     CacheOutcome::Miss,
                     None,
-                    load.view.as_ref(),
+                    load.view.as_ref().map(|v| (v, load.sources.as_slice())),
                 );
                 self.credit_neighbours(&mut reply, &load.sources);
                 Ok(reply)
@@ -908,7 +911,7 @@ impl Engine {
             req,
             CacheOutcome::Stale,
             Some(age),
-            Some(&ReadView::at(e.loaded_at)),
+            Some((&ReadView::at(e.loaded_at), &[])),
         ))
     }
 
@@ -959,14 +962,15 @@ impl Engine {
         req: &RecallRequest,
         outcome: CacheOutcome,
         age: Option<Duration>,
-        view: Option<&ReadView>,
+        view: Option<(&ReadView, &[partial::Source])>,
     ) -> Recall {
         let packed = self
             .fo
             .run(Component::Packer, || self.packer.pack(items, req.budget))
             .unwrap_or_else(|| fallback_pack(items, req.budget));
         self.fo.counters().count_packed(&packed);
-        if let Some(view) = view {
+        if let Some((view, sources)) = view {
+            let versions = partial::versions(sources, &packed);
             let shown = packed.items.iter().flat_map(|i| i.entities.iter());
             let asked = req.filters.entity_ids.iter();
             let lock = self.guarded_lock(t);
@@ -975,8 +979,13 @@ impl Engine {
                 .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
             let now = clock_now();
             self.fo.run(Component::Sessions, || {
+                let fresh = asked.chain(shown).filter(|id| !versions.contains_key(*id));
                 self.sessions
-                    .note_read_view(&t.id, &req.session, asked.chain(shown), view, now);
+                    .note_read_view(&t.id, &req.session, fresh, view, now);
+                for (id, at) in versions {
+                    self.sessions
+                        .note_read_view(&t.id, &req.session, [id], &ReadView::at(at), now);
+                }
             });
         }
         Recall {

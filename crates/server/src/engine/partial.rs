@@ -7,7 +7,7 @@ use baid_core::{Neighbourhood, TokenBudget};
 pub(super) struct Source {
     key: Key,
     entity: EntityId,
-    entry: Arc<CacheEntry>,
+    pub(super) entry: Arc<CacheEntry>,
 }
 
 impl Load {
@@ -15,7 +15,6 @@ impl Load {
         &mut self,
         floor: WriteSeq,
         max_age: Option<Duration>,
-        view: &mut ReadView,
         sources: &mut Vec<Source>,
     ) -> Result<Option<Vec<MemoryItem>>, BackendError> {
         let BackendQuery::Search { filters, .. } = &self.query else {
@@ -96,16 +95,43 @@ impl Load {
         // A derived query must never outlive or advance the read credit of
         // its oldest input, including entries used to rule out matches.
         let mut expires = self.now.checked_add(self.ttl).unwrap_or(self.now);
-        let mut at = view.cache_seq();
         for s in &found {
             self.now = self.now.min(s.entry.created_at);
             expires = expires.min(s.entry.expires_at);
-            at = at.min(s.entry.loaded_at);
         }
         self.ttl = expires.saturating_duration_since(self.now);
-        *view = ReadView::at(at);
         *sources = found;
         Ok(Some(result.items))
+    }
+}
+
+/// Preserve the actual view of each entity. One old cached account must
+/// not make a fresh result for another account look stale to the guard.
+pub(super) fn versions<'a>(
+    sources: &'a [Source],
+    packed: &'a PackedContext,
+) -> std::collections::HashMap<&'a EntityId, WriteSeq> {
+    let mut versions = std::collections::HashMap::new();
+    for s in sources {
+        let shown = packed
+            .items
+            .iter()
+            .filter(|item| s.supplied(item))
+            .flat_map(|item| item.entities.iter());
+        for id in std::iter::once(&s.entity).chain(shown) {
+            let v = versions.entry(id).or_insert(s.entry.loaded_at);
+            *v = (*v).min(s.entry.loaded_at);
+        }
+    }
+    versions
+}
+
+impl Source {
+    fn supplied(&self, item: &MemoryItem) -> bool {
+        self.entry
+            .items
+            .iter()
+            .any(|i| i.id == item.id && Arc::ptr_eq(&i.text, &item.text))
     }
 }
 
@@ -117,12 +143,7 @@ impl Engine {
         let mut credited = std::collections::HashSet::new();
         let now = clock_now();
         for item in &reply.packed.items {
-            let Some(s) = sources.iter().find(|s| {
-                s.entry
-                    .items
-                    .iter()
-                    .any(|i| i.id == item.id && Arc::ptr_eq(&i.text, &item.text))
-            }) else {
+            let Some(s) = sources.iter().find(|s| s.supplied(item)) else {
                 continue;
             };
             if !credited.insert(&s.key) {
