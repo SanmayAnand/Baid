@@ -36,6 +36,21 @@ pub trait Backend: Send + Sync + 'static {
         queries: &[BackendQuery],
     ) -> Result<Vec<BackendResult>, BackendError>;
 
+    /// Optionally answer a search using fresh one-hop data from this tenant
+    /// and adapter. Preserve the ordinary search's filters, ranking and limit.
+    /// Return a complete answer, cloning the text Arc of each reused item so
+    /// the engine can credit the supplying entry after packing. Return None
+    /// to decline before doing I/O. Never assume a capped result is complete.
+    async fn search_cached(
+        &self,
+        tenant: &TenantId,
+        query: &BackendQuery,
+        cached: &[crate::Neighbourhood<'_>],
+    ) -> Result<Option<BackendResult>, BackendError> {
+        let _ = (tenant, query, cached);
+        Ok(None)
+    }
+
     /// Stores a fact. Returns only after the backend has acknowledged it durably.
     async fn write(&self, tenant: &TenantId, fact: &Fact) -> Result<WriteAck, BackendError>;
 

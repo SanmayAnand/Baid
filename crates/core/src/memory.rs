@@ -253,6 +253,62 @@ fn run(entries: &[Entry], q: &BackendQuery) -> BackendResult {
     BackendResult { items: hits }
 }
 
+// The in-memory one-hop scan is exhaustive below its limit. Search those
+// facts locally and query only the remaining entities. Both halves use run()
+// so scoring and the time filter stay identical to an ordinary search.
+fn from_neighbours(
+    backend: &MemoryBackend,
+    tenant: &TenantId,
+    query: &BackendQuery,
+    cached: &[crate::Neighbourhood<'_>],
+) -> Option<BackendResult> {
+    let BackendQuery::Search {
+        text,
+        filters,
+        limit,
+    } = query
+    else {
+        return None;
+    };
+    if !filters.labels.is_empty()
+        || cached.is_empty()
+        || cached
+            .iter()
+            .any(|c| !c.under_limit || !filters.entity_ids.contains(c.entity))
+    {
+        return None;
+    }
+    let mut unique = std::collections::HashSet::new();
+    let local: Vec<_> = cached
+        .iter()
+        .flat_map(|c| c.items)
+        .filter(|item| unique.insert(&item.id))
+        .map(|item| Entry {
+            item: item.clone(),
+            labels: Vec::new(),
+        })
+        .collect();
+    let mut result = run(&local, query);
+    let mut rest = filters.clone();
+    rest.entity_ids
+        .retain(|id| !cached.iter().any(|c| c.entity == id));
+    if !rest.entity_ids.is_empty() {
+        let missing = BackendQuery::Search {
+            text: text.clone(),
+            filters: rest,
+            limit: *limit,
+        };
+        let remote = backend.query_now(tenant, &[missing]).pop()?;
+        result.items.extend(remote.items);
+        result
+            .items
+            .sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+        result.items.dedup_by(|a, b| a.id == b.id);
+        result.items.truncate(usize::from(*limit));
+    }
+    Some(result)
+}
+
 #[async_trait]
 impl Backend for MemoryBackend {
     fn id(&self) -> AdapterId {
@@ -278,6 +334,15 @@ impl Backend for MemoryBackend {
         Ok(self.query_now(tenant, queries))
     }
 
+    async fn search_cached(
+        &self,
+        tenant: &TenantId,
+        query: &BackendQuery,
+        cached: &[crate::Neighbourhood<'_>],
+    ) -> Result<Option<BackendResult>, BackendError> {
+        Ok(from_neighbours(self, tenant, query, cached))
+    }
+
     async fn write(&self, tenant: &TenantId, fact: &Fact) -> Result<WriteAck, BackendError> {
         Ok(self.write_now(tenant, fact))
     }
@@ -300,5 +365,61 @@ impl Backend for MemoryBackend {
         node: &NodeId,
     ) -> Result<Option<MemoryItem>, BackendError> {
         Ok(self.retract_now(tenant, node))
+    }
+}
+
+#[cfg(test)]
+mod reuse {
+    use super::*;
+    use crate::{Filters, Neighbourhood};
+
+    #[test]
+    fn merge_is_the_original_top_k_even_with_shared_facts() {
+        let b = MemoryBackend::new();
+        let t = TenantId::new("t").unwrap();
+        let a = EntityId::new("a").unwrap();
+        let z = EntityId::new("z").unwrap();
+        b.seed(&t, "red", &["a"]);
+        b.seed(&t, "red blue", &["a", "z"]);
+        b.seed(&t, "blue", &["z"]);
+        let items = b.query_now(
+            &t,
+            &[BackendQuery::Neighbourhood {
+                entity: a.clone(),
+                hops: 1,
+                limit: 40,
+            }],
+        );
+        let n = Neighbourhood {
+            entity: &a,
+            items: &items[0].items,
+            under_limit: true,
+        };
+        for limit in 1..=4 {
+            let mut q = BackendQuery::Search {
+                text: "red blue".into(),
+                filters: Filters {
+                    entity_ids: vec![a.clone(), z.clone()],
+                    ..Default::default()
+                },
+                limit,
+            };
+            let direct = b.query_now(&t, std::slice::from_ref(&q));
+            assert_eq!(from_neighbours(&b, &t, &q, &[n]), Some(direct[0].clone()));
+            assert!(from_neighbours(
+                &b,
+                &t,
+                &q,
+                &[Neighbourhood {
+                    under_limit: false,
+                    ..n
+                }]
+            )
+            .is_none());
+            if let BackendQuery::Search { filters, .. } = &mut q {
+                filters.labels.push("private".into());
+            }
+            assert!(from_neighbours(&b, &t, &q, &[n]).is_none());
+        }
     }
 }

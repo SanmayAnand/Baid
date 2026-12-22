@@ -14,6 +14,18 @@ pub struct BackendResult {
     pub items: Vec<MemoryItem>,
 }
 
+/// One tenant-local, fresh one-hop result supplied to a search by the engine.
+/// Partial neighbourhoods may supply individual items, never evidence of absence.
+#[derive(Clone, Copy, Debug)]
+pub struct Neighbourhood<'a> {
+    /// Entity requested by this search.
+    pub entity: &'a EntityId,
+    /// Facts in the corresponding neighbourhood, before packing.
+    pub items: &'a [MemoryItem],
+    /// The result was shorter than the requested one-hop limit.
+    pub under_limit: bool,
+}
+
 /// A durable fact to store, sent by `remember`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fact {
