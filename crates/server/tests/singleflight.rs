@@ -898,6 +898,79 @@ async fn learned_search_refills_the_exact_key_and_demand_promotes_it() {
     e.prefetch().shutdown().await;
 }
 
+/// A session's own write makes every search it cached unservable for it. The refresh
+/// reloads them after the write, so the next repeat hits, and never with pre-write data.
+#[tokio::test(start_paused = true)]
+async fn own_write_refreshes_the_sessions_recent_searches() {
+    use baid_core::{CacheOutcome, CacheStore, Key};
+
+    for (case, prefetch) in [("untouched", true), ("touched", true), ("off", false)] {
+        let mut b = Gated::new();
+        Arc::get_mut(&mut b).unwrap().supports_neighbours = false;
+        let (e, store) = engine_and_store(b.clone());
+        let t = tenant();
+        b.inner.seed(&t.id, "renewal", &["account"]);
+        b.open();
+        if prefetch {
+            e.prefetch().enable();
+        }
+        let r = req("reader", "renewal");
+        let key = Key::derive(&t.id, &b.id(), &r.backend_query());
+        e.recall(&t, r.clone()).await.unwrap();
+        // A second request teaches the session its think time.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            e.recall(&t, r.clone()).await.unwrap().outcome,
+            CacheOutcome::Hit
+        );
+        let before = store.get(&key).await.unwrap();
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let (text, entity) = match case {
+            "touched" => ("renewal moved to May", "account"),
+            _ => ("unrelated note", "invoice"),
+        };
+        let calls = b.query_calls.load(Ordering::SeqCst);
+        e.remember(&t, &r.session, fact(text, entity))
+            .await
+            .unwrap();
+        for _ in 0..32 {
+            if store
+                .get(&key)
+                .await
+                .is_some_and(|now| !Arc::ptr_eq(&now, &before))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let refreshed = u64::from(prefetch);
+        assert_eq!(
+            b.query_calls.load(Ordering::SeqCst),
+            calls + refreshed as usize,
+            "{case}"
+        );
+        assert_eq!(store.prefetch_stats().pending(), refreshed, "{case}");
+
+        let next = e.recall(&t, r.clone()).await.unwrap();
+        let expected = if prefetch {
+            CacheOutcome::Hit
+        } else {
+            CacheOutcome::Miss
+        };
+        assert_eq!(next.outcome, expected, "{case}");
+        assert_eq!(store.prefetch_stats().used, refreshed, "{case}");
+        let texts: Vec<_> = next.packed.items.iter().map(|i| i.text.as_ref()).collect();
+        assert_eq!(texts.contains(&"renewal moved to May"), case == "touched");
+        // Another session, with no write of its own, still hits.
+        assert_eq!(
+            e.recall(&t, req("other", "renewal")).await.unwrap().outcome,
+            CacheOutcome::Hit,
+            "{case}"
+        );
+        e.prefetch().shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn learned_search_never_crosses_a_session_or_backend_boundary() {
     for boundary in [

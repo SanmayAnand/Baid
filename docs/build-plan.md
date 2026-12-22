@@ -98,7 +98,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [x] **T25** Per-tenant token buckets, a server-wide concurrency cap and automatic cooldown on failed or late speculative reads. One token buys one adapter attempt. Lean checks 2,160 budget decisions.
 - [x] **T26** Track first demand promotion, unused departure and pending fills across tenant reloads. The admin scrape exposes precision and waste. Lean checks 2,500 cache transitions.
 - [x] **T27** Bolt groups up to 16 reads per statement with parameterized `UNWIND`. S3 shares prefix listings and whole item GETs within each tenant chunk. Lean checks 256 ordered batches. The G26 offline loader is tracked separately under #146.
-- [~] **T28** Replay mode `prefetch` and Lean checks implemented (#150). Target a 50% cut in median task memory wait against `off` across all four profiles.
+- [~] **T28** Replay mode `prefetch` and Lean checks implemented (#150). Target a 50% cut in median task memory wait against `off` across all four profiles. A session's own write no longer strands its cached searches: an acknowledged `remember` reloads them in the following think time (#182). The uniform trace has no exact repeats, so it can only gain from reusing neighbourhood data, and on Bolt a partial hit still runs the full search.
 
 ### Phase 5: packing and prediction (track A)
 - [x] **T29** Ranked packing, stable ties, conservative deduplication and shared `cl100k_base` counts (#164, #165). Lean checks 256 ranking cases and per-recall budgets. [G33 measurements](../bench/reports/t29/README.md) show no meaningful token savings on the fixed traces.

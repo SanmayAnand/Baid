@@ -13,6 +13,8 @@ use super::{Sessions, State, MAX_SEEN_PER_SESSION};
 
 const WINDOW: usize = 16;
 type SavedSearch = (u64, Arc<BackendQuery>);
+/// Searches to reload, with the think-time window and work token they are bound to.
+pub type Refresh = (Vec<Arc<BackendQuery>>, (Duration, CancellationToken));
 
 /// Snapshot produced only for the newest response in this session incarnation.
 #[derive(Default)]
@@ -215,6 +217,35 @@ impl Sessions {
                 .get_or_insert_with(CancellationToken::new)
                 .child_token(),
         ))
+    }
+
+    /// After this session's own write: its distinct recent searches saved under `epoch`,
+    /// newest first, at most `limit`, bound to the current response's work token and
+    /// think time. None while a recall is pending or before a think time is known.
+    pub fn refresh_window(
+        &self,
+        tenant: &TenantId,
+        session: &SessionId,
+        epoch: u64,
+        limit: usize,
+    ) -> Option<Refresh> {
+        let mut state = self.map.get_mut(&(tenant.clone(), session.clone()))?;
+        let w = state.window.as_mut().filter(|w| w.ready)?;
+        let think = w.think_time?;
+        let mut searches: Vec<Arc<BackendQuery>> = Vec::new();
+        for (saved_epoch, query) in w.recent.iter().rev().filter_map(|(_, s)| s.as_ref()) {
+            if searches.len() == limit {
+                break;
+            }
+            if *saved_epoch == epoch && !searches.iter().any(|q| q == query) {
+                searches.push(Arc::clone(query));
+            }
+        }
+        let token = w
+            .work
+            .get_or_insert_with(CancellationToken::new)
+            .child_token();
+        Some((searches, (think, token)))
     }
 
     /// Snapshot on demand. A caller can cancel its own child without cancelling siblings.
