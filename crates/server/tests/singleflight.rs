@@ -116,7 +116,7 @@ fn engine(backend: Arc<Gated>) -> Arc<Engine> {
     engine_and_store(backend).0
 }
 
-fn engine_and_store(backend: Arc<Gated>) -> (Arc<Engine>, Arc<RamStore>) {
+fn engine_and_store(backend: Arc<dyn Backend>) -> (Arc<Engine>, Arc<RamStore>) {
     let t = TenantId::new("acme").unwrap();
     let store = Arc::new(RamStore::new(Arc::new(SystemClock)));
     store.add_tenant(t.clone(), TierConfig::with_capacity(16 << 20));
@@ -676,8 +676,134 @@ async fn speculative_reads_are_isolated_from_demand() {
     }
 }
 
-/// Searches do not yet consume partial neighbourhoods. Seed an exact-key
-/// prediction so the real foreground path can either accept or reject it.
+async fn warm_account(e: &Engine, t: &Tenant, store: &RamStore) -> Arc<baid_core::CacheEntry> {
+    use baid_core::CacheStore;
+    e.prefetch().enable();
+    let r = req("reader", "renewal");
+    e.recall(t, r.clone()).await.unwrap();
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let warm = e.recall(t, r).await.unwrap();
+    let nkey = &warm.predictions[0].key;
+    for _ in 0..64 {
+        if store.contains(nkey) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    e.prefetch().shutdown().await;
+    store.get(nkey).await.unwrap()
+}
+
+/// One real one-hop fill, followed by a different search. The direct answer
+/// is an independent reference for the entire packed reply in every case.
+#[tokio::test(start_paused = true)]
+async fn partial_trace() {
+    use baid_core::{CacheOutcome, CacheStore, Key, Packer};
+    use tokio::time::advance;
+
+    println!();
+    for i in 0..128 {
+        let b = Arc::new(MemoryBackend::new());
+        let (e, store) = engine_and_store(b.clone());
+        let t = tenant();
+        let a = EntityId::new("account").unwrap();
+        let long = "billing ".repeat(100);
+        b.seed(&t.id, "renewal", &["account"]);
+        b.seed(
+            &t.id,
+            if i & 16 == 0 { "billing one" } else { &long },
+            &["account"],
+        );
+        b.seed(&t.id, "billing two", &["other"]);
+        let source = warm_account(&e, &t, &store).await;
+        assert!(source.speculative);
+        assert_eq!(source.items.len(), 2);
+        advance(Duration::from_secs(2)).await;
+        let mut q = req("reader", if i & 32 == 0 { "billing" } else { "absent" });
+        q.budget = TokenBudget::new(64).unwrap();
+        if i & 64 == 0 {
+            q.filters.entity_ids.push(a.clone());
+            if i & 8 != 0 {
+                q.filters.entity_ids.push(EntityId::new("other").unwrap());
+            }
+        }
+        match i % 8 {
+            1 => q.max_staleness = Some(Duration::from_secs(2)),
+            2 => q.max_staleness = Some(Duration::from_secs(1)),
+            3 => q.max_staleness = Some(Duration::ZERO),
+            4 => q.filters.labels.push("hidden".into()),
+            5 => {
+                store.mark_written(&t.id, &[a]);
+            }
+            6 => {
+                e.remember(&t, &q.session, fact("unrelated", "elsewhere"))
+                    .await
+                    .unwrap();
+            }
+            7 => q.session = SessionId::new("another").unwrap(),
+            _ => {}
+        }
+        let direct = b.query_now(&t.id, &[q.backend_query()]);
+        let reply = e.recall(&t, q.clone()).await.unwrap();
+        assert_eq!(
+            reply.packed,
+            TruncatingPacker.pack(&direct[0].items, q.budget),
+            "{i}"
+        );
+        let used = store.prefetch_stats().used;
+        let key = Key::derive(&t.id, &b.id(), &q.backend_query());
+        if reply.outcome == CacheOutcome::Partial {
+            let derived = store.get(&key).await.unwrap();
+            assert_eq!(derived.created_at, source.created_at);
+            assert!(derived.expires_at <= source.expires_at);
+            assert_eq!(reply.age, Some(Duration::from_secs(2)));
+            assert_eq!(
+                e.recall(&t, q.clone()).await.unwrap().outcome,
+                CacheOutcome::Hit
+            );
+            q.max_staleness = Some(Duration::from_secs(1));
+            assert_eq!(e.recall(&t, q).await.unwrap().outcome, CacheOutcome::Miss);
+            assert_eq!(store.prefetch_stats().used, 1);
+        }
+        println!(
+            "PARTIAL {i} {} {} {used}",
+            reply.outcome.as_str(),
+            reply.packed.items.len()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_search_keeps_the_fresh_entity_at_its_own_read_version() {
+    use baid_core::CacheOutcome;
+    let b = Arc::new(MemoryBackend::new());
+    let (e, store) = engine_and_store(b.clone());
+    let t = tenant();
+    b.seed(&t.id, "renewal", &["account"]);
+    b.seed(&t.id, "billing account", &["account"]);
+    warm_account(&e, &t, &store).await;
+    e.remember(
+        &t,
+        &SessionId::new("writer").unwrap(),
+        fact("billing update", "other"),
+    )
+    .await
+    .unwrap();
+    let mut q = req("reader", "billing");
+    q.filters.entity_ids = ["account", "other"]
+        .map(|s| EntityId::new(s).unwrap())
+        .into();
+    let reply = e.recall(&t, q.clone()).await.unwrap();
+    assert_eq!(reply.outcome, CacheOutcome::Partial);
+    assert_eq!(reply.packed.items.len(), 2);
+    let ack = e
+        .remember(&t, &q.session, fact("confirmed", "other"))
+        .await
+        .unwrap();
+    assert!(ack.stale_writes.is_empty(), "{:?}", ack.stale_writes);
+}
+
+/// Seed an exact-key prediction so the foreground path can accept or reject it.
 #[tokio::test(start_paused = true)]
 async fn only_accepted_demand_promotes_a_fill() {
     use baid_core::{CacheEntry, CacheOutcome, CacheStore, Key, LoadInfo, PutOutcome};

@@ -457,8 +457,18 @@ An exact search fill can serve a later ordinary recall.
 
 The admin `/metrics` endpoint exposes `baid_prefetch_in_flight` and
 `baid_prefetch_tasks_total` by outcome. A stored entry is a low-priority cache fill.
-Ordinary searches cannot use partial neighbourhood hits yet (T31). Enabling execution
-can add backend traffic.
+After an exact miss, a search with entity filters can consult up to eight
+fresh one-hop entries for the same tenant and adapter. A `partial` reply
+contains at least one packed fact from a neighbourhood. Only the entries
+that supplied visible facts earn credit. The derived search inherits the
+oldest input age and earliest expiry. A zero staleness limit skips reuse.
+
+The memory backend searches complete neighbourhoods locally and looks up
+uncovered entities. Bolt keeps Lucene selection and ranking, then skips
+payloads and relationship reads for known fact IDs. S3 keeps the listing
+and skips matching object reads. Memory and S3 fall back for label filters.
+These paths assume immutable fact IDs. Background execution can add traffic,
+and a partial hit can still require a backend call.
 
 The admin scrape counts each accepted speculative RAM fill once in
 `baid_prefetch_fills_total`. Its first successful promotion by a demand read increments

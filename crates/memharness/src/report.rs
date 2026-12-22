@@ -75,6 +75,8 @@ pub struct StepOut {
 pub enum CacheSource {
     /// BAiD served the complete reply from RAM.
     Hit,
+    /// A neighbourhood supplied part of the packed reply.
+    Partial,
     /// BAiD reported a miss, including callers joining a shared load.
     Miss,
 }
@@ -84,8 +86,15 @@ pub enum CacheSource {
 pub struct CacheCounts {
     /// Answers served from cache.
     pub hits: u64,
+    /// Answers that included a fact from a cached neighbourhood.
+    #[serde(default, skip_serializing_if = "no_partials")]
+    pub partials: u64,
     /// Answers classified as misses by BAiD.
     pub misses: u64,
+}
+
+fn no_partials(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Per-task distribution: median, 95th percentile and mean.
@@ -276,6 +285,7 @@ pub fn summarise_for(mode: &str, run: u32, steps: &[StepOut]) -> RunSummary {
                 if let Some(counts) = &mut s.cache_recalls {
                     match st.cache {
                         Some(CacheSource::Hit) => counts.hits += 1,
+                        Some(CacheSource::Partial) => counts.partials += 1,
                         Some(CacheSource::Miss) => counts.misses += 1,
                         None => {}
                     }
@@ -757,10 +767,25 @@ pub fn markdown(r: &Report) -> String {
     }
     if http_mode(&h.mode) {
         line("\n## Cache responses\n".into());
-        line("| measured run | hits | misses |\n|---|---|---|".into());
+        let partial = r
+            .runs
+            .iter()
+            .any(|r| r.cache_recalls.is_some_and(|c| c.partials > 0));
+        if partial {
+            line("| measured run | hits | partials | misses |\n|---|---|---|---|".into());
+        } else {
+            line("| measured run | hits | misses |\n|---|---|---|".into());
+        }
         for run in &r.runs {
             if let Some(c) = run.cache_recalls {
-                line(format!("| {} | {} | {} |", run.run, c.hits, c.misses));
+                if partial {
+                    line(format!(
+                        "| {} | {} | {} | {} |",
+                        run.run, c.hits, c.partials, c.misses
+                    ));
+                } else {
+                    line(format!("| {} | {} | {} |", run.run, c.hits, c.misses));
+                }
             }
         }
     }

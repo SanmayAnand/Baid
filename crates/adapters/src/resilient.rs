@@ -229,7 +229,20 @@ impl<B: Backend> Resilient<B> {
         cap.mul_f64(f64::from(frac) / 1_000.0)
     }
 
-    async fn call<T, F, Fut>(&self, retry: bool, mut f: F) -> Result<T, BackendError>
+    async fn call<T, F, Fut>(&self, retry: bool, f: F) -> Result<T, BackendError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, BackendError>>,
+    {
+        self.call_if(retry, f, |_| true).await
+    }
+
+    async fn call_if<T, F, Fut>(
+        &self,
+        retry: bool,
+        mut f: F,
+        completed: impl Fn(&T) -> bool,
+    ) -> Result<T, BackendError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, BackendError>>,
@@ -263,7 +276,10 @@ impl<B: Backend> Resilient<B> {
             let remaining = self.deadline.saturating_sub(start.elapsed());
             match result {
                 Ok(v) => {
-                    self.on_success();
+                    // Declining a cache hint says nothing about backend health.
+                    if completed(&v) {
+                        self.on_success();
+                    }
                     return Ok(v);
                 }
                 Err(e) if e.is_retryable() && attempt + 1 < attempts && !remaining.is_zero() => {
@@ -325,6 +341,20 @@ impl<B: Backend> Backend for Resilient<B> {
         let retry = SPECULATIVE.try_with(|_| ()).is_err();
         self.call(retry, || self.inner.query_batch(tenant, queries))
             .await
+    }
+
+    async fn search_cached(
+        &self,
+        tenant: &TenantId,
+        query: &BackendQuery,
+        cached: &[baid_core::Neighbourhood<'_>],
+    ) -> Result<Option<BackendResult>, BackendError> {
+        self.call_if(
+            true,
+            || self.inner.search_cached(tenant, query, cached),
+            Option::is_some,
+        )
+        .await
     }
 
     async fn write(&self, tenant: &TenantId, fact: &Fact) -> Result<WriteAck, BackendError> {

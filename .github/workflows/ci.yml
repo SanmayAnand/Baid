@@ -49,11 +49,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-lean
+      - name: Check partial search results and promotions with Lean
+        shell: bash
+        run: |
+          cargo test --locked -p server --test singleflight partial_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/partial.log"
+          lean --run crates/server/tests/lean/Partial.lean "$RUNNER_TEMP/partial.log"
       - name: Check ranked packing and budget accounting with Lean
         shell: bash
         run: |
           cargo test --locked -p pack --test ranking -- --nocapture --test-threads=1 > "$RUNNER_TEMP/packing.log" || { tail -25 "$RUNNER_TEMP/packing.log"; exit 1; }
           lean --run crates/pack/tests/lean/Ranking.lean "$RUNNER_TEMP/packing.log"
+      - name: Reject per-recall budget errors hidden by task totals
+        run: lean --run crates/memharness/tests/lean/RecallBudgets.lean self-test
       - name: Check coalesced S3 read batches with Lean
         shell: bash
         run: |
@@ -104,6 +111,10 @@ jobs:
           lean crates/server/tests/lean/GuardDemo.lean
           cargo test --locked -p server --test singleflight reservation_read_schedules -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/schedules.log"
           lean --run crates/server/tests/lean/RecallView.lean "$RUNNER_TEMP/schedules.log"
+      - name: Check MCP history and stale writes against Lean
+        run: |
+          cargo test --locked -p server --test mcp_http mcp_history_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/mcp-history.log"
+          lean --run crates/server/tests/lean/McpHistory.lean "$RUNNER_TEMP/mcp-history.log"
       - name: Compare OTLP batches with the Prometheus scrape
         env:
           BAID_LOG: "off"

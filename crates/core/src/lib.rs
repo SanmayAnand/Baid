@@ -18,7 +18,7 @@ pub mod units;
 #[cfg(any(test, feature = "test-util"))]
 pub mod mock;
 
-pub use backend::{BackendResult, Capabilities, Fact, Health, WriteAck};
+pub use backend::{BackendResult, Capabilities, Fact, Health, Neighbourhood, WriteAck};
 pub use config::{
     AdapterKind, AuditConfig, CacheConfig, Config, ConfigError, ConfigIssue, GuardMode,
     PrefetchConfig, ServerConfig, TelemetryConfig, TenantConfig, MAX_AUDIT_RETENTION_DAYS,

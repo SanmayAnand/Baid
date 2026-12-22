@@ -126,7 +126,9 @@ fn cache_replay_checks_all_modes_and_the_paired_cli_report() {
         assert_eq!(r["successful_pairs"], manifest.counts.recalls);
         assert_eq!(r["comparable_text_pairs"], manifest.counts.recalls);
         assert_eq!(
-            r["cache_hits"].as_u64().unwrap() + r["cache_misses"].as_u64().unwrap(),
+            r["cache_hits"].as_u64().unwrap()
+                + r["cache_partials"].as_u64().unwrap()
+                + r["cache_misses"].as_u64().unwrap(),
             manifest.counts.recalls
         );
         assert_eq!(r["cache_errors"], 0);

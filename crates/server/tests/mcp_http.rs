@@ -250,3 +250,172 @@ async fn mcp_turns_away_requests_without_a_key_or_a_session() {
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["result"]["serverInfo"]["name"], "baid", "{body}");
 }
+
+// Reuse both the entity and the session names across tenants. The id also has
+// to survive the MCP client's encoding as a single /v1 path segment.
+const ENTITY: &str = "contracts/café ?#%";
+type Agent = RunningService<RoleClient, ()>;
+
+/// Retain attribution, staleness and truncation, discarding timestamps and
+/// absolute sequence numbers (which need only be strictly newest first).
+async fn history(a: &Agent, limit: Option<u32>) -> String {
+    let mut args = json!({"entity": ENTITY});
+    if let Some(n) = limit {
+        args["limit"] = json!(n);
+    }
+    let r = call(a, "why", args).await;
+    let t = text(&r);
+    if !ok(&r) {
+        assert!(
+            t.contains("limit must be 1 to 200 (invalid_argument)"),
+            "{t}"
+        );
+        return "invalid".into();
+    }
+    let (t, _) = t.rsplit_once("\n\nBAiD's history starts at ").unwrap();
+    if t == format!("No writes to {ENTITY} are recorded.") {
+        return "empty".into();
+    }
+    let mut blocks = t.split("\n\n");
+    assert_eq!(
+        blocks.next().unwrap(),
+        format!("Writes to {ENTITY}, newest first:")
+    );
+    let mut previous = u64::MAX;
+    let mut missed_seq = None;
+    let mut rows = Vec::new();
+    for (i, block) in blocks.enumerate() {
+        if block.starts_with("Older writes left out:") {
+            rows.push("more".to_owned());
+            continue;
+        }
+        let (seq, rest) = block
+            .strip_prefix(&format!("{}. #", i + 1))
+            .unwrap()
+            .split_once(" by ")
+            .unwrap();
+        let seq = seq.parse::<u64>().unwrap();
+        assert!(seq < previous, "{t}");
+        if let Some(missed) = missed_seq.take() {
+            assert_eq!(seq, missed, "stale write must name its predecessor: {t}");
+        }
+        previous = seq;
+        let (writer, _) = rest.split_once(" at ").unwrap();
+        let mut row = writer.to_owned();
+        if let Some((_, note)) = rest.split_once('\n') {
+            let missed = note
+                .trim()
+                .strip_prefix("Stale: its writer had last read #0 and missed #")
+                .unwrap();
+            let (id, who) = missed.split_once(" by ").unwrap();
+            missed_seq = Some(id.parse::<u64>().unwrap());
+            row.push('!');
+            row.push_str(who.strip_suffix('.').unwrap());
+        }
+        rows.push(row);
+    }
+    assert!(
+        missed_seq.is_none() || rows.last().is_some_and(|r| r == "more"),
+        "{t}"
+    );
+    rows.join(",")
+}
+
+async fn save(a: &Agent, fact: &str) -> &'static str {
+    let r = call(a, "remember", json!({"fact": fact, "entities": [ENTITY]})).await;
+    let t = text(&r);
+    if !ok(&r) {
+        assert!(
+            t.starts_with("Not saved:") && t.contains("(by coder)"),
+            "{t}"
+        );
+        "refused"
+    } else {
+        assert!(t.starts_with("Saved (id "), "{t}");
+        if t.contains("Note:") {
+            assert!(
+                t.contains("changed after you last read it (by coder)"),
+                "{t}"
+            );
+            "warned"
+        } else {
+            "saved"
+        }
+    }
+}
+
+async fn read(a: &Agent, marker: &str, other: &str) -> &'static str {
+    let r = call(
+        a,
+        "recall",
+        json!({"query": "renewal", "entities": [ENTITY]}),
+    )
+    .await;
+    let t = text(&r);
+    assert!(ok(&r) && !t.contains(other), "{t}");
+    if t == "Nothing is stored about this yet." {
+        "empty"
+    } else {
+        assert!(t.contains(marker), "{t}");
+        "present"
+    }
+}
+
+#[tokio::test]
+async fn mcp_history_trace() {
+    println!(); // Separate the trace from the test harness's name prefix.
+    for depth in [1, 20] {
+        let b = baid().await;
+        for (mode, key, marker, other) in [
+            ("shadow", ACME, "amber", "violet"),
+            ("protect", GLOBEX, "violet", "amber"),
+        ] {
+            let planner = agent(&b, key, "planner").await;
+            let coder = agent(&b, key, "coder").await;
+            let trace = |op: &str, result: &str| println!("MCP {depth} {mode} {op} {result}");
+            let empty = history(&planner, None).await;
+            assert_eq!(empty, "empty");
+            trace("planner.why", &empty);
+            let initial = read(&planner, marker, other).await;
+            assert_eq!(initial, "empty");
+            trace("planner.recall", initial);
+            for i in 0..depth {
+                let fact = format!("renewal {marker} revision {i}");
+                let result = save(&coder, &fact).await;
+                assert_eq!(result, "saved");
+                trace("coder.remember", result);
+            }
+
+            // Reconnecting with the same BAiD-Session keeps the old view.
+            // Looking at history must not advance it as recall would.
+            planner.cancel().await.unwrap();
+            let planner = agent(&b, key, "planner").await;
+            trace("planner.why", &history(&planner, None).await);
+            let attempt = save(&planner, &format!("renewal {marker} outdated")).await;
+            assert_eq!(
+                attempt,
+                if mode == "shadow" {
+                    "warned"
+                } else {
+                    "refused"
+                }
+            );
+            trace("planner.remember", attempt);
+            trace("coder.why", &history(&coder, None).await);
+            let refreshed = read(&planner, marker, other).await;
+            assert_eq!(refreshed, "present");
+            trace("planner.recall", refreshed);
+            let retry = save(&planner, &format!("renewal {marker} confirmed")).await;
+            assert_eq!(retry, "saved");
+            trace("planner.remember", retry);
+            trace("planner.why", &history(&planner, None).await);
+            for n in [0, 1, 200, 201] {
+                let result = history(&planner, Some(n)).await;
+                assert_eq!(result == "invalid", !(1..=200).contains(&n));
+                trace(&format!("planner.why.{n}"), &result);
+            }
+            planner.cancel().await.unwrap();
+            coder.cancel().await.unwrap();
+        }
+    }
+}

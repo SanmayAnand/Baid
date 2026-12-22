@@ -14,6 +14,7 @@ structure Steps where
   recalls : Array Nat := #[]
   remembers : Array Nat := #[]
   hits : Nat := 0
+  partials : Nat := 0
   misses : Nat := 0
 
 def addStep (run : Nat) (result : Steps) (raw : Json) : Except String Steps := do
@@ -37,6 +38,7 @@ def addStep (run : Nat) (result : Steps) (raw : Json) : Except String Steps := d
   let source := (raw.getObjValAs? String "cache").toOption
   pure {
     hits := result.hits + (if source == some "hit" then 1 else 0)
+    partials := result.partials + (if source == some "partial" then 1 else 0)
     misses := result.misses + (if source == some "miss" then 1 else 0)
     tasks := result.tasks.insert session next
     recalls := if kind == "recall" then result.recalls.push time else result.recalls
@@ -84,6 +86,8 @@ def checkRun (summary : Json) (raw : List String) : Except String Unit := do
   if callsKey == "http_calls" then
     let cache ← summary.getObjVal? "cache_recalls"
     checkValue cache "hits" result.hits
+    if result.partials > 0 || (cache.getObjVal? "partials").isOk then
+      checkValue cache "partials" result.partials
     checkValue cache "misses" result.misses
   checkDist summary callsKey (tasks.map (·.calls))
   checkDist summary "errors_per_task" (tasks.map (·.errors))
