@@ -6,13 +6,13 @@ with `just check` green.
 
 Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
-## Current status (2026-12-18)
+## Current status (2026-12-22)
 
 - **Done:** T01–T18 (foundation, vertical slice, adapters, correctness, fail open, datasets).
   Live adapter and loader tests: `just test-live` and `.github/workflows/contract.yml`.
 - **Done:** G29, the Bolt connection desync under load (A + D, see the gaps table).
 - **Current plan:** [`docs/guard-build-plan.md`](guard-build-plan.md) (tracks, tasks and decisions since the change of direction, ADR-013). Phases 3-5 below are its acceleration track (track A).
-- **Track A:** T19-T27 done (T19 baselines in `bench/reports/`, see [the benchmark instructions](../bench/README.md)); T28 replay is implemented, with the four-profile result tracked in #150.
+- **Track A:** T19-T27 and T29-T31 done (T19 baselines in `bench/reports/`, see [the benchmark instructions](../bench/README.md)); T28 replay is implemented, with the four-profile result tracked in #150.
 - **Stale-write detection:** TG1-TG4 merged (#15, #16, #17). Contract work merged: C1 `stale_write` not retryable (#20), C2 unchecked writes (#22), C4 refusals over HTTP (#26), C3 `/metrics` (#28). The ledger-only API for store wrappers (C5, ADR-014) is done, and the LangGraph store wrapper on it (I1). TG5 is deferred.
 - **Product (P track):** the audit log and report (TG6), the MCP server over stdio and at `/mcp` (T32), the Python SDK `baid-sdk` (T33), the overhead benchmark, and "why" and "undo" (ADR-020) are done.
 - Under C8, [ADR-017](adr/017-record-the-write-on-check.md) covers direct recall replies that outlive a reservation. The Rust schedule test and Lean model check the guard on that path.
