@@ -28,6 +28,37 @@ pub(crate) struct Args {
     /// Override the raw directory for a separately archived direct-backend report.
     #[arg(long)]
     off_root: Option<PathBuf>,
+    /// Exit with failure unless the prefetch replay meets its profile's T28 target.
+    #[arg(long, requires = "prefetch", conflicts_with = "cache_only")]
+    require_target: bool,
+}
+
+/// What T28 asks of prefetch on one locality profile, against direct reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Goal {
+    /// The profile repeats questions, so prefetch must at least halve the wait.
+    Halve,
+    /// The profile repeats nothing, so prefetch may cost at most 10%.
+    NoWorse,
+}
+
+impl Goal {
+    fn of(profile: &str) -> Option<Self> {
+        match profile {
+            "uniform" => Some(Self::NoWorse),
+            "low" | "medium" | "high" => Some(Self::Halve),
+            _ => None,
+        }
+    }
+
+    fn met(self, baseline: u64, observed: u64) -> bool {
+        let (baseline, observed) = (u128::from(baseline), u128::from(observed));
+        match self {
+            Self::Halve => 2 * observed <= baseline,
+            Self::NoWorse => 10 * observed <= 11 * baseline,
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -172,6 +203,7 @@ pub(crate) fn run(args: Args) -> Result<bool> {
         "off_publication_problems": a.not_for_publication,
         "cache_publication_problems": b.not_for_publication,
     });
+    let mut passed = true;
     if mode == "prefetch" {
         // G31 uses the nearest-rank median across measured runs, excluding warm-up.
         let median_p50 = |r: &Report| {
@@ -183,23 +215,37 @@ pub(crate) fn run(args: Args) -> Result<bool> {
         let observed = median_p50(&cached)?;
         let eligible = report::publication_problems(a.runs, a.warmup, a.time_scale_permille)
             .is_empty()
+            && baseline > 0
             && [&direct, &cached].iter().all(|r| {
                 r.header.not_for_publication.is_empty()
                     && r.warmup.iter().chain(&r.runs).all(|s| s.errors == 0)
             });
+        let goal = Goal::of(&a.profile.name);
+        let met = goal
+            .filter(|_| eligible)
+            .map(|goal| goal.met(baseline, observed));
         output["cache_mode"] = mode.into();
         output["t28"] = serde_json::json!({
             "off_median_p50_us": baseline, "prefetch_median_p50_us": observed,
-            "halved": halved(baseline, observed, eligible),
+            "halved": eligible.then(|| Goal::Halve.met(baseline, observed)),
+            "goal": goal, "met": met,
         });
+        if args.require_target {
+            passed = met == Some(true);
+            eprintln!(
+                "T28 {}: direct p50 {baseline} us, prefetch p50 {observed} us, goal {goal:?}: {}",
+                a.profile.name,
+                match met {
+                    Some(true) => "met",
+                    Some(false) => "MISSED",
+                    None => "not measurable (smoke run, call errors or unknown profile)",
+                }
+            );
+        }
     }
     serde_json::to_writer_pretty(io::stdout().lock(), &output)?;
     println!();
-    Ok(true)
-}
-
-fn halved(baseline: u64, observed: u64, eligible: bool) -> Option<bool> {
-    (eligible && baseline > 0).then_some(observed <= baseline / 2)
+    Ok(passed)
 }
 
 #[cfg(test)]
@@ -207,12 +253,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn threshold_is_exact_and_excludes_smoke_runs() {
-        assert_eq!(halved(100, 50, true), Some(true));
-        assert_eq!(halved(101, 51, true), Some(false));
-        assert_eq!(halved(100, 1, false), None);
-        assert_eq!(halved(0, 0, true), None);
-        assert_eq!(halved(u64::MAX, u64::MAX, true), Some(false));
+    fn each_profile_has_an_exact_target() {
+        for p in memharness::tracegen::PROFILES {
+            let goal = Goal::of(&p.name).expect("every profile has a target");
+            // Only a trace that never repeats a question is excused from the 50% cut.
+            assert_eq!(goal == Goal::NoWorse, p.repeat == 0, "{}", p.name);
+        }
+        assert_eq!(Goal::of("other"), None);
+        for (goal, baseline, limit) in [
+            (Goal::Halve, 100, 50),
+            (Goal::Halve, 101, 50),
+            (Goal::NoWorse, 100, 110),
+            (Goal::NoWorse, 101, 111),
+        ] {
+            assert!(goal.met(baseline, limit), "{goal:?} {baseline}");
+            assert!(!goal.met(baseline, limit + 1), "{goal:?} {baseline}");
+        }
+        assert!(!Goal::Halve.met(u64::MAX, u64::MAX));
+        assert!(Goal::NoWorse.met(u64::MAX, u64::MAX));
     }
 
     fn row(run: u32) -> StepOut {

@@ -158,8 +158,31 @@ requests that share a backend load.
 
 ## T28 prefetch replay
 
-Use the T20 loop with `for mode in off cache-only prefetch`. Keep the store, trace,
-server build and settings fixed. After each profile, also run this comparison.
+The target depends on the profile. Each compares the median of the measured per-run
+p50 task waits with direct reads.
+
+| Profile | Target | Why |
+|---|---|---|
+| low, medium, high | at most half the direct wait | sessions repeat questions and move between neighbours |
+| uniform | at most 10% above the direct wait | nothing repeats, so this checks what prefetch costs when it cannot help |
+
+One command runs all of it on a dedicated machine with a clean checkout. It builds, loads
+the dataset, replays the three modes on each profile, checks every report with Rust and Lean
+and fails if a profile misses its target. Allow about four and a half hours. BAiD must be stopped.
+
+```sh
+just up
+bench/t28.sh --smoke   # a few minutes: proves the setup, measures nothing
+bench/t28.sh           # or name profiles: bench/t28.sh medium high
+```
+
+Output goes to `bench/raw/t28-<revision>/`, which is not committed. Set `OUT` to change it
+and `BACKEND_VERSION` to record the exact Neo4j version. Copy `reports/` from there to
+publish.
+
+To run the steps by hand, use the T20 loop with `for mode in off cache-only prefetch`.
+Keep the store, trace, server build and settings fixed. After each profile, also run this
+comparison.
 
 ```sh
 prefetch="bench/reports/$name-prefetch-bolt.json"
@@ -174,9 +197,10 @@ After the last reply, the harness waits for outstanding reads to finish and save
 Starts count speculative backend reads. A fill is counted as used only on its first
 demand promotion. Unused removals are wasted and entries still resident are pending.
 
-The comparison's `cache_*` fields describe the selected HTTP mode. `t28.halved` checks
-whether the median of measured per-run p50 task waits is at most half the direct value.
-It is null for scaled runs, missing warm-up, fewer than three runs, call errors, other
+The comparison's `cache_*` fields describe the selected HTTP mode. `t28.goal` names the
+profile's target (`halve` or `no_worse`) and `t28.met` says whether it held.
+`--require-target` makes `compare` fail unless it did. `t28.halved` always reports the 50%
+cut. `met` and `halved` are null for scaled runs, missing warm-up, fewer than three runs, call errors, other
 publication problems or a zero baseline. Inspect p95, mean, ordered answers and the
 cache-only baseline alongside it to distinguish cache gains from prefetch effects.
 
