@@ -102,7 +102,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
 ### Phase 5: packing and prediction (track A)
 - [~] **T29** Ranked whole-item packing, stable score ties, conservative deduplication and shared `cl100k_base` counts (#163, #164). Lean checks 256 cases. The G33 baseline refresh is tracked under #163.
-- [ ] **T30** Transition and popularity predictors, and the ensemble.
+- [x] **T30** Bounded transition and popularity counts, exact session-local searches and neighbourhood ranking (#167, #168). Lean checks 512 model updates and rankings. The engine test verifies a real demand promotion after eviction.
 - [ ] **T31** Partial hits through neighbourhood entries.
 
 ### Phase 6: surfaces

@@ -4,25 +4,44 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use baid_core::{
-    AdapterId, CacheOutcome, EntityId, Key, QueryClass, RecallRecord, SessionId, SessionView,
-    TenantId, WriteSeq,
+    AdapterId, BackendQuery, CacheOutcome, EntityId, Key, QueryClass, RecallRecord, SessionId,
+    SessionView, TenantId, WriteSeq,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{Sessions, State, MAX_SEEN_PER_SESSION};
 
 const WINDOW: usize = 16;
+type SavedSearch = (u64, Arc<BackendQuery>);
 
-#[derive(Debug, Default)]
+/// Snapshot produced only for the newest response in this session incarnation.
+#[derive(Default)]
+pub struct Forecast {
+    /// Most recently touched entities, limited by the tenant's k.
+    pub entities: Vec<EntityId>,
+    /// Eligible preceding searches, newest first. Never shared between sessions.
+    pub searches: Vec<(QueryClass, Arc<BackendQuery>)>,
+}
+
+#[derive(Default)]
 pub(super) struct Window {
     lifetime: Arc<()>,
     latest: u64,
     ready: bool,
     work: Option<CancellationToken>,
-    recent: VecDeque<RecallRecord>,
+    recent: VecDeque<(RecallRecord, Option<SavedSearch>)>,
     entities: Vec<EntityId>,
     think_time: Option<Duration>,
     response: Option<Instant>,
+}
+
+// The private replay examples can contain user text.
+impl std::fmt::Debug for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Window")
+            .field("records", &self.recent.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for Window {
@@ -103,8 +122,23 @@ impl Sessions {
         entities: impl Iterator<Item = &'a EntityId>,
         at: Instant,
     ) -> Vec<EntityId> {
+        self.finish_prediction(start, (key, class), outcome, entities, at, None)
+            .map_or_else(Vec::new, |f| f.entities)
+    }
+
+    /// Finish a recall and atomically bind its forecast to the same window.
+    /// A missing search or a different backend epoch breaks the learning chain.
+    pub fn finish_prediction<'a>(
+        &self,
+        start: &RecallStart,
+        (key, class): (Key, QueryClass),
+        outcome: CacheOutcome,
+        entities: impl Iterator<Item = &'a EntityId>,
+        at: Instant,
+        search: Option<(u64, BackendQuery)>,
+    ) -> Option<Forecast> {
         if key.tenant() != &start.id.0 {
-            return Vec::new();
+            return None;
         }
         let mut seen = HashSet::new();
         let mut record = RecallRecord {
@@ -120,17 +154,13 @@ impl Sessions {
                 .take(MAX_SEEN_PER_SESSION)
                 .cloned(),
         );
-        let Some(mut state) = self.map.get_mut(&start.id) else {
-            return Vec::new();
-        };
-        let Some(w) = state.window.as_mut() else {
-            return Vec::new();
-        };
+        let mut state = self.map.get_mut(&start.id)?;
+        let w = state.window.as_mut()?;
         if !Arc::ptr_eq(&w.lifetime, &start.lifetime) {
-            return Vec::new();
+            return None;
         }
         if let Some(last) = w.recent.back() {
-            record.at = record.at.max(last.at);
+            record.at = record.at.max(last.0.at);
         }
         if !seen.is_empty() {
             w.entities.retain(|e| !seen.contains(e));
@@ -138,23 +168,37 @@ impl Sessions {
                 .truncate(MAX_SEEN_PER_SESSION - record.entities.len());
             w.entities.splice(..0, record.entities.iter().cloned());
         }
+        let latest = start.number == w.latest;
+        let search = search.filter(|_| latest);
+        let forecast = latest.then(|| {
+            w.ready = true;
+            let searches = w
+                .recent
+                .iter()
+                .rev()
+                .map_while(|(r, saved)| {
+                    let (epoch, query) = saved.as_ref()?;
+                    (*epoch == search.as_ref()?.0).then(|| (r.class.clone(), Arc::clone(query)))
+                })
+                .collect();
+            Forecast {
+                entities: w
+                    .entities
+                    .iter()
+                    .take(start.candidate_limit)
+                    .cloned()
+                    .collect(),
+                searches,
+            }
+        });
         if w.recent.len() == WINDOW {
             w.recent.pop_front();
         }
         w.response = Some(record.at);
-        w.recent.push_back(record);
-        let head = if start.number == w.latest {
-            w.ready = true;
-            w.entities
-                .iter()
-                .take(start.candidate_limit)
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        w.recent
+            .push_back((record, search.map(|(epoch, q)| (epoch, Arc::new(q)))));
         state.last_seen = state.last_seen.max(at);
-        head
+        forecast
     }
 
     /// Bind speculative work to the response that produced the prediction. A newer
@@ -187,7 +231,7 @@ impl Sessions {
             tenant: tenant.clone(),
             session: session.clone(),
             adapter,
-            recent: w.recent.iter().cloned().collect(),
+            recent: w.recent.iter().map(|(record, _)| record.clone()).collect(),
             entities: w.entities.clone(),
             think_time: w.think_time,
         };

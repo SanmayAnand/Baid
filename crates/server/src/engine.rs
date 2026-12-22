@@ -94,7 +94,7 @@ pub struct Recall {
     pub outcome: CacheOutcome,
     /// Age of the cached entry served (hit or stale); `None` when loaded for this call.
     pub age: Option<Duration>,
-    /// Eligible neighbourhood queries in rank order. Internal only.
+    /// Eligible speculative queries in rank order. Internal only.
     pub predictions: Vec<Candidate>,
 }
 
@@ -494,6 +494,7 @@ pub struct Engine {
     idempotency: Idempotency,
     flights: SingleFlight<LoadResult>,
     prefetch: Prefetch,
+    models: DashMap<TenantId, predict::Model>,
     probes: Probes,
     index: Arc<EntityIndex>,
     fo: Arc<FailOpen>,
@@ -529,6 +530,7 @@ impl Engine {
             idempotency: Idempotency::default(),
             flights: SingleFlight::new(),
             prefetch: Prefetch::default(),
+            models: DashMap::new(),
             probes: Probes::default(),
             index,
             fo: Arc::new(FailOpen::default()),
@@ -554,6 +556,7 @@ impl Engine {
     pub async fn swap_backends(&self, backends: Registry, moved: &[TenantId]) -> Vec<TenantId> {
         for t in moved {
             self.fo.begin_flush(t);
+            self.models.remove(t);
         }
         *self
             .backends
@@ -710,34 +713,79 @@ impl Engine {
 
         if let Some(start) = pending {
             let answered = clock_now();
-            let head = self
+            let learn = !req.bypasses_cache()
+                && !TenantEpochs::is_bypass(epoch)
+                && reply.outcome != CacheOutcome::Stale
+                && req.filters.labels.len() <= 64
+                && req.query.len()
+                    + req.filters.labels.iter().map(String::len).sum::<usize>()
+                    + req
+                        .filters
+                        .entity_ids
+                        .iter()
+                        .map(|x| x.as_str().len())
+                        .sum::<usize>()
+                    <= RecallRequest::MAX_QUERY_BYTES;
+            let forecast = self
                 .fo
                 .run(Component::Sessions, || {
                     let asked = req.filters.entity_ids.iter();
                     let shown = reply.packed.items.iter().flat_map(|i| i.entities.iter());
                     let entities = asked.chain(shown);
                     let class = predict::classify(&req.query, entities.clone());
-                    self.sessions.finish_recall(
+                    let history = self.sessions.finish_prediction(
                         &start,
-                        key,
-                        class,
+                        (key.clone(), class.clone()),
                         reply.outcome,
                         entities,
                         answered,
-                    )
+                        learn.then_some((epoch, query)),
+                    )?;
+                    Some((class, history))
                 })
-                .unwrap_or_default();
-            if !head.is_empty()
-                && self
+                .flatten();
+            if let Some((class, history)) = forecast {
+                let neighbours = if !history.entities.is_empty()
+                    && self
+                        .fo
+                        .run(Component::Adapter, || backend.capabilities().neighbourhood)
+                        == Some(true)
+                {
+                    predict::Neighbour::candidates(&t.id, &adapter, &history.entities, pf.k)
+                } else {
+                    Vec::new()
+                };
+                reply.predictions = self
                     .fo
-                    .run(Component::Adapter, || backend.capabilities().neighbourhood)
-                    == Some(true)
-            {
-                reply.predictions = predict::Neighbour::candidates(&t.id, &adapter, &head, pf.k);
+                    .run(Component::Sessions, || {
+                        if !learn {
+                            return neighbours;
+                        }
+                        let stats = {
+                            let slot = self.models.entry(t.id.clone());
+                            if self.fo.epochs().get(&t.id) != epoch {
+                                return Vec::new();
+                            }
+                            slot.or_default()
+                                .observe(history.searches.first().map(|(prev, _)| prev), &class)
+                        };
+                        predict::ensemble(
+                            &key,
+                            &adapter,
+                            &class,
+                            &history.searches,
+                            &stats,
+                            neighbours,
+                            pf.k,
+                        )
+                    })
+                    .unwrap_or_default();
                 reply
                     .predictions
                     .retain(|c| c.confidence >= pf.min_confidence);
-                self.fo.counters().count_neighbours(reply.predictions.len());
+                for candidate in &reply.predictions {
+                    self.fo.counters().count_candidate(candidate.source);
+                }
                 if self.prefetch.enabled()
                     && !reply.predictions.is_empty()
                     && !req.bypasses_cache()

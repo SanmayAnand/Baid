@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use baid_core::{CacheOutcome, MemoryItem, PackedContext, TenantId, TokenBudget};
+use baid_core::{CacheOutcome, MemoryItem, PackedContext, PredictionSource, TenantId, TokenBudget};
 use dashmap::DashMap;
 use futures::FutureExt;
 use session::{Ending, Source};
@@ -238,6 +238,8 @@ pub struct Counters {
     flushed_entries: AtomicU64,
     task_restarts: AtomicU64,
     neighbour_candidates: AtomicU64,
+    transition_candidates: AtomicU64,
+    popularity_candidates: AtomicU64,
     packed_tokens: AtomicU64,
     packed_dropped: AtomicU64,
     stale_writes: AtomicU64,
@@ -363,9 +365,13 @@ impl Counters {
             .fetch_add(context.dropped.into(), Ordering::Relaxed);
     }
 
-    pub(crate) fn count_neighbours(&self, n: usize) {
-        self.neighbour_candidates
-            .fetch_add(n as u64, Ordering::Relaxed);
+    pub(crate) fn count_candidate(&self, source: PredictionSource) {
+        match source {
+            PredictionSource::Neighbour => &self.neighbour_candidates,
+            PredictionSource::Transition => &self.transition_candidates,
+            PredictionSource::Popularity => &self.popularity_candidates,
+        }
+        .fetch_add(1, Ordering::Relaxed);
     }
 
     /// `baid_task_restarts_total`: background tasks restarted after a panic.
@@ -620,6 +626,16 @@ impl Counters {
                 "baid_packed_dropped_total",
                 "Recalled items omitted from delivered contexts.",
                 self.packed_dropped.load(Ordering::Relaxed),
+            ),
+            (
+                "baid_transition_candidates_total",
+                "Transition predictions admitted before execution.",
+                self.transition_candidates.load(Ordering::Relaxed),
+            ),
+            (
+                "baid_popularity_candidates_total",
+                "Popularity predictions admitted before execution.",
+                self.popularity_candidates.load(Ordering::Relaxed),
             ),
             (
                 "baid_neighbour_candidates_total",

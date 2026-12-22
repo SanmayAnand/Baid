@@ -725,3 +725,121 @@ async fn only_accepted_demand_promotes_a_fill() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn learned_search_refills_the_exact_key_and_demand_promotes_it() {
+    use baid_core::{CacheOutcome, CacheStore, Key, PredictionSource};
+
+    let mut b = Gated::new();
+    Arc::get_mut(&mut b).unwrap().supports_neighbours = false;
+    let (e, store) = engine_and_store(b.clone());
+    let t = tenant();
+    b.inner.seed(&t.id, "billing", &["invoice"]);
+    b.open();
+    let a = req("reader", "renewal");
+    let mut next = req("reader", "billing");
+    next.filters
+        .entity_ids
+        .push(EntityId::new("invoice").unwrap());
+    next.budget = TokenBudget::new(4096).unwrap();
+    let key = Key::derive(&t.id, &b.id(), &next.backend_query());
+
+    e.recall(&t, a.clone()).await.unwrap();
+    let original = e.recall(&t, next.clone()).await.unwrap();
+    assert_eq!(original.packed.items.len(), 1);
+    assert_eq!(original.predictions[0].source, PredictionSource::Popularity);
+    assert!(store.remove(&key));
+    e.prefetch().enable();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let reply = e.recall(&t, a).await.unwrap();
+    assert_eq!(reply.predictions.len(), 1);
+    let predicted = &reply.predictions[0];
+    assert_eq!(predicted.source, PredictionSource::Transition);
+    assert_eq!(predicted.query, next.backend_query());
+    assert_eq!(predicted.key, key);
+    for _ in 0..32 {
+        if store.contains(&key) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(store.prefetch_stats().pending(), 1);
+    let hit = e.recall(&t, next).await.unwrap();
+    assert_eq!(hit.outcome, CacheOutcome::Hit);
+    assert_eq!(hit.packed, original.packed);
+    assert_eq!(store.prefetch_stats().used, 1);
+    assert_eq!(b.query_calls.load(Ordering::SeqCst), 3);
+    e.prefetch().shutdown().await;
+}
+
+#[tokio::test]
+async fn learned_search_never_crosses_a_session_or_backend_boundary() {
+    for boundary in [
+        "other", "end", "expiry", "reload", "disable", "bypass", "oversize",
+    ] {
+        let b = Gated::new();
+        b.open();
+        let e = engine(b.clone());
+        let mut t = tenant();
+        Arc::make_mut(&mut t.config).prefetch.min_confidence = 0.0;
+        let mut a = req("s", "private question");
+        if boundary == "bypass" {
+            a.max_staleness = Some(Duration::ZERO);
+        }
+        if boundary == "oversize" {
+            a.filters.labels.push("x".repeat(4096));
+        }
+        e.recall(&t, a.clone()).await.unwrap();
+        assert!(!format!("{:?}", e.sessions()).contains("private question"));
+        match boundary {
+            "end" => assert!(e.end_session(&t, &a.session)),
+            "expiry" => {
+                e.sessions()
+                    .expire_idle(server::engine::clock_now(), Duration::ZERO);
+            }
+            "reload" => {
+                let mut registry = Registry::new();
+                registry.insert(t.id.clone(), b.clone());
+                assert!(e
+                    .swap_backends(registry, std::slice::from_ref(&t.id))
+                    .await
+                    .is_empty());
+            }
+            "disable" => {
+                Arc::make_mut(&mut t.config).prefetch.enabled = false;
+                e.recall(&t, a).await.unwrap();
+                Arc::make_mut(&mut t.config).prefetch.enabled = true;
+            }
+            _ => {}
+        }
+        let session = if boundary == "other" { "other" } else { "s" };
+        let reply = e.recall(&t, req(session, "next")).await.unwrap();
+        assert!(reply.predictions.is_empty(), "{boundary}");
+    }
+}
+
+#[tokio::test]
+async fn learned_transitions_are_private_even_with_identical_sessions_and_classes() {
+    use baid_core::PredictionSource;
+    let b = Gated::new();
+    b.open();
+    let (e, store) = engine_and_store(b.clone());
+    let t = tenant();
+    let mut other = tenant();
+    other.id = TenantId::new("two").unwrap();
+    Arc::make_mut(&mut other.config).id = other.id.clone();
+    store.add_tenant(other.id.clone(), TierConfig::with_capacity(16 << 20));
+    let mut registry = Registry::new();
+    for tenant in [&t, &other] {
+        registry.insert(tenant.id.clone(), b.clone());
+    }
+    e.swap_backends(registry, &[]).await;
+    for q in ["renewal", "billing"] {
+        e.recall(&t, req("shared", q)).await.unwrap();
+    }
+    e.recall(&other, req("shared", "billing")).await.unwrap();
+    let first = e.recall(&other, req("shared", "renewal")).await.unwrap();
+    assert_eq!(first.predictions[0].source, PredictionSource::Popularity);
+    let second = e.recall(&t, req("shared", "renewal")).await.unwrap();
+    assert_eq!(second.predictions[0].source, PredictionSource::Transition);
+}

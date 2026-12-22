@@ -160,6 +160,17 @@ impl RamStore {
                 return PutOutcome::StaleVersion;
             }
             Some(current)
+        } else if entry.speculative && key.kind() == baid_core::KeyKind::Query {
+            // A foreground search may have filled this exact key while the
+            // background read was in flight. Never downgrade its answer.
+            _exclusive = tier
+                .mutations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if tier.cache.contains(&key) {
+                return PutOutcome::StaleVersion;
+            }
+            None
         } else {
             _shared = tier
                 .mutations
@@ -494,6 +505,26 @@ mod tests {
         assert_eq!(f.store.prefetch_stats(), PrefetchStats::default());
         assert_eq!(out, PutOutcome::StaleVersion);
         assert!(!f.store.contains(&k), "pre-write data must not survive");
+    }
+
+    #[test]
+    fn delayed_search_prefetch_keeps_the_demand_winner() {
+        let f = fixture(&["acme"], 1 << 20);
+        let query = BackendQuery::Search {
+            text: "x".into(),
+            filters: Default::default(),
+            limit: 20,
+        };
+        let k = Key::derive(&t("acme"), &adapter(), &query);
+        let slow = f.entry("acme", "x", "guess", true);
+        let demand = f.entry("acme", "x", "direct", false);
+        assert_eq!(block_on(f.store.put(k.clone(), demand)), PutOutcome::Stored);
+        assert_eq!(
+            block_on(f.store.put(k.clone(), slow)),
+            PutOutcome::StaleVersion
+        );
+        assert_eq!(f.text(&k).as_deref(), Some("direct"));
+        assert_eq!(f.store.prefetch_stats(), PrefetchStats::default());
     }
 
     #[test]

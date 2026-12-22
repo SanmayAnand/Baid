@@ -8,8 +8,8 @@ stores) and does two jobs on that path:
   on an old read and silently wipe out a teammate's newer work: a *lost update*. BAiD records
   what each agent read, catches writes made on an outdated view, and can refuse them.
 - **Memory acceleration.** Repeated and shared recalls are answered from RAM, results are
-  trimmed to the agent's token budget, and an experimental option fetches likely neighbourhoods
-  while the model is thinking.
+  trimmed to the agent's token budget, and an experimental option fetches likely searches
+  and neighbourhoods while the model is thinking.
 
 BAiD is a layer, not a database (ADR-001): nothing migrates, and everything it caches can be
 dropped and rebuilt from the store. A later stage, BAiD Engine, is a database of our own,
@@ -216,8 +216,8 @@ sits idle during the model's thinking time. BAiD uses that:
   (#164), `cl100k_base` counts each item's plain text without chat framing. If packing
   fails, the fallback charges one token per UTF-8 byte as a conservative upper bound.
   The admin scrape includes `baid_packed_tokens_total` and `baid_packed_dropped_total`.
-- **Prefetch (planned).** While the agent thinks, BAiD predicts its next recalls and loads
-  them, within a fixed per-tenant budget, so the next recall is a hit (ADR-003).
+- **Prefetch (experimental).** BAiD ranks likely searches and one-hop neighbourhoods.
+  Background execution is opt-in and subject to per-tenant budgets (ADR-003).
 
 ### The cache never undoes a write
 
@@ -273,7 +273,7 @@ crates/
   adapters/     Bolt (Neo4j), S3, in-memory; retries, timeouts, circuit breaker
   exec/         single-flight loads and cancellable speculative reads
   pack/         rank, deduplicate and fit whole facts to a token budget
-  predict/      query classes and one-hop neighbourhood proposals
+  predict/      class transitions, popularity and one-hop neighbourhood proposals
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
   memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
   mcp/          MCP server: the recall, remember and why tools, over stdio (`baid mcp`) and at `/mcp`
@@ -407,7 +407,7 @@ reservation_ttl = "30s" # store wrappers: an unreported reserved write expires a
 freshness_sample = 0    # share of cache hits re-read to find writes made outside BAiD (0-1, 0 = off)
 
 [tenants.prefetch]
-enabled = true          # track session gaps and propose neighbourhoods
+enabled = true          # track session gaps and propose searches and neighbourhoods
 k = 4                   # candidates per recall
 calls_per_second = 20   # refill rate per tenant, fractional rates are allowed
 max_concurrent = 4      # speculative reads per tenant
@@ -428,13 +428,32 @@ restart (the answer lists them under `ignored`). The process environment is fixe
 so to rotate an API key point `api_key_env` at another variable that was set when BAiD
 started.
 
-### Experimental neighbourhood prefetch
+### Experimental prefetch
 
 Run `baid serve --execute-prefetch` to let enabled tenants fetch predictions in the
 background. By default the server only makes proposals. The first recall has no timing
 sample. Later recalls can start a read if the estimated gap leaves at least 50 ms after
 the margin with these defaults. A new recall, session end, idle expiry, deadline or
 shutdown cancels unfinished work. Background reads never count as an agent seeing a fact.
+
+An enabled tenant learns which query classes follow each other and which are
+popular. Counts halve every 64 eligible answers. The model holds hashed classes
+only, with up to 256 source classes, 16 successors each and 64 popular classes.
+A transition scores `count / (largest count in its row + 1)`. Popularity uses
+the same rule with a 0.7 discount. The strongest score per cache key competes
+with neighbourhoods under the same confidence threshold and candidate limit.
+
+Even in proposal-only mode, an enabled session keeps up to 16 recent searches in
+RAM, including text and filters. Each example is limited to 4 KiB of text and
+filter strings and 64 labels. A class can propose only that session's latest
+matching example, preserving the exact filters and item limit. A stale response,
+cache bypass or oversized example breaks the chain. Session end, idle expiry or
+a recall with tenant prefetch disabled drops the window. A new backend epoch
+cannot reuse earlier examples.
+
+`baid_transition_candidates_total`, `baid_popularity_candidates_total` and
+`baid_neighbour_candidates_total` count winning proposals before execution.
+An exact search fill can serve a later ordinary recall.
 
 The admin `/metrics` endpoint exposes `baid_prefetch_in_flight` and
 `baid_prefetch_tasks_total` by outcome. A stored entry is a low-priority cache fill.

@@ -91,7 +91,7 @@ pub struct AuditReportArgs {
 /// Flags for `serve`; they override the config file and environment.
 #[derive(Debug, Default, Args)]
 pub struct ServeArgs {
-    /// Execute eligible neighbourhood predictions in the background (experimental).
+    /// Execute eligible search and neighbourhood predictions in the background (experimental).
     #[arg(long)]
     pub execute_prefetch: bool,
     /// Maximum in-flight speculative tasks across all tenants (default 64).

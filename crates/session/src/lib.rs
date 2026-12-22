@@ -13,8 +13,8 @@ use dashmap::DashMap;
 pub mod guard;
 mod window;
 
-pub use window::RecallStart;
 use window::Window;
+pub use window::{Forecast, RecallStart};
 
 pub use guard::{
     Before, Ending, EntityView, Expired, Ledger, ReadView, Report, ReservationId, Reserved, Source,
