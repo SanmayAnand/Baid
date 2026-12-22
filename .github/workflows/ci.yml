@@ -99,6 +99,10 @@ jobs:
           lean crates/server/tests/lean/GuardDemo.lean
           cargo test --locked -p server --test singleflight reservation_read_schedules -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/schedules.log"
           lean --run crates/server/tests/lean/RecallView.lean "$RUNNER_TEMP/schedules.log"
+      - name: Check MCP history and stale writes against Lean
+        run: |
+          cargo test --locked -p server --test mcp_http mcp_history_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/mcp-history.log"
+          lean --run crates/server/tests/lean/McpHistory.lean "$RUNNER_TEMP/mcp-history.log"
       - name: Compare OTLP batches with the Prometheus scrape
         env:
           BAID_LOG: "off"

@@ -106,7 +106,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 - [ ] **T31** Partial hits through neighbourhood entries.
 
 ### Phase 6: surfaces
-- [x] **T32** MCP server (rmcp, ADR-019): `recall`, `remember` and `why` tools over the stdio bridge (`baid mcp`, P3) and as stateless Streamable HTTP at `/mcp` on the public listener. Each `/mcp` request carries the API key and a `BAiD-Session` header, and its tool call runs through the public `/v1` routes in process (`tests/mcp_http.rs`).
+- [x] **T32** MCP server (rmcp, ADR-019): `recall`, `remember` and `why` tools over the stdio bridge (`baid mcp`, P3) and as stateless Streamable HTTP at `/mcp` on the public listener. Each `/mcp` request carries the API key and a `BAiD-Session` header, and its tool call runs through the public `/v1` routes in process (`tests/mcp_http.rs`). Lean checks the HTTP trace for caller-relative history, limits and stale writes in shadow and protect modes (`tests/lean/McpHistory.lean`).
 - [x] **T33** Python SDK: `baid-sdk` on PyPI (async and sync clients, protect helper, LangGraph `BaseStore` wrapper; S0-S9, I1-I5 in `docs/guard-build-plan.md`).
 
 ### Phase G: stale-write detection (the `guard` setting, ADR-012)
