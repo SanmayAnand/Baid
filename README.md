@@ -451,6 +451,13 @@ cache bypass or oversized example breaks the chain. Session end, idle expiry or
 a recall with tenant prefetch disabled drops the window. A new backend epoch
 cannot reuse earlier examples.
 
+A session's own `remember` makes every entry cached before it unservable for that
+session (read your writes), even entries the write did not touch. With execution on,
+an acknowledged write therefore reloads up to `k` of the session's distinct recent
+searches in the think time that follows. A reload replaces only an entry loaded
+before the write, goes through the same write-log checks as any fill, and counts in
+the usual fill, use and waste metrics.
+
 `baid_transition_candidates_total`, `baid_popularity_candidates_total` and
 `baid_neighbour_candidates_total` count winning proposals before execution.
 An exact search fill can serve a later ordinary recall.

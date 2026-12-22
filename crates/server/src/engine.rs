@@ -426,6 +426,55 @@ impl Load {
         })
     }
 
+    /// After the session's own write at `floor`, reload one of its recent searches. Every
+    /// entry loaded before that write is unservable for this session, so an older resident
+    /// entry is replaced. A newer one, loaded after the write, is kept.
+    fn refresh(self, floor: WriteSeq) -> Option<impl Future<Output = TaskState>> {
+        if self.fo.epochs().get(&self.tenant) != self.epoch {
+            return None;
+        }
+        let view = self.read_view()?;
+        let at = view.cache_seq();
+        // A pending reservation can hold the view below the write: such a result could
+        // not serve this session either.
+        if at < floor {
+            return None;
+        }
+        Some(async move {
+            let Ok(items) = adapters::speculative_read(self.fetch()).await else {
+                return TaskState::Failed;
+            };
+            tokio::task::yield_now().await;
+            // Expired entries stay resident for stale-if-error and would block the put.
+            let resident = self
+                .fo
+                .run_async(
+                    Component::Cache,
+                    self.cache.get_stale(&self.key, Duration::MAX),
+                )
+                .await
+                .flatten();
+            if let Some(e) = resident {
+                if e.loaded_at >= at {
+                    return TaskState::Skipped;
+                }
+                // A demand fill that lands after this removal wins: the put refuses.
+                if self
+                    .fo
+                    .run(Component::Cache, || self.cache.remove(&self.key))
+                    .is_none()
+                {
+                    return TaskState::Skipped;
+                }
+            }
+            if self.store(&items, at, true).await {
+                TaskState::Stored
+            } else {
+                TaskState::Skipped
+            }
+        })
+    }
+
     /// A reservation takes its number and registers under this same lock (ADR-017).
     /// If either lookup fails, answer without caching or advancing the ledger.
     fn read_view(&self) -> Option<ReadView> {
@@ -1070,6 +1119,49 @@ impl Engine {
         }
     }
 
+    /// A session's own write raises its read-your-writes floor, so none of its cached
+    /// searches can serve it any more, even those the write did not touch. Reload its
+    /// recent searches in the think time that follows, so a repeated question can hit.
+    fn refresh_after_write(
+        &self,
+        t: &Tenant,
+        backend: &Arc<dyn Backend>,
+        session: &SessionId,
+        floor: WriteSeq,
+    ) {
+        let pf = &t.config.prefetch;
+        let epoch = self.fo.epochs().get(&t.id);
+        if !self.prefetch.enabled()
+            || !pf.enabled
+            || TenantEpochs::is_bypass(epoch)
+            || matches!(
+                self.backends().breaker(&t.id),
+                Some(BreakerState::Open | BreakerState::HalfOpen)
+            )
+        {
+            return;
+        }
+        let Some((searches, window)) = self
+            .fo
+            .run(Component::Sessions, || {
+                self.sessions.refresh_window(&t.id, session, epoch, pf.k)
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let adapter = backend.id();
+        let answered = clock_now();
+        for query in searches {
+            let key = Key::derive(&t.id, &adapter, &query);
+            let load = self.load(t, backend, &key, &query, answered, epoch);
+            self.prefetch
+                .submit_if(&key, pf, answered, Some(&window), move || {
+                    load.refresh(floor)
+                });
+        }
+    }
+
     /// Loads currently in flight (shared by concurrent misses).
     pub fn loads_in_flight(&self) -> usize {
         self.flights.in_flight()
@@ -1219,6 +1311,9 @@ impl Engine {
         if let Some(id) = &reservation {
             // After the write is recorded, so its entities never look unwritten in between.
             self.confirm_reservation(t, session, id, Source::Proxy);
+        }
+        if let Some(floor) = seq {
+            self.refresh_after_write(t, &backend, session, floor);
         }
 
         let named_none = unchecked.as_ref().is_some_and(|u| u.named_none);
