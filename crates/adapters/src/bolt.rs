@@ -51,6 +51,9 @@
 //! - Detached calls are capped per tenant ([`BoltConfig::max_detached_per_tenant`]) and in
 //!   total ([`BoltConfig::max_detached`]). At a cap, new calls fail at once with
 //!   `Unavailable`, which the breaker counts, instead of queueing behind the leftovers.
+//!   Prefetch cancels its reads as a matter of course, so those never count against demand
+//!   calls. A new speculative read counts every leftover, and at a cap it gets `Rejected`,
+//!   which says nothing about the backend's health and leaves the breaker alone.
 //! - A call takes one of `max_connections` slots before its task starts and holds it until
 //!   the task ends, so the only wait for a connection is for a slot, which is cancel-safe.
 //! - Upper bound. neo4rs 0.8 cannot set a per-transaction timeout: its `BEGIN` carries only
@@ -78,6 +81,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::resilient::is_speculative;
 use async_trait::async_trait;
 use baid_core::{
     AdapterId, Backend, BackendError, BackendQuery, BackendResult, Capabilities, EntityId, Fact,
@@ -271,9 +275,32 @@ struct Pool {
 
 /// Detached calls, in total and per tenant (`None`: calls made for no tenant, e.g. health).
 #[derive(Default)]
-struct Detached {
+struct Leftovers {
     total: usize,
     per_tenant: HashMap<Option<TenantId>, usize>,
+}
+
+impl Leftovers {
+    fn of(&self, tenant: &Option<TenantId>) -> usize {
+        self.per_tenant.get(tenant).copied().unwrap_or(0)
+    }
+}
+
+/// Cancelled speculative reads are kept apart: they must not refuse a demand call.
+#[derive(Default)]
+struct Detached {
+    demand: Leftovers,
+    speculative: Leftovers,
+}
+
+impl Detached {
+    fn side(&mut self, speculative: bool) -> &mut Leftovers {
+        if speculative {
+            &mut self.speculative
+        } else {
+            &mut self.demand
+        }
+    }
 }
 
 /// Where one call is: the caller still waits, or it gave up, or the task ended.
@@ -312,6 +339,7 @@ struct Waiter<'a> {
     shared: &'a Shared,
     phase: CallPhase,
     tenant: Option<TenantId>,
+    speculative: bool,
 }
 
 impl Drop for Waiter<'_> {
@@ -320,6 +348,7 @@ impl Drop for Waiter<'_> {
         if *phase == Phase::Waiting {
             *phase = Phase::Detached;
             let mut d = lock(&self.shared.detached);
+            let d = d.side(self.speculative);
             d.total += 1;
             *d.per_tenant.entry(self.tenant.clone()).or_default() += 1;
         }
@@ -331,6 +360,7 @@ struct Finisher {
     shared: Arc<Shared>,
     phase: CallPhase,
     tenant: Option<TenantId>,
+    speculative: bool,
 }
 
 impl Drop for Finisher {
@@ -338,6 +368,7 @@ impl Drop for Finisher {
         let mut phase = lock(&self.phase);
         if *phase == Phase::Detached {
             let mut d = lock(&self.shared.detached);
+            let d = d.side(self.speculative);
             d.total = d.total.saturating_sub(1);
             if let Some(n) = d.per_tenant.get_mut(&self.tenant) {
                 *n = n.saturating_sub(1);
@@ -352,11 +383,15 @@ impl Drop for Finisher {
 
 impl Shared {
     /// May a new call start? Fails fast at a detached-call cap.
-    fn admit(&self, tenant: &Option<TenantId>) -> Result<(), BackendError> {
+    fn admit(&self, tenant: &Option<TenantId>, speculative: bool) -> Result<(), BackendError> {
         let d = lock(&self.detached);
-        let mine = d.per_tenant.get(tenant).copied().unwrap_or(0);
-        let why = if d.total >= self.max_detached {
-            format!("{} detached Bolt calls in flight", d.total)
+        let (mut total, mut mine) = (d.demand.total, d.demand.of(tenant));
+        if speculative {
+            total += d.speculative.total;
+            mine += d.speculative.of(tenant);
+        }
+        let why = if total >= self.max_detached {
+            format!("{total} detached Bolt calls in flight")
         } else if mine >= self.max_detached_per_tenant {
             format!("{mine} detached Bolt calls in flight for this tenant")
         } else {
@@ -364,7 +399,12 @@ impl Shared {
         };
         drop(d);
         self.counters.failed_fast.fetch_add(1, Ordering::Relaxed);
-        Err(BackendError::Unavailable(format!("{why}; failing fast")))
+        let why = format!("{why}; failing fast");
+        Err(if speculative {
+            BackendError::Rejected(why)
+        } else {
+            BackendError::Unavailable(why)
+        })
     }
 
     /// The pool to use now, built if a reset replaced the last one.
@@ -633,7 +673,10 @@ impl BoltBackend {
     pub fn stats(&self) -> BoltStats {
         let c = &self.shared.counters;
         BoltStats {
-            detached: lock(&self.shared.detached).total as u64,
+            detached: {
+                let d = lock(&self.shared.detached);
+                (d.demand.total + d.speculative.total) as u64
+            },
             failed_fast: c.failed_fast.load(Ordering::Relaxed),
             abandoned: c.abandoned.load(Ordering::Relaxed),
             pool_resets: c.pool_resets.load(Ordering::Relaxed),
@@ -656,7 +699,8 @@ impl BoltBackend {
         q: Query,
     ) -> Result<Vec<neo4rs::Row>, BackendError> {
         let tenant = tenant.cloned();
-        self.shared.admit(&tenant)?;
+        let speculative = is_speculative();
+        self.shared.admit(&tenant, speculative)?;
         let deadline = Instant::now() + self.call_timeout;
         let timed_out = || BackendError::Timeout(self.call_timeout);
         // Cancel-safe: nothing has been sent yet.
@@ -669,6 +713,7 @@ impl BoltBackend {
             shared: self.shared.clone(),
             phase: phase.clone(),
             tenant: tenant.clone(),
+            speculative,
         };
         // Never cancelled mid-exchange (G29): it ends by itself, bounded by `detached_limit`.
         // spawn-ok: must run to completion (G29)
@@ -677,6 +722,7 @@ impl BoltBackend {
             shared: &self.shared,
             phase,
             tenant,
+            speculative,
         };
         match tokio::time::timeout_at(deadline, task).await {
             Ok(Ok(r)) => r,
@@ -1681,6 +1727,46 @@ mod tests {
             filters: baid_core::Filters::default(),
             limit: 5,
         }]
+    }
+
+    /// Prefetch cancels reads whenever the agent moves on. The exchanges left to finish must
+    /// not refuse the agent's own calls, only further speculative ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_speculative_reads_never_refuse_demand() {
+        let (url, server) = silent_server().await;
+        let b = BoltBackend::connect(BoltConfig {
+            max_connections: 8,
+            call_timeout: Duration::from_millis(300),
+            max_detached_per_tenant: 2,
+            max_detached: 5,
+            ..BoltConfig::new(url)
+        })
+        .await
+        .unwrap();
+        let t = TenantId::new("a").unwrap();
+        let q = search();
+        let speculate = || crate::speculative_read(b.query_batch(&t, &q));
+        for _ in 0..2 {
+            let cut = tokio::time::timeout(Duration::from_millis(50), speculate()).await;
+            assert!(cut.is_err(), "cancelled in the middle of the exchange");
+        }
+        assert_eq!(b.stats().detached, 2);
+        // More speculation is refused, with an error the breaker does not count.
+        let e = speculate().await.unwrap_err();
+        assert!(
+            matches!(e, BackendError::Rejected(ref m) if m.contains("failing fast")),
+            "{e:?}"
+        );
+        // Demand still reaches the backend, up to its own cap.
+        for _ in 0..2 {
+            let e = b.query_batch(&t, &q).await.unwrap_err();
+            assert!(matches!(e, BackendError::Timeout(_)), "{e:?}");
+        }
+        let e = b.query_batch(&t, &q).await.unwrap_err();
+        assert!(matches!(e, BackendError::Unavailable(_)), "{e:?}");
+        let s = b.stats();
+        assert_eq!((s.detached, s.failed_fast), (4, 2), "{s:?}");
+        server.abort();
     }
 
     /// A: calls that time out keep running detached; at the caps new calls fail fast
