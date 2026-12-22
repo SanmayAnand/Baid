@@ -58,7 +58,7 @@ fn cache_replay_checks_all_modes_and_the_paired_cli_report() {
             "--target",
             "bolt",
             "--runs",
-            "2",
+            "3",
             "--max-concurrent",
             "1",
             "--time-scale",
@@ -121,7 +121,7 @@ fn cache_replay_checks_all_modes_and_the_paired_cli_report() {
     };
     let counts: Value = serde_json::from_slice(&exec(&mut compare("cache-only")).stdout).unwrap();
     let runs = counts["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.len(), 3);
     for r in runs {
         assert_eq!(r["successful_pairs"], manifest.counts.recalls);
         assert_eq!(r["comparable_text_pairs"], manifest.counts.recalls);
@@ -138,6 +138,20 @@ fn cache_replay_checks_all_modes_and_the_paired_cli_report() {
     let paired: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(paired["cache_mode"], "prefetch");
     assert_eq!(paired["t28"].get("halved"), Some(&Value::Null));
+    assert_eq!(paired["t28"]["goal"], "halve");
+    assert_eq!(paired["t28"].get("met"), Some(&Value::Null));
+    let gated = compare("prefetch")
+        .arg("--require-target")
+        .output()
+        .unwrap();
+    assert!(
+        !gated.status.success(),
+        "a smoke run cannot meet the target"
+    );
+    assert_eq!(
+        gated.stdout, output.stdout,
+        "the gate changes only the exit"
+    );
     assert_eq!(
         paired["runs"][0]["successful_pairs"],
         manifest.counts.recalls
@@ -167,6 +181,44 @@ fn cache_replay_checks_all_modes_and_the_paired_cli_report() {
                 .arg(path),
         );
         println!("Lean verified prefetch counters, timing and paired answers");
+    }
+    // Relabel the smoke run as real time to exercise the verdict itself.
+    for mode in ["off", "prefetch"] {
+        let path = report(mode);
+        let mut r: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        r["header"]["time_scale_permille"] = 1000.into();
+        r["header"]["not_for_publication"] = Value::Array(vec![]);
+        std::fs::write(path, serde_json::to_vec(&r).unwrap()).unwrap();
+    }
+    let gated = compare("prefetch")
+        .arg("--require-target")
+        .output()
+        .unwrap();
+    let mut verdict: Value = serde_json::from_slice(&gated.stdout).unwrap();
+    let met = verdict["t28"]["met"].as_bool().expect("a verdict");
+    assert_eq!(gated.status.success(), met, "the gate follows the verdict");
+    if check_lean {
+        let path = root.join("verdict.json");
+        let check = |v: &Value| {
+            std::fs::write(&path, serde_json::to_vec(v).unwrap()).unwrap();
+            Command::new("lean")
+                .args(["--run", "tests/lean/CacheComparison.lean"])
+                .arg(root)
+                .arg(report("off"))
+                .arg(root)
+                .arg(report("prefetch"))
+                .arg(&path)
+                .output()
+                .unwrap()
+        };
+        let checked = check(&verdict);
+        assert!(checked.status.success(), "{checked:?}");
+        verdict["t28"]["met"] = (!met).into();
+        assert!(
+            !check(&verdict).status.success(),
+            "Lean accepted a wrong verdict"
+        );
+        println!("Lean verified the T28 verdict and rejected the opposite one");
     }
     let scrape = root.join(&prefetch.header.raw[1]).with_extension("prom");
     // Even a valid snapshot with a changed start count must invalidate the report.

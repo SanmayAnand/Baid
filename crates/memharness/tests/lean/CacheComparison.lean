@@ -84,16 +84,32 @@ def headline (report : Json) : Except String (Nat × Bool) := do
       if (← run.getObjValAs? Nat "errors") != 0 then valid := false
   return (mid, valid)
 
+/-- The T28 rule for a locality profile, as (goal, holds). -/
+def goal (profile : String) (a b : Nat) : Option (String × Bool) :=
+  match profile with
+  | "uniform" => some ("no_worse", 10*b ≤ 11*a)
+  | "low" | "medium" | "high" => some ("halve", 2*b ≤ a)
+  | _ => none
+
 def checkTarget (direct cached comparison : Json) : Except String Unit := do
   let h ← cached.getObjVal? "header"
   if (← h.getObjValAs? String "mode") != "prefetch" then return
   let (a, okA) ← headline direct
   let (b, okB) ← headline cached
   let t ← comparison.getObjVal? "t28"
-  let expected := if okA && okB && a > 0 then Json.bool (2*b ≤ a) else Json.null
+  let eligible := okA && okB && a > 0
+  let expected := if eligible then Json.bool (2*b ≤ a) else Json.null
   unless (← t.getObjValAs? Nat "off_median_p50_us") == a &&
          (← t.getObjValAs? Nat "prefetch_median_p50_us") == b &&
          (← t.getObjVal? "halved") == expected do throw "incorrect T28 target"
+  -- Comparisons archived before the per-profile targets carry neither field.
+  if (t.getObjVal? "goal").isOk || (t.getObjVal? "met").isOk then
+    let profile ← (← h.getObjVal? "profile").getObjValAs? String "name"
+    let (name, met) := match goal profile a b with
+      | some (g, holds) => (Json.str g, if eligible then Json.bool holds else Json.null)
+      | none => (Json.null, Json.null)
+    unless (← t.getObjVal? "goal") == name && (← t.getObjVal? "met") == met do
+      throw "incorrect T28 profile target"
 
 def main (args : List String) : IO Unit := do
   let [offRoot, off, cacheRoot, cache, path] := args
