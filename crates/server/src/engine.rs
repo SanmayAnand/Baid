@@ -79,6 +79,7 @@ use crate::failopen::{fallback_pack, Component, ComponentPolicy, FailOpen, Tenan
 use crate::history::{EntityHistory, History, HistoryPath, WriteRecord};
 use crate::http::error::ApiError;
 
+mod partial;
 mod probe;
 mod undo;
 
@@ -90,9 +91,9 @@ pub use undo::{Conflict, ConflictReason, Later, Undo, UndoError, ADMIN_SESSION};
 pub struct Recall {
     /// The packed items.
     pub packed: PackedContext,
-    /// Hit, miss or stale.
+    /// Hit, partial, miss or stale.
     pub outcome: CacheOutcome,
-    /// Age of the cached entry served (hit or stale); `None` when loaded for this call.
+    /// Age of the cached entry served (hit, partial or stale); `None` when loaded for this call.
     pub age: Option<Duration>,
     /// Eligible neighbourhood queries in rank order. Internal only.
     pub predictions: Vec<Candidate>,
@@ -301,6 +302,7 @@ impl Idempotency {
 
 /// Keep a load's visibility with its items through the cache put and packing.
 struct Loaded {
+    sources: Vec<partial::Source>,
     items: Vec<MemoryItem>,
     view: Option<ReadView>,
 }
@@ -355,16 +357,32 @@ struct Load {
 }
 
 impl Load {
-    async fn run(self) -> LoadResult {
+    async fn run(mut self, reads: Option<(WriteSeq, Option<Duration>)>) -> LoadResult {
         // Even in cache bypass the ledger needs the view from before the call.
         let view = self.read_view();
-        let items = self.fetch().await?;
+        let mut sources = Vec::new();
+        let result = if let (Some((floor, age)), Some(_)) = (reads, &view) {
+            self.partial(floor, age, &mut sources).await?
+        } else {
+            None
+        };
+        let items = match result {
+            Some(items) => items,
+            None => self.fetch().await?,
+        };
         if let Some(v) = &view {
             if !TenantEpochs::is_bypass(self.epoch) {
-                self.store(&items, v.cache_seq(), false).await;
+                let at = sources
+                    .iter()
+                    .fold(v.cache_seq(), |at, s| at.min(s.entry.loaded_at));
+                self.store(&items, at, false).await;
             }
         }
-        Ok(Arc::new(Loaded { items, view }))
+        Ok(Arc::new(Loaded {
+            items,
+            view,
+            sources,
+        }))
     }
 
     async fn fetch(&self) -> Result<Vec<MemoryItem>, BackendError> {
@@ -702,7 +720,8 @@ impl Engine {
         let mut reply = if TenantEpochs::is_bypass(epoch) {
             // Cache bypass (G24): no sharing either, since followers would have to re-read
             // through the cache. Straight to the backend.
-            self.answer(t, &key, &req, None, load().run().await).await
+            self.answer(t, &key, &req, None, load().run(None).await)
+                .await
         } else {
             let reads = floor.filter(|_| !req.bypasses_cache());
             self.cached_recall(t, &req, &key, now, reads, load).await
@@ -786,13 +805,14 @@ impl Engine {
                     req,
                     CacheOutcome::Hit,
                     Some(age),
-                    Some(&ReadView::at(e.loaded_at)),
+                    Some((&ReadView::at(e.loaded_at), &[])),
                 ));
             }
         }
 
         let first = load();
-        let (result, role) = self.flights.run(key, move || first.run()).await;
+        let policy = reads.map(|floor| (floor, req.max_staleness));
+        let (result, role) = self.flights.run(key, move || first.run(policy)).await;
         let result = match (result, role) {
             (Ok(_), Role::Follower) => {
                 // We joined a load that may have started before something this request must
@@ -807,11 +827,11 @@ impl Engine {
                             req,
                             CacheOutcome::Miss,
                             None,
-                            Some(&ReadView::at(e.loaded_at)),
+                            Some((&ReadView::at(e.loaded_at), &[])),
                         ));
                     }
                 }
-                load().run().await
+                load().run(None).await
             }
             (r, _) => r,
         };
@@ -828,14 +848,18 @@ impl Engine {
         result: LoadResult,
     ) -> Result<Recall, ApiError> {
         match result {
-            Ok(load) => Ok(self.packed(
-                t,
-                &load.items,
-                req,
-                CacheOutcome::Miss,
-                None,
-                load.view.as_ref(),
-            )),
+            Ok(load) => {
+                let mut reply = self.packed(
+                    t,
+                    &load.items,
+                    req,
+                    CacheOutcome::Miss,
+                    None,
+                    load.view.as_ref().map(|v| (v, load.sources.as_slice())),
+                );
+                self.credit_neighbours(&mut reply, &load.sources);
+                Ok(reply)
+            }
             Err(err) => match self.stale(t, key, req, reads, &err).await {
                 Some(recall) => Ok(recall),
                 None => Err(err.into()),
@@ -887,7 +911,7 @@ impl Engine {
             req,
             CacheOutcome::Stale,
             Some(age),
-            Some(&ReadView::at(e.loaded_at)),
+            Some((&ReadView::at(e.loaded_at), &[])),
         ))
     }
 
@@ -938,14 +962,15 @@ impl Engine {
         req: &RecallRequest,
         outcome: CacheOutcome,
         age: Option<Duration>,
-        view: Option<&ReadView>,
+        view: Option<(&ReadView, &[partial::Source])>,
     ) -> Recall {
         let packed = self
             .fo
             .run(Component::Packer, || self.packer.pack(items, req.budget))
             .unwrap_or_else(|| fallback_pack(items, req.budget));
         self.fo.counters().count_packed(&packed);
-        if let Some(view) = view {
+        if let Some((view, sources)) = view {
+            let versions = partial::versions(sources, &packed);
             let shown = packed.items.iter().flat_map(|i| i.entities.iter());
             let asked = req.filters.entity_ids.iter();
             let lock = self.guarded_lock(t);
@@ -954,8 +979,13 @@ impl Engine {
                 .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
             let now = clock_now();
             self.fo.run(Component::Sessions, || {
+                let fresh = asked.chain(shown).filter(|id| !versions.contains_key(*id));
                 self.sessions
-                    .note_read_view(&t.id, &req.session, asked.chain(shown), view, now);
+                    .note_read_view(&t.id, &req.session, fresh, view, now);
+                for (id, at) in versions {
+                    self.sessions
+                        .note_read_view(&t.id, &req.session, [id], &ReadView::at(at), now);
+                }
             });
         }
         Recall {

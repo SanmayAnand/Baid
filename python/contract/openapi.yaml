@@ -660,12 +660,13 @@ components:
           type: string
           enum: [hit, partial, miss, stale]
           description: |
-            Where the items came from. `stale`: the backend was failing, so an expired (never
-            invalidated) cached answer was served. Clients must accept unknown values.
+            A partial reply reuses at least one packed fact from a cached neighbourhood
+            and can still contact the backend. A stale reply serves an expired, valid
+            cached answer during a backend failure. Clients must accept unknown values.
         age_ms:
           type: integer
           minimum: 0
-          description: Age of the cached answer in ms. Present when `cache` is `hit` or `stale`.
+          description: Age of the oldest contributing cached answer in ms. Present for hit, partial or stale.
 
     MemoryItem:
       type: object

@@ -49,6 +49,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-lean
+      - name: Check partial search results and promotions with Lean
+        shell: bash
+        run: |
+          cargo test --locked -p server --test singleflight partial_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/partial.log"
+          lean --run crates/server/tests/lean/Partial.lean "$RUNNER_TEMP/partial.log"
       - name: Check ranked packing and budget accounting with Lean
         shell: bash
         run: |
