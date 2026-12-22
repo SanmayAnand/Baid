@@ -179,3 +179,9 @@ whether the median of measured per-run p50 task waits is at most half the direct
 It is null for scaled runs, missing warm-up, fewer than three runs, call errors, other
 publication problems or a zero baseline. Inspect p95, mean, ordered answers and the
 cache-only baseline alongside it to distinguish cache gains from prefetch effects.
+
+## T29 exact token counts
+
+The [T29 measurements](reports/t29/README.md) compare direct and cache-only
+replay using the same `cl100k_base` counter. Earlier reports use byte estimates.
+Use a separate output directory to preserve historical results.

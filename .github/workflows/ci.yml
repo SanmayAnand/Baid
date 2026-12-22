@@ -54,6 +54,8 @@ jobs:
         run: |
           cargo test --locked -p pack --test ranking -- --nocapture --test-threads=1 > "$RUNNER_TEMP/packing.log" || { tail -25 "$RUNNER_TEMP/packing.log"; exit 1; }
           lean --run crates/pack/tests/lean/Ranking.lean "$RUNNER_TEMP/packing.log"
+      - name: Reject per-recall budget errors hidden by task totals
+        run: lean --run crates/memharness/tests/lean/RecallBudgets.lean self-test
       - name: Check coalesced S3 read batches with Lean
         shell: bash
         run: |
