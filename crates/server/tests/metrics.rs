@@ -238,3 +238,17 @@ async fn packed_metrics_include_hits_and_count_a_formatting_duplicate_once_per_c
         assert!(value(&text, "baid_packed_tokens_total") >= n);
     }
 }
+
+#[tokio::test]
+async fn learned_predictions_count_only_the_winning_source() {
+    let (public, admin) = routers().await;
+    for query in ["renewal", "billing", "renewal"] {
+        let body = json!({"session_id":"reader","query":query});
+        assert_eq!(post(&public, "/v1/recall", body).await, StatusCode::OK);
+    }
+    let (_, _, text) = get(&admin, "/metrics").await;
+    assert_eq!(value(&text, "baid_transition_candidates_total"), 1);
+    assert_eq!(value(&text, "baid_popularity_candidates_total"), 1);
+    assert_eq!(value(&text, "baid_neighbour_candidates_total"), 0);
+    assert_eq!(value(&text, "baid_prefetch_starts_total"), 0);
+}

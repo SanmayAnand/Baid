@@ -102,7 +102,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
 ### Phase 5: packing and prediction (track A)
 - [x] **T29** Ranked packing, stable ties, conservative deduplication and shared `cl100k_base` counts (#164, #165). Lean checks 256 ranking cases and per-recall budgets. [G33 measurements](../bench/reports/t29/README.md) show no meaningful token savings on the fixed traces.
-- [ ] **T30** Transition and popularity predictors, and the ensemble.
+- [x] **T30** Bounded transition and popularity counts, exact session-local searches and neighbourhood ranking (#167, #168). Lean checks 512 model updates and rankings. The engine test verifies a real demand promotion after eviction.
 - [x] **T31** Partial hits through fresh one-hop entries (#170). Only packed facts promote a fill. Lean checks 128 demand cases and verifies separate partial counts in replay reports. The full latency target remains under T28.
 
 ### Phase 6: surfaces
