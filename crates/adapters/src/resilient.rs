@@ -57,6 +57,11 @@ pub async fn speculative_read<F: std::future::Future>(read: F) -> F::Output {
     SPECULATIVE.scope((), read).await
 }
 
+/// Whether this future runs inside [`speculative_read`].
+pub(crate) fn is_speculative() -> bool {
+    SPECULATIVE.try_with(|_| ()).is_ok()
+}
+
 /// How often and how fast to retry.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
@@ -338,7 +343,7 @@ impl<B: Backend> Backend for Resilient<B> {
         tenant: &TenantId,
         queries: &[BackendQuery],
     ) -> Result<Vec<BackendResult>, BackendError> {
-        let retry = SPECULATIVE.try_with(|_| ()).is_err();
+        let retry = !is_speculative();
         self.call(retry, || self.inner.query_batch(tenant, queries))
             .await
     }
