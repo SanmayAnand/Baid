@@ -115,6 +115,10 @@ jobs:
         run: |
           cargo test --locked -p server --test mcp_http mcp_history_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/mcp-history.log"
           lean --run crates/server/tests/lean/McpHistory.lean "$RUNNER_TEMP/mcp-history.log"
+      - name: Check tenant reloads against the running cache budget with Lean
+        run: |
+          cargo test --locked -p server --test reload reload_budget_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/reload-budget.log"
+          lean --run crates/server/tests/lean/ReloadBudget.lean "$RUNNER_TEMP/reload-budget.log"
       - name: Compare OTLP batches with the Prometheus scrape
         env:
           BAID_LOG: "off"
