@@ -26,8 +26,8 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-# Highest MSRV among the planned dependencies (foyer 0.22 needs 1.91).
-rust-version = "1.91"
+# Highest MSRV among the dependencies (object_store 0.14.3 needs 1.95). Keep nightly.yml in step.
+rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]

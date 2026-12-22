@@ -291,7 +291,7 @@ Crates depend only on lower layers; `cargo xtask layers` enforces this in CI.
 
 ## Quick start: run the server
 
-Two agents sharing one memory, on your machine, in about five minutes. Needs Rust 1.91 or
+Two agents sharing one memory, on your machine, in about five minutes. Needs Rust 1.95 or
 newer; the `memory` adapter keeps everything in the process, so no store is needed.
 
 ```bash
@@ -343,7 +343,7 @@ real (systemd, TLS, monitoring, alerts), see [docs/production.md](docs/productio
 
 ## Getting started (contributors)
 
-Requirements: Rust stable 1.91 or newer (picked up from `rust-toolchain.toml`) and
+Requirements: Rust stable 1.95 or newer (picked up from `rust-toolchain.toml`) and
 [just](https://github.com/casey/just). Docker and
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) are needed for the live tests.
 
