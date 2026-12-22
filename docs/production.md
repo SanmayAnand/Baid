@@ -248,7 +248,7 @@ every writer goes through BAiD.
 
 | Task | How |
 | --- | --- |
-| Change tenant settings, add or remove a tenant | Edit the file, then `systemctl reload baid` (SIGHUP) or `curl -X POST 127.0.0.1:7071/reload`. All or nothing; the answer lists what changed. `[server]`, `[cache]`, `[telemetry]` and `[audit]` need a restart. |
+| Change tenant settings, add or remove a tenant | Edit the file, then `systemctl reload baid` (SIGHUP) or `curl -X POST 127.0.0.1:7071/reload`. The response lists what changed. If the tenant allocations exceed the running cache RAM limit, BAiD refuses the entire reload. Restart to raise that limit. `[server]`, `[cache]`, `[telemetry]` and `[audit]` need a restart. |
 | Rotate a tenant's API key | A tenant has one key at a time, and the environment is read only at start. Add the new key to `baid.env` under a new variable name and restart; then point `api_key_env` at it and reload. The old key stops working at that reload, so switch the agents right after. |
 | Something wrote to the store directly | `curl -X POST 127.0.0.1:7071/flush/support` drops the tenant's cache (`/flush` for every tenant). |
 | Undo a stale write | `why` (SDK, MCP or `GET /v1/entities/{entity}/history`) shows who wrote what on which view; `POST /undo/support` on the admin listener deletes it, with a dry run first ([ADR-020](adr/020-why-and-undo.md)). |

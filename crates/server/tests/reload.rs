@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use baid_core::{Config, TenantId};
+use baid_core::{ByteSize, Config, TenantId};
 use serde_json::{json, Value};
-use server::config::{resolve_secrets, Overrides};
+use server::config::{resolve_secrets, LoadError, Overrides};
 use server::http::{admin_router, public_router};
 use server::reload::{ReloadError, ReloadReport};
 use server::state::{AppState, State};
@@ -300,6 +300,71 @@ async fn a_new_key_variable_rotates_the_key_and_other_sections_need_a_restart() 
     );
 }
 
+/// An absent second tenant is represented by a zero budget in the trace.
+fn budget_config(limit: u64, a: u64, b: u64) -> Config {
+    let mut sections = vec![
+        format!("[cache]\nram_bytes = {limit}\n"),
+        tenant("a", &format!("ram_bytes = {a}")),
+    ];
+    if b != 0 {
+        sections.push(tenant("b", &format!("ram_bytes = {b}")));
+    }
+    config(&sections)
+}
+
+#[tokio::test]
+async fn reload_budget_trace() {
+    println!(); // Separate the trace from the test harness's name prefix.
+    for mib in [16, 24, 32] {
+        let limit = ByteSize::mib(mib).bytes();
+        let c = budget_config(limit, ByteSize::mib(8).bytes(), 0);
+        let secrets = resolve_secrets(&c, env).unwrap();
+        let st = State::build(c, secrets).await.unwrap();
+        for split in [1, 3, 8, 12] {
+            let a = ByteSize::mib(split).bytes();
+            let rest = limit - a;
+            // Each file fits its proposed 64 MiB. Cross the live limit while
+            // adding and removing b, then recover without restarting.
+            for (first, second) in [
+                (a, 0),
+                (a, rest + 1),
+                (a, rest),
+                (limit + 1, 0),
+                (a, rest - 1),
+                (limit, 0),
+            ] {
+                let before = st.live();
+                let proposed = budget_config(ByteSize::mib(64).bytes(), first, second);
+                let outcome = match st.apply_config(proposed, env).await {
+                    Ok(report) => {
+                        assert_eq!(report.ignored, ["cache"]);
+                        "applied"
+                    }
+                    Err(ReloadError::Load(LoadError::Invalid(_))) => {
+                        assert!(std::sync::Arc::ptr_eq(&before, &st.live()));
+                        "refused"
+                    }
+                    Err(e) => panic!("unexpected reload error: {e}"),
+                };
+                assert_eq!(outcome == "applied", first + second <= limit);
+                let live = st.live();
+                live.config.validate().unwrap();
+                let ram = |id| {
+                    live.config
+                        .tenant(&TenantId::new(id).unwrap())
+                        .map_or(0, |t| t.ram_bytes.bytes())
+                };
+                println!(
+                    "BUDGET {limit} {first} {second} {outcome} {} {} {}",
+                    live.config.cache.ram_bytes.bytes(),
+                    ram("a"),
+                    ram("b")
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn reload_over_http_reads_the_file() {
     let dir = std::env::temp_dir().join(format!("baid-reload-{}", std::process::id()));
@@ -312,14 +377,15 @@ async fn reload_over_http_reads_the_file() {
         tenants
             .iter()
             .map(|t| {
-                tenant(t, "").replace(
+                tenant(t, "ram_bytes = \"8MiB\"").replace(
                     &format!("K_{}", t.to_uppercase()),
                     &format!("BAID_RELOAD_TEST_KEY_{}", t.to_uppercase()),
                 )
             })
             .collect()
     };
-    std::fs::write(&path, file(&["a"])).unwrap();
+    let initial = format!("{}[cache]\nram_bytes = \"16MiB\"\n", file(&["a"]));
+    std::fs::write(&path, initial).unwrap();
     let c = server::config::load(&path, &Overrides::default()).unwrap();
     let secrets = resolve_secrets(&c, |k| std::env::var(k).ok()).unwrap();
     let st = State::build(c, secrets).await.unwrap();
@@ -344,13 +410,30 @@ async fn reload_over_http_reads_the_file() {
     );
     assert_eq!(whoami(&st, KEY_B).await, StatusCode::UNAUTHORIZED);
 
-    std::fs::write(&path, file(&["a", "b"])).unwrap();
+    // The edited file is valid for a restart, but the live limit is still 16 MiB.
+    let edited = format!("{}[cache]\nram_bytes = \"32MiB\"\n", file(&["a", "b"]));
+    std::fs::write(&path, edited.replacen("8MiB", "9MiB", 1)).unwrap();
+    server::config::load(&path, &Overrides::default()).unwrap();
+    assert_eq!(remember(&st, KEY_A, "s", "acme v1").await.0, StatusCode::OK);
+    assert_eq!(recall(&st, KEY_A, "s", "acme").await["cache"], "miss");
+    let (s, v) = call(admin_router(st.clone()), "POST", "/reload", "", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], "invalid_config");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("16MiB"),
+        "{v}"
+    );
+    assert_eq!(whoami(&st, KEY_B).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(recall(&st, KEY_A, "s", "acme").await["cache"], "hit");
+
+    // Exactly 8 + 8 MiB fits. The cache section still needs a restart.
+    std::fs::write(&path, edited).unwrap();
     let (s, v) = call(admin_router(st.clone()), "POST", "/reload", "", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
         json!({ "added": ["b"], "removed": [], "rebuilt": [], "resized": [], "updated": [],
-                "ignored": [], "flush_failed": [] })
+                "ignored": ["cache"], "flush_failed": [] })
     );
     assert_eq!(whoami(&st, KEY_B).await, StatusCode::OK);
     let _ = std::fs::remove_dir_all(&dir);

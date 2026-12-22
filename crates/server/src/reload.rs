@@ -13,7 +13,8 @@
 //! - **Updated:** any other tenant setting (TTL, guard, prefetch, timeouts, the key's
 //!   variable) applies from the next request. The cache is kept.
 //! - `[server]`, `[cache]`, `[telemetry]` and `[audit]` keep their start-up values: a change
-//!   there is reported as `ignored` and needs a restart.
+//!   there is reported as `ignored` and needs a restart. Tenant RAM must still fit the
+//!   running instance's cache budget.
 //!
 //! Secrets come from the process environment, which is fixed when BAiD starts: a variable
 //! changed outside the process is not seen by a reload. To rotate an API key without a
@@ -122,7 +123,6 @@ impl State {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<ReloadReport, ReloadError> {
         let _one_at_a_time = self.reloading.lock().await;
-        let secrets = resolve_secrets(&new, lookup)?;
         let old = self.live();
         let mut r = ReloadReport::default();
         for (section, changed) in [
@@ -136,9 +136,19 @@ impl State {
             }
         }
 
+        // The file may be valid only after a restart (for example, it raises
+        // the cache budget). Validate exactly what we will publish, before
+        // building backends or replacing any live RAM tier.
+        let effective = Config {
+            tenants: new.tenants,
+            ..old.config.clone()
+        };
+        effective.validate().map_err(LoadError::Invalid)?;
+        let secrets = resolve_secrets(&effective, lookup)?;
+
         // Build every new backend before changing anything.
         let mut registry = (*self.engine.backends()).clone();
-        for t in &new.tenants {
+        for t in &effective.tenants {
             let creds = credentials(&secrets, &t.id);
             let Some(o) = old.tenants.get(&t.id) else {
                 registry.build(t, creds).await?;
@@ -161,7 +171,7 @@ impl State {
         r.removed = old
             .tenants
             .keys()
-            .filter(|id| !new.tenants.iter().any(|t| &t.id == *id))
+            .filter(|id| !effective.tenants.iter().any(|t| &t.id == *id))
             .cloned()
             .collect();
         for v in [
@@ -177,7 +187,7 @@ impl State {
         // Commit. Nothing below fails. Backends and tiers for new tenants exist before
         // their keys work; removed tenants' keys stop before their backends go.
         if let Some(tiers) = &self.tiers {
-            for t in new
+            for t in effective
                 .tenants
                 .iter()
                 .filter(|t| r.added.contains(&t.id) || r.resized.contains(&t.id))
@@ -190,9 +200,7 @@ impl State {
             .engine
             .swap_backends(registry.clone(), &r.rebuilt)
             .await;
-        let mut config = old.config.clone();
-        config.tenants = new.tenants;
-        self.set_live(Live::new(config, secrets));
+        self.set_live(Live::new(effective, secrets));
         if !r.removed.is_empty() {
             for id in &r.removed {
                 registry.remove(id);
