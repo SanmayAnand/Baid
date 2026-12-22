@@ -5,6 +5,11 @@ before 1.0 a minor version (0.2, 0.3, ...) may change the API, and the changes a
 
 ## Unreleased
 
+### Fixed
+
+- Both clients now preserve the IDs `.` and `..` when calling `why()` or
+  `end_session()`. HTTPX previously removed those path segments and the server returned 404.
+
 ### Added
 
 - **`why(entity, limit=20)` and `write(seq)`** on both clients (BAiD's ADR-020): an
