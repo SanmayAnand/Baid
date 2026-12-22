@@ -128,6 +128,18 @@ const SEARCH: &str = "
             WHERE f.tenant = $tenant AND f.id IN req.entities })
     WITH m, score ORDER BY score DESC, m.created_at DESC, m.id LIMIT $limit";
 
+// The original SEARCH selects and ranks every id, including facts outside
+// the cached one-hop window. Immutable facts already present need only a
+// score and id. Nulling the expansion root avoids the relationship read too.
+const RETURN_MISSING: &str = "
+    WITH m, score, CASE WHEN m.id IN $cached THEN null ELSE m END AS missing
+    OPTIONAL MATCH (missing)-[:MENTIONS]->(x:BaidEntity)
+    WITH m, missing, score, collect(x.id) AS entities
+    RETURN m.id AS id, m.tenant AS tenant, missing.text AS text, score, entities,
+           missing IS NULL AS reused, m.created_at AS created,
+           CASE WHEN m.as_of IS NULL THEN null ELSE m.as_of.epochMillis END AS as_of_ms
+    ORDER BY score DESC, created DESC, id";
+
 const NEIGHBOURS_1: &str = "
     MATCH (:BaidEntity {tenant: $tenant, id: req.entity})<-[:MENTIONS]-(m:BaidMemory)
     WHERE m.tenant = $tenant
@@ -1059,6 +1071,72 @@ impl Backend for BoltBackend {
             out.extend(self.read_chunk(tenant, chunk).await?);
         }
         Ok(out)
+    }
+
+    async fn search_cached(
+        &self,
+        tenant: &TenantId,
+        request: &BackendQuery,
+        cached: &[baid_core::Neighbourhood<'_>],
+    ) -> Result<Option<BackendResult>, BackendError> {
+        let BackendQuery::Search {
+            text,
+            filters,
+            limit,
+        } = request
+        else {
+            return Ok(None);
+        };
+        let Some(lucene) = lucene_query(text) else {
+            return Ok(None);
+        };
+        let by_id: HashMap<_, _> = cached
+            .iter()
+            .flat_map(|c| c.items)
+            .map(|item| (item.id.as_str(), item))
+            .collect();
+        if by_id.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_schema(tenant).await?;
+        let input: HashMap<&str, neo4rs::BoltType> = HashMap::from([
+            ("q", lucene.into()),
+            (
+                "entities",
+                filters
+                    .entity_ids
+                    .iter()
+                    .map(EntityId::as_str)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            ("labels", filters.labels.clone().into()),
+            ("since", filters.since.map(rfc3339).transpose()?.into()),
+        ]);
+        let q = query(&format!("WITH $input AS req {SEARCH}{RETURN_MISSING}"))
+            .param("tenant", tenant.as_str())
+            .param("input", input)
+            .param("limit", i64::from(*limit))
+            .param("cached", by_id.keys().copied().collect::<Vec<_>>());
+        let rows = self.tx_rows(Some(tenant), q).await?;
+        self.shared.guard_tenant(tenant, &rows)?;
+        let mut items = Vec::with_capacity(rows.len());
+        let source = self.id();
+        for row in &rows {
+            if row.get::<bool>("reused").map_err(de_err)? {
+                let id: String = row.get("id").map_err(de_err)?;
+                let mut item = by_id
+                    .get(id.as_str())
+                    .copied()
+                    .cloned()
+                    .ok_or_else(|| BackendError::Unavailable("unknown cached item".into()))?;
+                item.score = row.get::<f64>("score").map_err(de_err)? as f32;
+                items.push(item);
+            } else {
+                items.push(item_from_row(row, &source)?);
+            }
+        }
+        Ok(Some(BackendResult { items }))
     }
 
     async fn write(&self, tenant: &TenantId, fact: &Fact) -> Result<WriteAck, BackendError> {

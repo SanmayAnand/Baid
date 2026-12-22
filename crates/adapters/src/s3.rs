@@ -388,6 +388,7 @@ impl S3Backend {
         text: &str,
         f: &Filters,
         limit: usize,
+        cached: &[baid_core::Neighbourhood<'_>],
     ) -> Result<Vec<MemoryItem>, BackendError> {
         let ids = if f.entity_ids.is_empty() {
             reads
@@ -400,23 +401,52 @@ impl S3Backend {
             let es: Vec<&str> = f.entity_ids.iter().map(EntityId::as_str).collect();
             self.ids_for(reads, t, &es, self.scan_limit).await?
         };
-        let mut hits: Vec<MemoryItem> = reads
-            .load(self, t, &ids)
-            .await?
-            .into_iter()
-            .filter(|s| f.labels.is_empty() || s.labels.iter().any(|l| f.labels.contains(l)))
-            .filter(|s| match f.since {
-                Some(since) => s.as_of.is_some_and(|a| a >= since),
-                None => true,
-            })
-            .filter(|s| {
-                f.entity_ids.is_empty()
-                    || s.entities
-                        .iter()
-                        .any(|e| f.entity_ids.iter().any(|x| x.as_str() == e))
-            })
-            .filter_map(|s| text_score(text, &s.text).map(|score| self.item(s, score)))
-            .collect::<Result<_, _>>()?;
+        // Keep the same listing and global scan limit. Only skip item GETs
+        // for immutable ids selected by that listing. Labels require a GET.
+        let mut hits = Vec::new();
+        let mut ids = ids;
+        if !cached.is_empty() {
+            let by_id: std::collections::HashMap<_, _> = cached
+                .iter()
+                .flat_map(|c| c.items)
+                .map(|i| (i.id.as_str(), i))
+                .collect();
+            ids.retain(|id| {
+                let Some(&item) = by_id.get(id.as_str()) else {
+                    return true;
+                };
+                if item.entities.iter().any(|e| f.entity_ids.contains(e))
+                    && f.since.is_none_or(|s| item.as_of.is_some_and(|at| at >= s))
+                {
+                    if let Some(score) = text_score(text, &item.text) {
+                        hits.push(MemoryItem {
+                            score,
+                            ..item.clone()
+                        });
+                    }
+                }
+                false
+            });
+        }
+        hits.extend(
+            reads
+                .load(self, t, &ids)
+                .await?
+                .into_iter()
+                .filter(|s| f.labels.is_empty() || s.labels.iter().any(|l| f.labels.contains(l)))
+                .filter(|s| match f.since {
+                    Some(since) => s.as_of.is_some_and(|a| a >= since),
+                    None => true,
+                })
+                .filter(|s| {
+                    f.entity_ids.is_empty()
+                        || s.entities
+                            .iter()
+                            .any(|e| f.entity_ids.iter().any(|x| x.as_str() == e))
+                })
+                .filter_map(|s| text_score(text, &s.text).map(|score| self.item(s, score)))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
         sort_and_trim(&mut hits, limit);
         Ok(hits)
     }
@@ -487,7 +517,7 @@ impl S3Backend {
                 filters,
                 limit,
             } => {
-                self.search(reads, t, text, filters, usize::from(*limit))
+                self.search(reads, t, text, filters, usize::from(*limit), &[])
                     .await?
             }
             BackendQuery::Neighbourhood {
@@ -713,6 +743,36 @@ impl Backend for S3Backend {
             Ok(out)
         })
         .await
+    }
+
+    async fn search_cached(
+        &self,
+        tenant: &TenantId,
+        query: &BackendQuery,
+        cached: &[baid_core::Neighbourhood<'_>],
+    ) -> Result<Option<BackendResult>, BackendError> {
+        let BackendQuery::Search {
+            text,
+            filters,
+            limit,
+        } = query
+        else {
+            return Ok(None);
+        };
+        if !filters.labels.is_empty() || filters.entity_ids.is_empty() {
+            return Ok(None);
+        }
+        let items = self
+            .bounded(self.search(
+                &mut Reads::default(),
+                tenant,
+                text,
+                filters,
+                usize::from(*limit),
+                cached,
+            ))
+            .await?;
+        Ok(Some(BackendResult { items }))
     }
 
     async fn write(&self, tenant: &TenantId, fact: &Fact) -> Result<WriteAck, BackendError> {

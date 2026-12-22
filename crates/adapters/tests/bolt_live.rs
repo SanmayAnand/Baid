@@ -507,3 +507,58 @@ async fn the_server_bounds_transactions() {
     );
     l.cleanup().await;
 }
+
+#[tokio::test]
+async fn cached_payloads_preserve_lucene_selection_and_order() {
+    let Some(l) = live().await else { return };
+    let a = ent("a");
+    let b = ent("b");
+    l.write("orchard almond", &["a"]).await;
+    l.write("orchard", &["b"]).await;
+    l.write("melon", &["a"]).await;
+    let n = l
+        .one(
+            &l.tenant,
+            BackendQuery::Neighbourhood {
+                entity: a.clone(),
+                hops: 1,
+                limit: 40,
+            },
+        )
+        .await;
+    let hints = [baid_core::Neighbourhood {
+        entity: &a,
+        items: &n.items,
+        under_limit: true,
+    }];
+    for labels in [vec![], vec!["absent".to_owned()]] {
+        let q = search(
+            "orchard almond",
+            Filters {
+                entity_ids: vec![a.clone(), b.clone()],
+                labels: labels.clone(),
+                ..Default::default()
+            },
+        );
+        let direct = l.one(&l.tenant, q.clone()).await;
+        let cached = l
+            .backend
+            .search_cached(&l.tenant, &q, &hints)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached, direct);
+        let reused = cached
+            .items
+            .iter()
+            .filter(|i| {
+                n.items
+                    .iter()
+                    .any(|j| std::sync::Arc::ptr_eq(&i.text, &j.text))
+            })
+            .count();
+        assert_eq!(reused, usize::from(labels.is_empty()));
+        assert_eq!(cached.items.len(), if labels.is_empty() { 2 } else { 0 });
+    }
+    l.cleanup().await;
+}
