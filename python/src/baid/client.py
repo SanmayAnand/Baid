@@ -431,12 +431,20 @@ def _ledger_write_body(
     )
 
 
+def _id_segment(value: str) -> str:
+    # quote leaves dots unescaped. HTTPX removes whole "." and ".." segments
+    # when resolving the URL, even though BAiD accepts them as literal IDs.
+    if value in (".", ".."):
+        return "%2E" * len(value)
+    return quote(value, safe="")
+
+
 def _session_path(session_id: str) -> str:
-    return f"/v1/sessions/{quote(session_id, safe='')}"
+    return f"/v1/sessions/{_id_segment(session_id)}"
 
 
 def _history_path(entity: str, limit: int) -> str:
-    return f"/v1/entities/{quote(entity, safe='')}/history?limit={int(limit)}"
+    return f"/v1/entities/{_id_segment(entity)}/history?limit={int(limit)}"
 
 
 def _write_path(seq: int) -> str:

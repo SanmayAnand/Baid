@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import datetime, timezone
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -97,6 +98,43 @@ async def test_end_session_escapes_the_session_id_and_accepts_no_content() -> No
     (req,) = fake.requests
     assert req.method == "DELETE"
     assert req.url.raw_path == b"/v1/sessions/team%2Fplanner%201"
+
+
+async def test_sdk_id_paths(flavor: str) -> None:
+    """Record the final requests after HTTPX has normalized the URL, for Lean."""
+    ids = [chr(i) for i in range(32, 127)] + [
+        "..",
+        "...",
+        "a.b",
+        "%2E",
+        "%2E%2E",
+        "./..",
+        "a/b ?#%",
+        "café/雪",
+        "🦀",
+        "a" * 128,
+    ]
+    fake = FakeBaid()
+    print()  # Start on a new line even when pytest prints progress.
+    async with fake.client() as baid:
+        for index, name in enumerate(ids):
+            body = {
+                "entity": name,
+                "since": "2026-12-16T09:00:00Z",
+                "complete": True,
+                "more": False,
+                "writes": [],
+            }
+            fake.answers.extend([httpx.Response(200, json=body), httpx.Response(204)])
+            await baid.why(name)
+            await baid.end_session(name)
+            get, delete = fake.requests[-2:]
+            assert unquote(get.url.raw_path) == f"/v1/entities/{name}/history?limit=20"
+            assert unquote(delete.url.raw_path) == f"/v1/sessions/{name}"
+            for request in (get, delete):
+                print(
+                    f"SDK {flavor} {index} {request.method} {request.url.raw_path.decode('ascii')}"
+                )
 
 
 async def test_whoami() -> None:

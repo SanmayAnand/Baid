@@ -7,6 +7,7 @@ import pytest
 
 from baid import Fact, StaleWriteError, Unauthorized
 from baid.models import RememberResponse
+from fake_baid import SyncAsAsync
 from real_baid import Tenant, entity
 
 pytestmark = pytest.mark.anyio
@@ -17,6 +18,26 @@ async def test_each_key_reaches_its_tenant(shadow: Tenant, protect: Tenant) -> N
         assert (await a.whoami()).tenant == "shadow"
     with protect.client() as b:
         assert b.whoami().tenant == "protect"
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("name", [".", "..", "%2E", "%2E%2E"])
+async def test_exact_history_and_session_id(protect: Tenant, sync: bool, name: str) -> None:
+    # Use the same literal ID in JSON bodies and in both path-based operations.
+    async with SyncAsAsync(protect.client()) if sync else protect.async_client() as client:
+        await client.record_reads(name, [name])
+        saved = await client.remember("peer", "A revision", entities=[name])
+        history = await client.why(name, limit=1)
+        assert history.entity == name
+        [latest] = history.writes
+        assert latest.node == saved.id
+        assert (await client.write(latest.seq)) == latest
+
+        # Verify the actual view was cleared, not just a successful DELETE.
+        with pytest.raises(StaleWriteError):
+            await client.check_write(name, [name])
+        await client.end_session(name)
+        assert (await client.check_write(name, [name])).unchecked == [name]
 
 
 async def test_a_wrong_key_is_unauthorized(shadow: Tenant) -> None:

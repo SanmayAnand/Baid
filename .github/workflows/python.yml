@@ -10,11 +10,13 @@ on:
       - "python/**"
       - "api/openapi.yaml"
       - ".github/workflows/python.yml"
+      - ".github/actions/setup-lean/**"
   pull_request:
     paths:
       - "python/**"
       - "api/openapi.yaml"
       - ".github/workflows/python.yml"
+      - ".github/actions/setup-lean/**"
   workflow_dispatch:
 
 permissions:
@@ -56,6 +58,12 @@ jobs:
       - name: mypy examples (needs LangGraph itself)
         if: matrix.python == '3.15'
         run: mypy examples
+      - uses: ./.github/actions/setup-lean
+      - name: Check SDK request targets against Lean
+        shell: bash
+        run: |
+          pytest -q -s tests/test_client.py -k sdk_id_paths | tee "$RUNNER_TEMP/sdk-paths.log"
+          lean --run tests/lean/IdPaths.lean "$RUNNER_TEMP/sdk-paths.log"
       - run: pytest
 
   # The sdist and the wheel as they would be published: built (the wheel from the sdist),

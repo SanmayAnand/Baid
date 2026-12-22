@@ -107,7 +107,7 @@ Status key: `[ ]` todo, `[~]` in progress, `[x]` done.
 
 ### Phase 6: surfaces
 - [x] **T32** MCP server (rmcp, ADR-019): `recall`, `remember` and `why` tools over the stdio bridge (`baid mcp`, P3) and as stateless Streamable HTTP at `/mcp` on the public listener. Each `/mcp` request carries the API key and a `BAiD-Session` header, and its tool call runs through the public `/v1` routes in process (`tests/mcp_http.rs`). Lean checks the HTTP trace for caller-relative history, limits and stale writes in shadow and protect modes (`tests/lean/McpHistory.lean`).
-- [x] **T33** Python SDK: `baid-sdk` on PyPI (async and sync clients, protect helper, LangGraph `BaseStore` wrapper; S0-S9, I1-I5 in `docs/guard-build-plan.md`).
+- [x] **T33** Python SDK: `baid-sdk` on PyPI (async and sync clients, protect helper, LangGraph `BaseStore` wrapper; S0-S9, I1-I5 in `docs/guard-build-plan.md`). Lean checks the request paths for entity history and session cleanup on both clients. Integration tests verify exact IDs against the Rust server.
 
 ### Phase G: stale-write detection (the `guard` setting, ADR-012)
 - [x] **TG1** Shadow mode: the session ledger records what each session saw and who wrote each entity last; `remember` reports `stale_writes` (entity, seen, latest, by), logs and counts them, and never refuses. Tests: `crates/session/src/guard.rs` (unit) and `crates/server/tests/guard.rs` (engine).
