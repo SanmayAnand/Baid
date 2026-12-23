@@ -72,6 +72,11 @@ with any Prometheus that scrapes BAiD's admin `/metrics` as job `baid`: import t
 with a Prometheus data source whose uid is `prometheus`. `cargo test -p server --test dashboards`
 checks every query against a real scrape (metric names, counters versus gauges, labels).
 
+The engine dashboard divides total used and wasted entries by total fills across all
+BAiD instances. For example, if one instance uses its only fill and another wastes all
+nine of its fills, the panel shows 10% precision and 90% waste. Pending fills count
+toward the total. Each process resets its counters on restart.
+
 Prometheus also loads `prometheus/alerts.yml`, the alert rules described in
 [docs/production.md](../docs/production.md#6-monitoring-and-alerts); the same test checks
 their queries.
