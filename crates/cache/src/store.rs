@@ -1,4 +1,4 @@
-//! [`RamStore`]: the RAM tier behind the [`CacheStore`] trait.
+//! [`RamStore`]: per-tenant RAM with optional NVMe spill behind [`CacheStore`].
 //!
 //! # Staying correct under concurrent writes
 //!
@@ -29,16 +29,18 @@ use baid_core::{
 use dashmap::DashMap;
 
 use crate::clock::{Clock, SystemClock};
+use crate::disk::Disk;
 use crate::tier::{PrefetchStats, Tier, TierConfig, TierStats};
 use crate::versions::WriteLog;
 
-/// Test-only hook run between the first staleness check and the insert.
+/// Test hook before RAM insertion or between a disk read and its recheck.
 #[cfg(test)]
 type Hook = Arc<dyn Fn(&RamStore) + Send + Sync>;
 
-/// The RAM cache tier for every tenant, plus the write log.
+/// Per-tenant RAM tiers, optional shared NVMe storage and the write log.
 pub struct RamStore {
     tiers: DashMap<TenantId, Arc<Tier>>,
+    disk: Option<Arc<Disk>>,
     writes: WriteLog,
     totals: Arc<Mutex<PrefetchStats>>,
     clock: Arc<dyn Clock>,
@@ -51,6 +53,7 @@ impl RamStore {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         RamStore {
             tiers: DashMap::new(),
+            disk: None,
             writes: WriteLog::new(),
             totals: Arc::default(),
             clock,
@@ -59,20 +62,45 @@ impl RamStore {
         }
     }
 
-    /// A store with one tier per configured tenant, sized by `tenants[].ram_bytes`.
+    /// Opens the configured RAM tiers and optional, process-local NVMe cache.
+    pub async fn open(config: &Config) -> std::io::Result<Self> {
+        let mut store = Self::new(Arc::new(SystemClock));
+        if let Some(path) = &config.cache.nvme_dir {
+            store.disk = Some(Arc::new(
+                Disk::open(path, config.cache.nvme_bytes.bytes(), store.clock.now()).await?,
+            ));
+        }
+        store.configure(config);
+        Ok(store)
+    }
+
+    /// RAM-only constructor for callers without an async runtime.
     pub fn from_config(config: &Config) -> Self {
         let store = Self::new(Arc::new(SystemClock));
+        store.configure(config);
+        store
+    }
+
+    fn configure(&self, config: &Config) {
         for t in &config.tenants {
             let bytes = usize::try_from(t.ram_bytes.bytes()).unwrap_or(usize::MAX);
-            store.add_tenant(t.id.clone(), TierConfig::with_capacity(bytes));
+            self.add_tenant(t.id.clone(), TierConfig::with_capacity(bytes));
         }
-        store
+    }
+
+    /// Disk-tier hits, including loads served from the pending write buffer.
+    pub fn nvme_hits(&self) -> u64 {
+        self.disk
+            .as_ref()
+            .map_or(0, |d| d.hits.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Creates (or replaces, dropping its entries) the tier for `tenant`.
     pub fn add_tenant(&self, tenant: TenantId, config: TierConfig) {
-        self.tiers
-            .insert(tenant, Arc::new(Tier::new(config, self.totals.clone())));
+        self.tiers.insert(
+            tenant,
+            Arc::new(Tier::new(config, self.totals.clone(), self.disk.clone())),
+        );
     }
 
     /// Drops a tenant's tier and all its entries. Returns true if it existed.
@@ -103,9 +131,49 @@ impl RamStore {
     /// The entry under `key` if no write invalidated it and it expired less than `grace`
     /// ago. The write-log check is the same for `get` and `get_stale`: only the TTL bound
     /// differs.
-    fn current(&self, key: &Key, grace: Duration) -> Option<Arc<CacheEntry>> {
+    async fn current(&self, key: &Key, grace: Duration) -> Option<Arc<CacheEntry>> {
         let tier = self.tier(key.tenant())?;
-        let entry = Arc::clone(&tier.cache.get(key)?.value().entry);
+        let Some(resident) = tier.cache.get(key) else {
+            let spill = tier.spill.as_ref()?;
+            let id = spill.slot(key)?;
+            let loaded = spill.load(id).await;
+            #[cfg(test)]
+            self.run_hook();
+            // Do not hold a lock over I/O. Only the same live tenant and slot
+            // may promote the result. A replacement or flush wins the race.
+            let _guard = tier
+                .mutations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !Arc::ptr_eq(&tier, &self.tier(key.tenant())?) || spill.slot(key) != Some(id) {
+                return None;
+            }
+            let Some(entry) = loaded.filter(|e| self.is_current(key.tenant(), e)) else {
+                spill.slots.remove(key.hash());
+                return None;
+            };
+            if self.clock.now()
+                >= entry
+                    .expires_at
+                    .checked_add(grace)
+                    .unwrap_or(entry.expires_at)
+            {
+                return None;
+            }
+            let entry = Arc::new(entry);
+            tier.insert(key.clone(), entry.clone());
+            if !self.is_current(key.tenant(), &entry) {
+                tier.cache.remove(key);
+                return None;
+            }
+            spill
+                .disk
+                .hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(entry);
+        };
+        let entry = Arc::clone(&resident.value().entry);
+        drop(resident);
         if !self.is_current(key.tenant(), &entry) {
             // Written since it was loaded: never serve it, and free the space.
             let _shared = tier
@@ -167,9 +235,18 @@ impl RamStore {
                 .mutations
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            if tier.cache.contains(&key) {
+            if tier.cache.contains(&key)
+                || tier.spill.as_ref().is_some_and(|s| s.slot(&key).is_some())
+            {
                 return PutOutcome::StaleVersion;
             }
+            None
+        } else if tier.spill.is_some() {
+            // Order capacity-eviction callbacks with every directory mutation.
+            _exclusive = tier
+                .mutations
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             None
         } else {
             _shared = tier
@@ -217,18 +294,22 @@ impl CacheStore for RamStore {
     async fn get(&self, key: &Key) -> Option<Arc<CacheEntry>> {
         // Expired entries stay in place (LRU evicts them) so stale-if-error can still
         // reach them; they are just never returned here.
-        self.current(key, Duration::ZERO)
+        self.current(key, Duration::ZERO).await
     }
 
     async fn get_stale(&self, key: &Key, grace: Duration) -> Option<Arc<CacheEntry>> {
-        self.current(key, grace)
+        self.current(key, grace).await
     }
 
     fn contains(&self, key: &Key) -> bool {
         // foyer's `contains` does not touch LRU order, so checking before a prefetch does
         // not keep entries artificially hot.
-        self.tier(key.tenant())
-            .is_some_and(|t| t.cache.contains(key))
+        self.tier(key.tenant()).is_some_and(|t| {
+            t.cache.contains(key)
+                || t.spill
+                    .as_ref()
+                    .is_some_and(|s| s.slots.contains(key.hash()))
+        })
     }
 
     async fn put(&self, key: Key, entry: CacheEntry) -> PutOutcome {
@@ -247,7 +328,11 @@ impl CacheStore for RamStore {
                 .mutations
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            tier.cache.remove(key).is_some()
+            let spilled = tier
+                .spill
+                .as_ref()
+                .is_some_and(|s| s.slots.remove(key.hash()).is_some());
+            tier.cache.remove(key).is_some() || spilled
         })
     }
 
@@ -259,7 +344,14 @@ impl CacheStore for RamStore {
                 .unwrap_or_else(PoisonError::into_inner);
             let n = tier.stats().entries;
             tier.cache.clear();
-            usize::try_from(n).unwrap_or(usize::MAX)
+            let disk = tier.spill.as_ref().map_or(0, |s| {
+                let count = s.slots.usage();
+                s.slots.clear();
+                count
+            });
+            usize::try_from(n)
+                .unwrap_or(usize::MAX)
+                .saturating_add(disk)
         };
         match scope {
             FlushScope::All => {

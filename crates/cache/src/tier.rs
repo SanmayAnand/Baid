@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use crate::disk::{Disk, Spill};
 use baid_core::{CacheEntry, Key, Priority};
 use foyer::{Cache, CacheBuilder, CacheProperties, Event, EventListener, Hint, LruConfig};
 
@@ -90,16 +91,19 @@ impl Counters {
 }
 
 /// Keeps the counters in step with foyer's evictions, removals and clears.
-struct Listener(Arc<Counters>);
+struct Listener(Arc<Counters>, Option<Arc<Spill>>);
 
 impl EventListener for Listener {
     type Key = Key;
     type Value = Resident;
 
-    fn on_leave(&self, reason: Event, _key: &Key, _value: &Resident) {
+    fn on_leave(&self, reason: Event, key: &Key, value: &Resident) {
         self.0.entries.fetch_sub(1, Ordering::Relaxed);
         if matches!(reason, Event::Evict) {
             self.0.evicted.fetch_add(1, Ordering::Relaxed);
+            if let Some(spill) = &self.1 {
+                spill.evict(key, &value.entry);
+            }
         }
     }
 }
@@ -150,14 +154,20 @@ fn weigh(key: &Key, value: &Resident) -> usize {
 pub(crate) struct Tier {
     pub(crate) cache: Cache<Key, Resident>,
     pub(crate) config: TierConfig,
-    // Ordinary mutations share this lock. Promotion needs an uninterrupted compare
-    // and replace, including against eviction caused by an insert on a different key.
+    pub(crate) spill: Option<Arc<Spill>>,
+    // Promotion and disk-backed inserts take this exclusively, ordering slot
+    // changes with eviction callbacks. Ordinary RAM-only mutations share it.
     pub(crate) mutations: RwLock<()>,
     counters: Arc<Counters>,
 }
 
 impl Tier {
-    pub(crate) fn new(config: TierConfig, totals: Arc<Mutex<PrefetchStats>>) -> Self {
+    pub(crate) fn new(
+        config: TierConfig,
+        totals: Arc<Mutex<PrefetchStats>>,
+        disk: Option<Arc<Disk>>,
+    ) -> Self {
+        let spill = disk.map(|d| Arc::new(Spill::new(d, config.capacity_bytes)));
         let counters = Arc::new(Counters {
             totals,
             ..Counters::default()
@@ -168,11 +178,12 @@ impl Tier {
             .with_eviction_config(LruConfig {
                 high_priority_pool_ratio: config.normal_pool_ratio,
             })
-            .with_event_listener(Arc::new(Listener(counters.clone())))
+            .with_event_listener(Arc::new(Listener(counters.clone(), spill.clone())))
             .build();
         Tier {
             cache,
             config,
+            spill,
             mutations: RwLock::new(()),
             counters,
         }
@@ -197,6 +208,11 @@ impl Tier {
             value,
             CacheProperties::default().with_hint(hint),
         );
+        // foyer can evict the old value for this very key to make room.
+        // Retire its slot after the synchronous eviction callbacks have run.
+        if let Some(spill) = &self.spill {
+            spill.slots.remove(handle.key().hash());
+        }
         self.counters.entries.fetch_add(1, Ordering::Relaxed);
         handle
     }
