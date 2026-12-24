@@ -169,7 +169,15 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
             state
                 .tiers
                 .as_ref()
-                .map(|store| prefetch_outcomes(store.prefetch_stats()))
+                .map(|store| {
+                    format!(
+                        "{}# HELP baid_nvme_hits_total Valid disk-tier hits including queued spills.\n\
+                         # TYPE baid_nvme_hits_total counter\n\
+                         baid_nvme_hits_total {}\n",
+                        prefetch_outcomes(store.prefetch_stats()),
+                        store.nvme_hits()
+                    )
+                })
                 .unwrap_or_default(),
             state.engine.prefetch().prometheus_text(),
             state.engine.probes().prometheus_text(),

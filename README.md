@@ -17,7 +17,7 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 
 > **Status: pre-alpha.** `recall` and `remember` work end to end over HTTP against Neo4j (the
 > `bolt` adapter), S3 and S3-compatible stores (`s3`), or the in-process `memory` adapter,
-> with the RAM cache, API-key auth, retries and a circuit breaker. Stale writes and stale
+> with RAM and optional NVMe caching, API-key auth, retries and a circuit breaker. Stale writes and stale
 > reads are reported (shadow mode) or refused (protect mode), and writes the check cannot
 > cover are counted. Store wrappers reach BAiD through a ledger API (ADR-014) and
 > reserve the write they are about to make (ADR-017); in proxy mode a `remember` reserves
@@ -207,8 +207,8 @@ An agent loop looks like *think → recall → think → recall*. Every recall w
 round trip, often for a question this or another session asked a moment ago, while the store
 sits idle during the model's thinking time. BAiD uses that:
 
-- **Hits are memory lookups (today).** Repeated and shared questions are answered from a RAM
-  cache, with one backend call shared by concurrent misses on the same question.
+- **Cache hits.** BAiD checks tenant RAM first, then the optional NVMe cache. Concurrent
+  misses on the same question share one backend call.
 - **Packing.** Higher relevance comes first. Ties keep backend order. BAiD drops duplicate
   IDs and whitespace variants with the same source, timestamp and entity set. Oversized
   facts are skipped whole so a shorter one can still fit. Each recall repacks the raw
@@ -267,7 +267,7 @@ bypassed; the admin listener's `/readyz` says which tenants and why.
 ```text
 crates/
   core/         baid-core: ids, cache keys, domain types, the traits, config, errors
-  cache/        RAM tier, TTL, priorities, the write-number check on put and get
+  cache/        RAM and optional NVMe tiers, TTL, priorities, write checks
   session/      sessions, read-your-writes floor, the stale-write ledger
   invalidate/   entity → key index; evicts on writes
   adapters/     Bolt (Neo4j), S3, in-memory; retries, timeouts, circuit breaker
@@ -388,6 +388,8 @@ admin_listen = "127.0.0.1:7071"
 
 [cache]
 ram_bytes = "2GiB"
+# nvme_dir = "/var/lib/baid/cache"  # set to enable disk spill
+# nvme_bytes = "20GiB"              # shared across tenants, minimum 64 MiB
 
 [audit]                 # optional: the audit log is off unless dir is set
 dir = "/var/lib/baid/audit"
@@ -414,6 +416,20 @@ max_concurrent = 4      # speculative reads per tenant
 safety_margin = "150ms"
 min_useful_window = "50ms"
 ```
+
+### Optional NVMe cache
+
+Set `cache.nvme_dir` to a private local directory and restart BAiD. Only one process
+can open its `baid-nvme` subdirectory at a time. The files contain unencrypted
+memory content. Use an encrypted volume where required. Flush discards references
+to cached records. Bytes may remain on disk until overwritten.
+
+When RAM fills, BAiD spills evicted demand entries to disk. Unused prefetches and
+entries of about 4 MiB or more stay RAM-only. Each tenant can track one spilled key
+per KiB of configured tenant RAM. The index and foyer buffers use additional memory.
+Disk hits return to RAM with the original expiry and write dependencies. A restart
+starts cold because the write log is process-local. Monitor `baid_nvme_hits_total`
+on the admin listener. This includes reads served by the pending write buffer.
 
 ### Reloading without a restart
 
