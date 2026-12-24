@@ -464,6 +464,135 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn nvme_replacing_lru_does_not_leave_a_second_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.cache.nvme_dir = Some(dir.path().into());
+        config.cache.nvme_bytes = baid_core::ByteSize::mib(64);
+        let store = RamStore::open(&config).await.unwrap();
+        let f = fixture(&["a"], 16384);
+        store.add_tenant(t("a"), f.store.tier(&t("a")).unwrap().config);
+        let k = key("a", "0");
+        // The fifth insert evicts the first (same key) to make room.
+        for i in [0, 1, 2, 3, 0] {
+            let mut value = f.entry("a", "q", "value", false);
+            value.approx_bytes = 3800;
+            assert_eq!(
+                store.put(key("a", &i.to_string()), value).await,
+                PutOutcome::Stored
+            );
+        }
+        assert!(store.contains(&k));
+        assert_eq!(store.stats(&t("a")).unwrap().evicted, 1);
+        assert_eq!(store.flush(FlushScope::All).await, 4);
+        store.disk.as_ref().unwrap().cache.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nvme_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new());
+        let mut store = RamStore::new(clock.clone());
+        let disk = Arc::new(Disk::open(dir.path(), 64 << 20, clock.now()).await.unwrap());
+        assert!(Disk::open(dir.path(), 64 << 20, clock.now()).await.is_err());
+        store.disk = Some(disk.clone());
+        let config = TierConfig {
+            capacity_bytes: 16384,
+            shards: 1,
+            normal_pool_ratio: 0.9,
+        };
+        let f = Fixture {
+            store: Arc::new(store),
+            clock,
+        };
+        let s = &f.store;
+        let k = key("a", "q");
+        println!();
+        for op in 0..12 {
+            for age in [59, 60, 64, 65] {
+                s.add_tenant(t("a"), config);
+                let mut original = f.load("a", &["q"], &["result"], "original", false);
+                // A real backend can return dated memories.
+                original.items[0].as_of = Some(time::OffsetDateTime::UNIX_EPOCH);
+                assert_eq!(s.put(k.clone(), original.clone()).await, PutOutcome::Stored);
+                let tier = s.tier(&t("a")).unwrap();
+                for n in 0..8 {
+                    let mut filler = f.entry("a", "other", "filler", false);
+                    filler.approx_bytes = 4000;
+                    assert_eq!(
+                        s.put(key("a", &n.to_string()), filler).await,
+                        PutOutcome::Stored
+                    );
+                }
+                assert!(!tier.cache.contains(&k));
+                let id = tier.spill.as_ref().unwrap().slot(&k).unwrap();
+                disk.cache.storage().wait().await;
+                assert!(matches!(
+                    disk.cache.storage().load(&id).await.unwrap(),
+                    foyer::Load::Entry { .. }
+                ));
+                f.clock.advance(Duration::from_secs(age));
+                match op {
+                    1 => {
+                        s.mark_written(&t("a"), &[e("q")]);
+                    }
+                    2 => {
+                        s.mark_written(&t("a"), &[e("result")]);
+                    }
+                    3 => {
+                        s.mark_written(&t("b"), &[e("result")]);
+                    }
+                    4 => assert_eq!(s.flush(FlushScope::Key(k.clone())).await, 1),
+                    5 => assert_eq!(s.flush(FlushScope::Tenant(t("a"))).await, 9),
+                    6 => assert_eq!(s.flush(FlushScope::All).await, 9),
+                    7 => s.add_tenant(t("a"), config),
+                    8 => {
+                        s.mark_written(&t("a"), &[e("unrelated")]);
+                    }
+                    9 => {
+                        s.put(k.clone(), f.entry("a", "q", "replacement", false))
+                            .await;
+                    }
+                    // Force a removal or a tier swap while a read is outstanding.
+                    10 => s.set_hook(Some(Arc::new(|s| {
+                        assert!(s.remove(&key("a", "q")));
+                    }))),
+                    11 => s.set_hook(Some(Arc::new(move |s| s.add_tenant(t("a"), config)))),
+                    _ => {}
+                }
+                let before = s.nvme_hits();
+                let fresh = s.get(&k).await;
+                s.set_hook(None);
+                let grace = s.get_stale(&k, Duration::from_secs(5)).await;
+                let text = |v: &Option<Arc<CacheEntry>>| {
+                    v.as_ref().map_or("miss", |e| {
+                        if e.items[0].text.as_ref() == "replacement" {
+                            "new"
+                        } else {
+                            assert_eq!(e.as_ref(), &original);
+                            "old"
+                        }
+                    })
+                };
+                let hits = s.nvme_hits() - before;
+                println!("NVME {op} {age} {} {} {hits}", text(&fresh), text(&grace));
+                assert_eq!(hits, u64::from(matches!(op, 0 | 3 | 8) && age < 65));
+                if hits == 1 {
+                    assert!(tier.cache.contains(&k));
+                }
+            }
+        }
+        disk.cache.close().await.unwrap();
+        drop(f);
+        drop(disk);
+        let reopened = Disk::open(dir.path(), 64 << 20, std::time::Instant::now())
+            .await
+            .unwrap();
+        assert!(!reopened.cache.contains(&0), "a restart must start cold");
+        reopened.cache.close().await.unwrap();
+    }
+
     #[test]
     fn put_then_get() {
         let f = fixture(&["acme"], 1 << 20);
