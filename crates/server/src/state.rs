@@ -37,6 +37,9 @@ pub enum StateError {
     /// A backend could not be set up.
     #[error(transparent)]
     Backend(#[from] BuildError),
+    /// Opening the configured disk cache failed.
+    #[error("opening cache.nvme_dir: {0}")]
+    Nvme(std::io::Error),
     /// The audit directory could not be created.
     #[error("audit.dir {dir}: {source}")]
     Audit {
@@ -147,7 +150,7 @@ impl State {
                 .unwrap_or_default(),
             source,
         })?;
-        let tiers = Arc::new(RamStore::from_config(&config));
+        let tiers = Arc::new(RamStore::open(&config).await.map_err(StateError::Nvme)?);
         let engine = Engine::new(
             tiers.clone(),
             backends,

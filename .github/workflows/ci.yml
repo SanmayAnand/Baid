@@ -92,6 +92,11 @@ jobs:
         run: |
           cargo test --locked -p cache --lib prefetch_lifecycle_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/outcomes.log"
           lean --run crates/cache/tests/lean/Outcomes.lean "$RUNNER_TEMP/outcomes.log"
+      - name: Check disk promotion, expiry and invalidation with Lean
+        shell: bash
+        run: |
+          cargo test --locked -p cache --lib nvme_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/nvme.log"
+          lean --run crates/cache/tests/lean/Nvme.lean "$RUNNER_TEMP/nvme.log"
       - run: cargo test --workspace
 
   engine-invariants:
