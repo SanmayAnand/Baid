@@ -163,7 +163,7 @@ pub fn text_score(query: &str, text: &str) -> Option<f32> {
     }
     let text = normalise(text);
     let hits = words.iter().filter(|w| text.contains(**w)).count();
-    (hits > 0).then(|| hits as f32 / words.len() as f32)
+    (hits > 0).then_some(hits as f32 / words.len() as f32)
 }
 
 /// Memories mentioning `entity` (score 1.0), plus at `hops >= 2` memories mentioning an
