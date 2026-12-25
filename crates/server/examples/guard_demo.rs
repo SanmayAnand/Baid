@@ -579,6 +579,46 @@ fn fact(task: &str, version: u64, by: &str) -> Fact {
     }
 }
 
+/// Writes the run as a graph: agents, tasks, and one `STALE_WRITE` edge per stale write,
+/// from the agent that wrote on an outdated view to the task, plus `CHANGED_FIRST` from the
+/// agent whose change it had not seen.
+async fn audit_to_neo4j(
+    args: &Args,
+    run: &str,
+    tasks: &[String],
+    events: &[Event],
+) -> Result<usize, neo4rs::Error> {
+    let g = neo4rs::Graph::new(&args.neo4j_url, &args.neo4j_user, &args.neo4j_password).await?;
+    for task in tasks {
+        g.run(
+            neo4rs::query("MERGE (:BaidTask {id: $id, run: $run})")
+                .param("id", task.as_str())
+                .param("run", run),
+        )
+        .await?;
+    }
+    for e in events {
+        g.run(
+            neo4rs::query(
+                "MERGE (a:BaidAgent {name: $agent}) \
+                 MERGE (b:BaidAgent {name: $by}) \
+                 MERGE (t:BaidTask {id: $task, run: $run}) \
+                 CREATE (a)-[:STALE_WRITE {run: $run, seen: $seen, latest: $latest, by: $by, refused: $refused}]->(t) \
+                 MERGE (b)-[:CHANGED_FIRST {run: $run}]->(t)",
+            )
+            .param("agent", e.agent.as_str())
+            .param("by", e.by.as_str())
+            .param("task", e.task.as_str())
+            .param("run", run)
+            .param("seen", i64::try_from(e.seen).unwrap_or(i64::MAX))
+            .param("latest", i64::try_from(e.latest).unwrap_or(i64::MAX))
+            .param("refused", e.refused),
+        )
+        .await?;
+    }
+    Ok(events.len())
+}
+
 #[cfg(test)]
 mod tests {
     use baid_core::MemoryBackend;
@@ -636,44 +676,4 @@ mod tests {
         let latest = write(&reader, 3, "reader").await.unwrap().node;
         assert!(!record_ack(&mut previous, &current.packed.items, latest));
     }
-}
-
-/// Writes the run as a graph: agents, tasks, and one `STALE_WRITE` edge per stale write,
-/// from the agent that wrote on an outdated view to the task, plus `CHANGED_FIRST` from the
-/// agent whose change it had not seen.
-async fn audit_to_neo4j(
-    args: &Args,
-    run: &str,
-    tasks: &[String],
-    events: &[Event],
-) -> Result<usize, neo4rs::Error> {
-    let g = neo4rs::Graph::new(&args.neo4j_url, &args.neo4j_user, &args.neo4j_password).await?;
-    for task in tasks {
-        g.run(
-            neo4rs::query("MERGE (:BaidTask {id: $id, run: $run})")
-                .param("id", task.as_str())
-                .param("run", run),
-        )
-        .await?;
-    }
-    for e in events {
-        g.run(
-            neo4rs::query(
-                "MERGE (a:BaidAgent {name: $agent}) \
-                 MERGE (b:BaidAgent {name: $by}) \
-                 MERGE (t:BaidTask {id: $task, run: $run}) \
-                 CREATE (a)-[:STALE_WRITE {run: $run, seen: $seen, latest: $latest, by: $by, refused: $refused}]->(t) \
-                 MERGE (b)-[:CHANGED_FIRST {run: $run}]->(t)",
-            )
-            .param("agent", e.agent.as_str())
-            .param("by", e.by.as_str())
-            .param("task", e.task.as_str())
-            .param("run", run)
-            .param("seen", i64::try_from(e.seen).unwrap_or(i64::MAX))
-            .param("latest", i64::try_from(e.latest).unwrap_or(i64::MAX))
-            .param("refused", e.refused),
-        )
-        .await?;
-    }
-    Ok(events.len())
 }
