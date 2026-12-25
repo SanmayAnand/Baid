@@ -86,6 +86,7 @@ fn check(
     place: &str,
     expr: &str,
     metrics: &HashMap<String, (String, HashSet<String>)>,
+    lifetime_totals: &[&str],
     problems: &mut Vec<String>,
 ) {
     for (name, rated) in metrics_in(expr) {
@@ -93,9 +94,11 @@ fn check(
             problems.push(format!("{place}: {name} is not exported"));
             continue;
         };
-        if rated != (kind == "counter") {
+        let counter = rated || lifetime_totals.contains(&name.as_str());
+        if counter != (kind == "counter") {
+            let expected = if counter { "counter" } else { "gauge" };
             problems.push(format!(
-                "{place}: {name} is a {kind}; rate/increase only for counters"
+                "{place}: {name} is a {kind}, expected a {expected}"
             ));
         }
         for l in grouped_by(expr)
@@ -153,13 +156,30 @@ async fn every_dashboard_query_matches_what_baid_exports() {
                 ids.insert(p["id"].as_u64().unwrap()),
                 "{file}: panel id used twice"
             );
+            // Only this panel divides lifetime counters. Other counter panels
+            // show rates or increases over the selected interval.
+            let totals: &[&str] = if d["uid"] == "baid-engine" && p["id"] == 11 {
+                &[
+                    "baid_prefetch_fills_total",
+                    "baid_prefetch_used_total",
+                    "baid_prefetch_wasted_total",
+                ]
+            } else {
+                &[]
+            };
             for t in p["targets"].as_array().unwrap() {
                 let expr = t["expr"].as_str().unwrap();
                 assert!(
                     !metrics_in(expr).is_empty(),
                     "{file} / {title}: no baid_ metric in `{expr}`"
                 );
-                check(&format!("{file} / {title}"), expr, &metrics, &mut problems);
+                check(
+                    &format!("{file} / {title}"),
+                    expr,
+                    &metrics,
+                    totals,
+                    &mut problems,
+                );
             }
         }
     }
@@ -176,6 +196,7 @@ async fn every_dashboard_query_matches_what_baid_exports() {
                 &format!("alerts.yml / {name}"),
                 rule["expr"].as_str().unwrap(),
                 &metrics,
+                &[],
                 &mut problems,
             );
             alerts += 1;
@@ -212,4 +233,20 @@ fn the_checks_catch_mistakes() {
     let m = exported("# TYPE baid_x counter\nbaid_x{outcome=\"hit\",tier=\"ram\"} 1\n");
     assert_eq!(m["baid_x"].0, "counter");
     assert!(m["baid_x"].1.contains("tier"));
+
+    let mut problems = Vec::new();
+    check("rate panel", "sum(baid_x)", &m, &[], &mut problems);
+    assert_eq!(problems.len(), 1, "an unapproved raw counter");
+    problems.clear();
+    check("ratio panel", "sum(baid_x)", &m, &["baid_x"], &mut problems);
+    assert!(problems.is_empty());
+    let gauge = exported("# TYPE baid_x gauge\nbaid_x 0\n");
+    check(
+        "ratio panel",
+        "sum(baid_x)",
+        &gauge,
+        &["baid_x"],
+        &mut problems,
+    );
+    assert_eq!(problems.len(), 1, "a lifetime total must be a counter");
 }

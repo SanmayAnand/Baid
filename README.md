@@ -42,6 +42,58 @@ built only once teams pay for BAiD (ADR-013). BAiD is made by Froth Labs.
 >
 > See the [build plan](docs/guard-build-plan.md) for acceleration measurements and next steps.
 
+## Quick start: run the server
+
+Two agents sharing one memory, on your machine, in about five minutes. Needs Rust 1.95 or
+newer; the `memory` adapter keeps everything in the process, so no store is needed.
+
+```bash
+git clone https://github.com/froth-labs/BAiD && cd BAiD
+cat > baid.toml <<'TOML'
+[[tenants]]
+id = "demo"
+api_key_env = "BAID_KEY_DEMO"
+adapter = "memory"          # in-process and lost on restart: for trying BAiD out
+adapter_url = "memory://"
+guard = "shadow"            # report stale writes; "protect" refuses them
+TOML
+export BAID_KEY_DEMO=demo-key-0123456789
+BAID_SERVER__LISTEN=127.0.0.1:7070 cargo run --release -p server -- -c baid.toml
+```
+
+In a second shell, two sessions read task 42, `planner` changes it, and `writer` saves its
+own change on the view it read before:
+
+```bash
+api() { curl -s "localhost:7070/v1/$1" -H "Authorization: Bearer demo-key-0123456789" \
+  -H "content-type: application/json" -d "$2"; echo; }
+api remember '{"session_id":"setup","text":"task 42: write the launch post","entities":["task-42"]}'
+api recall   '{"session_id":"planner","query":"task 42"}'      # "cache":"miss"
+api recall   '{"session_id":"writer","query":"task 42"}'       # "cache":"hit"
+api remember '{"session_id":"planner","text":"task 42: post due Friday","entities":["task-42"]}'
+api remember '{"session_id":"writer","text":"task 42: post drafted","entities":["task-42"]}'
+# ... "stale_writes":[{"entity":"task-42","seen":2,"latest":4,"by":"planner"}]
+```
+
+Shadow mode saves the write and reports it. To refuse instead, set `guard = "protect"` in
+`baid.toml` and reload; `planner` has not read task 42 since `writer` changed it:
+
+```bash
+curl -s -X POST localhost:7071/reload                          # "updated":["demo"]
+api remember '{"session_id":"planner","text":"task 42: post moved to Monday","entities":["task-42"]}'
+# {"error":{"code":"stale_write",...,"stale_writes":[{"by":"writer",...}]}}  (HTTP 409)
+api recall   '{"session_id":"planner","query":"task 42"}'
+api remember '{"session_id":"planner","text":"task 42: post moved to Monday","entities":["task-42"]}'
+curl -s localhost:7071/metrics | grep '^baid_stale_writes'     # total 2, refused 1
+```
+
+The admin listener (`/metrics`, `/reload`, `/flush`, `/undo`, the audit log) stays on 127.0.0.1:7071.
+Next: point a tenant at Neo4j or S3 ([Configuration](#configuration)), use the
+[Python SDK](python/README.md) or [`baid mcp`](#from-an-mcp-client), and watch it on the
+Grafana dashboards ([deploy/](deploy/README.md#baid-itself)). Release binaries are on the
+GitHub releases page once a version is tagged ([RELEASING.md](RELEASING.md)). To run it for
+real (systemd, TLS, monitoring, alerts), see [docs/production.md](docs/production.md).
+
 ## Memory safety
 
 ### The problem
@@ -288,58 +340,6 @@ docs/           build plans, demo, hand-off notes
 ```
 
 Crates depend only on lower layers; `cargo xtask layers` enforces this in CI.
-
-## Quick start: run the server
-
-Two agents sharing one memory, on your machine, in about five minutes. Needs Rust 1.95 or
-newer; the `memory` adapter keeps everything in the process, so no store is needed.
-
-```bash
-git clone https://github.com/froth-labs/BAiD && cd BAiD
-cat > baid.toml <<'TOML'
-[[tenants]]
-id = "demo"
-api_key_env = "BAID_KEY_DEMO"
-adapter = "memory"          # in-process and lost on restart: for trying BAiD out
-adapter_url = "memory://"
-guard = "shadow"            # report stale writes; "protect" refuses them
-TOML
-export BAID_KEY_DEMO=demo-key-0123456789
-BAID_SERVER__LISTEN=127.0.0.1:7070 cargo run --release -p server -- -c baid.toml
-```
-
-In a second shell, two sessions read task 42, `planner` changes it, and `writer` saves its
-own change on the view it read before:
-
-```bash
-api() { curl -s "localhost:7070/v1/$1" -H "Authorization: Bearer demo-key-0123456789" \
-  -H "content-type: application/json" -d "$2"; echo; }
-api remember '{"session_id":"setup","text":"task 42: write the launch post","entities":["task-42"]}'
-api recall   '{"session_id":"planner","query":"task 42"}'      # "cache":"miss"
-api recall   '{"session_id":"writer","query":"task 42"}'       # "cache":"hit"
-api remember '{"session_id":"planner","text":"task 42: post due Friday","entities":["task-42"]}'
-api remember '{"session_id":"writer","text":"task 42: post drafted","entities":["task-42"]}'
-# ... "stale_writes":[{"entity":"task-42","seen":2,"latest":4,"by":"planner"}]
-```
-
-Shadow mode saves the write and reports it. To refuse instead, set `guard = "protect"` in
-`baid.toml` and reload; `planner` has not read task 42 since `writer` changed it:
-
-```bash
-curl -s -X POST localhost:7071/reload                          # "updated":["demo"]
-api remember '{"session_id":"planner","text":"task 42: post moved to Monday","entities":["task-42"]}'
-# {"error":{"code":"stale_write",...,"stale_writes":[{"by":"writer",...}]}}  (HTTP 409)
-api recall   '{"session_id":"planner","query":"task 42"}'
-api remember '{"session_id":"planner","text":"task 42: post moved to Monday","entities":["task-42"]}'
-curl -s localhost:7071/metrics | grep '^baid_stale_writes'     # total 2, refused 1
-```
-
-The admin listener (`/metrics`, `/reload`, `/flush`, `/undo`, the audit log) stays on 127.0.0.1:7071.
-Next: point a tenant at Neo4j or S3 ([Configuration](#configuration)), use the
-[Python SDK](python/README.md) or [`baid mcp`](#from-an-mcp-client), and watch it on the
-Grafana dashboards ([deploy/](deploy/README.md#baid-itself)). Release binaries are on the
-GitHub releases page once a version is tagged ([RELEASING.md](RELEASING.md)). To run it for
-real (systemd, TLS, monitoring, alerts), see [docs/production.md](docs/production.md).
 
 ## Getting started (contributors)
 
