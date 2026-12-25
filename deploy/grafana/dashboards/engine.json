@@ -358,16 +358,16 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(baid_prefetch_precision_ratio{job=\"baid\"})",
+          "expr": "sum(baid_prefetch_used_total{job=\"baid\"}) / clamp_min(sum(baid_prefetch_fills_total{job=\"baid\"}), 1)",
           "legendFormat": "precision (used / filled)"
         },
         {
           "refId": "B",
-          "expr": "max(baid_prefetch_waste_ratio{job=\"baid\"})",
+          "expr": "sum(baid_prefetch_wasted_total{job=\"baid\"}) / clamp_min(sum(baid_prefetch_fills_total{job=\"baid\"}), 1)",
           "legendFormat": "waste (unused / filled)"
         }
       ],
-      "description": "Since the process started. Entries still pending count in the denominator, so the two need not add up to 100%."
+      "description": "Precision and waste use all fills across the BAiD instances since each process started. Pending fills count in the denominator. Both percentages are zero before the first fill."
     },
     {
       "id": 12,

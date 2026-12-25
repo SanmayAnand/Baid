@@ -124,6 +124,10 @@ jobs:
         run: |
           cargo test --locked -p server --test reload reload_budget_trace -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/reload-budget.log"
           lean --run crates/server/tests/lean/ReloadBudget.lean "$RUNNER_TEMP/reload-budget.log"
+      - name: Evaluate Grafana prefetch ratios against Lean expectations
+        run: |
+          lean --run crates/server/tests/lean/DashboardRatios.lean deploy/grafana/dashboards/engine.json "$RUNNER_TEMP/ratios.yml"
+          docker run --rm -i --entrypoint /bin/promtool prom/prometheus:v3.5.0 test rules /dev/stdin < "$RUNNER_TEMP/ratios.yml"
       - name: Compare OTLP batches with the Prometheus scrape
         env:
           BAID_LOG: "off"
