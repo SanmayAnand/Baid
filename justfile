@@ -73,10 +73,25 @@ load scale="small" seed="42" $BAID_LOAD_NEO4J_URL="bolt://127.0.0.1:7687" $BAID_
     cargo run --release -p memharness -- datagen --scale {{scale}} --seed {{seed}}
     cargo run --release -p memharness -- load --scale {{scale}} --seed {{seed}} --target bolt --target s3 --verify
 
-# Run the memharness benchmark
-bench:
-    @echo "not set up yet (see docs/build-plan.md)"
+# Direct, cache-only and prefetch replays on the small dataset, checked with Rust and Lean.
+# Needs `just up` and Lean, with BAiD stopped. Name profiles to run fewer: `just bench medium`
+# Replay benchmark on every locality profile (about 4.5 hours)
+[unix]
+bench *profiles:
+    bench/t28.sh {{profiles}}
 
-# memharness small run
-bench-small:
-    @echo "not set up yet (see docs/build-plan.md)"
+# The benchmark's steps in a few minutes: proves the setup, measures nothing
+[unix]
+bench-small *profiles:
+    bench/t28.sh --smoke {{profiles}}
+
+# `bash` in PowerShell may be WSL's, which does not see this toolchain, so do not guess.
+# Replay benchmark: run bench/t28.sh from Git Bash
+[windows]
+bench *profiles:
+    @echo "Run this from Git Bash: bench/t28.sh {{profiles}}"; exit 1
+
+# Benchmark smoke run: run bench/t28.sh --smoke from Git Bash
+[windows]
+bench-small *profiles:
+    @echo "Run this from Git Bash: bench/t28.sh --smoke {{profiles}}"; exit 1

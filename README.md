@@ -327,14 +327,14 @@ crates/
   pack/         rank, deduplicate and fit whole facts to a token budget
   predict/      class transitions, popularity and one-hop neighbourhood proposals
   server/       the `baid` binary: HTTP API, admin API, wiring; examples/guard_demo.rs, guard_overhead.rs
-  memharness/   benchmark harness: datagen and loaders (trace replay on its own branch)
+  memharness/   benchmark harness: datagen, loaders, trace replay and reports
   mcp/          MCP server: the recall, remember and why tools, over stdio (`baid mcp`) and at `/mcp`
   telemetry/    structured logging and optional OTLP/gRPC trace export
 xtask/          repository checks (crate layering, cancellation of spawned tasks)
 api/            OpenAPI contract for the HTTP API (the boundary with the SDK)
 python/         Python SDK (`baid-sdk`, `import baid`): clients, sessions, LangGraph store wrapper, examples
 deploy/         docker-compose for Neo4j, SeaweedFS (S3), Prometheus, Grafana
-bench/          benchmark dataset manifests
+bench/          benchmark datasets, traces and published reports
 docs/adr/       architecture decision records
 docs/           build plans, demo, hand-off notes
 ```
