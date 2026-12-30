@@ -172,9 +172,11 @@ and fails if a profile misses its target. Allow about four and a half hours. BAi
 
 ```sh
 just up
-bench/t28.sh --smoke   # a few minutes: proves the setup, measures nothing
-bench/t28.sh           # or name profiles: bench/t28.sh medium high
+just bench-small       # a few minutes: proves the setup, measures nothing
+just bench             # or name profiles: just bench medium high
 ```
+
+On Windows, run `bench/t28.sh --smoke` and `bench/t28.sh` from Git Bash instead.
 
 Output goes to `bench/raw/t28-<revision>/`, which is not committed. Set `OUT` to change it
 and `BACKEND_VERSION` to record the exact Neo4j version. Copy `reports/` from there to
