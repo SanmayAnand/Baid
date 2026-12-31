@@ -3,7 +3,7 @@ name: Release
 # Builds the `baid` server for Linux, macOS and Windows when a tag `vX.Y.Z` is pushed (T37),
 # and attaches the archives and SHA256SUMS to a draft GitHub release for the owner to read
 # and publish. The tag must match the workspace version in Cargo.toml. A pull request that
-# changes this file, or a manual run, builds everything and publishes nothing. Steps in
+# changes the release checks, or a manual run, verifies the bundle without a draft. Steps in
 # RELEASING.md. The Python SDK has its own tags and workflow (publish-python.yml).
 
 on:
@@ -12,6 +12,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - ".github/release/**"
   workflow_dispatch:
 
 permissions:
@@ -76,15 +77,22 @@ jobs:
         run: cargo build --release --locked -p server --bin baid --features otlp --target ${{ matrix.target }}
       - name: Package
         id: package
+        env:
+          TAG: ${{ needs.version.outputs.name }}
         run: |
-          name="baid-${{ needs.version.outputs.name }}-${{ matrix.target }}"
+          name="baid-$TAG-${{ matrix.target }}"
           exe=baid
           [ "${{ runner.os }}" = Windows ] && exe=baid.exe
           bin="target/${{ matrix.target }}/release/$exe"
           if [ "${{ matrix.cross }}" = true ]; then
             file "$bin" | grep -q "${{ matrix.arch }}"
           else
-            "$bin" --version
+            version=$("$bin" --version)
+            echo "$version"
+            if [ "${version%$'\r'}" != "baid ${TAG#v}" ]; then
+              echo "::error::binary version does not match $TAG"
+              exit 1
+            fi
           fi
           mkdir -p "dist/$name"
           cp "$bin" LICENSE NOTICE README.md "dist/$name/"
@@ -104,30 +112,51 @@ jobs:
           echo "archive=dist/$archive" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: build-${{ matrix.target }}
           path: |
             ${{ steps.package.outputs.archive }}
             ${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
 
+  verify:
+    name: verify release archives
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: builds
+      - name: Verify all five downloads and assemble SHA256SUMS
+        env:
+          TAG: ${{ needs.version.outputs.name }}
+        run: python3 .github/release/verify.py "$TAG" builds dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
   release:
     name: draft release
-    needs: build
-    if: github.ref_type == 'tag'
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write # creates the draft release and uploads its files
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: verified-release
           path: dist
-          merge-multiple: true
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          cat *.sha256 > SHA256SUMS
-          rm *.sha256
+          sha256sum --check --strict SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "BAiD $GITHUB_REF_NAME" --generate-notes ./*
