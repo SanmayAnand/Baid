@@ -19,13 +19,18 @@ release. Publishing the draft is the owner's. The Python SDK has its own tags an
    ```
 
 3. **Check the draft**: the workflow checks the tag against `Cargo.toml`, builds the five
-   targets (each binary runs `--version` before it is packed; the Intel macOS one, cross-built
-   on Apple silicon, is checked with `file`), and creates the draft
+   targets and checks each native binary's `--version` against the tag. The Intel macOS
+   cross-build is checked with `file`. The workflow verifies the five downloads and their
+   checksums, then creates the draft
    release `BAiD v0.2.0` with notes generated from the merged pull requests. Edit the notes
    (config changes and anything an operator must do first go at the top), then publish.
 
-A pull request that changes `release.yml`, or a manual run from the Actions tab, builds all
-five targets and publishes nothing, so the workflow can be checked before a tag needs it.
+Pull requests changing `release.yml` or `.github/release/` and manual runs (even on a
+matching tag) stop at the `verified-release` artifact. Download it to inspect the five
+archives and run `sha256sum --check SHA256SUMS` inside. Only a matching tag push can
+create a draft. To test missing builds, damaged downloads and incorrect checksums locally,
+run `lean --run .github/release/Archives.lean` from the repository root with Lean 4.8.0
+and Python 3.11+ on PATH.
 
 If the workflow fails, fix the cause, delete the tag (`git push upstream :v0.2.0`, and the
 draft if one was made), and tag again. A published release is not changed afterwards:

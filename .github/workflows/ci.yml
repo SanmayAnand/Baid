@@ -49,6 +49,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: ./.github/actions/setup-lean
+      - name: Check release archive sets and checksums with Lean
+        run: lean --run .github/release/Archives.lean
       - name: Check partial search results and promotions with Lean
         shell: bash
         run: |
